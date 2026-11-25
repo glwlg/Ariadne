@@ -1934,16 +1934,16 @@ internal sealed class OverlayWindow : Window
 
     private void Finish(string action)
     {
-        if (action == "redact_copy")
-        {
-            _ = FinishRedactCopyAsync();
-            return;
-        }
-
         var totalStarted = Environment.TickCount64;
         if (_ocrBusy || _redactBusy)
         {
             ShowPersistentFeedback(_redactBusy ? "正在打码并复制" : "OCR 识别中");
+            return;
+        }
+
+        if (action == "qr")
+        {
+            _ = FinishQrCopyAsync();
             return;
         }
 
@@ -1975,6 +1975,13 @@ internal sealed class OverlayWindow : Window
             savedPath = dialog.FileName;
         }
 
+        var clipboardMode = CaptureClipboardPolicy.ResolveMode(action, _request.AutoCopy, _request.DirectClipboardCopy);
+        if (clipboardMode == OverlayClipboardMode.RedactCopyCallback)
+        {
+            _ = FinishRedactCopyAsync(action, savedPath, physical, selection, totalStarted);
+            return;
+        }
+
         byte[] png;
         long renderMs;
         try
@@ -1991,7 +1998,7 @@ internal sealed class OverlayWindow : Window
 
         var clipboardWritten = false;
         long clipboardMs = 0;
-        if (action == "copy" && _request.DirectClipboardCopy)
+        if (clipboardMode == OverlayClipboardMode.DirectNativeWrite)
         {
             try
             {
@@ -2051,21 +2058,11 @@ internal sealed class OverlayWindow : Window
         });
     }
 
-    private async Task FinishRedactCopyAsync()
+    private async Task FinishRedactCopyAsync(string requestedAction, string savedPath, Int32Rect physical, Rect selection, long totalStarted)
     {
-        var totalStarted = Environment.TickCount64;
         if (_ocrBusy || _redactBusy)
         {
             ShowPersistentFeedback(_redactBusy ? "正在打码并复制" : "OCR 识别中");
-            return;
-        }
-
-        CommitTextAnnotation();
-        var physical = SelectionPhysical();
-        var selection = SelectionDip();
-        if (physical.Width < 2 || physical.Height < 2 || selection.Width < 2 || selection.Height < 2)
-        {
-            ShowFeedback("先拖拽选择区域");
             return;
         }
 
@@ -2132,7 +2129,7 @@ internal sealed class OverlayWindow : Window
             var pinY = _capture.Bounds.Y + physical.Y;
             var pinned = false;
             var nativePinId = "";
-            if (_request.AutoPin)
+            if (requestedAction == "pin" || _request.AutoPin)
             {
                 try
                 {
@@ -2150,14 +2147,16 @@ internal sealed class OverlayWindow : Window
             Complete(new CaptureResponse
             {
                 Ok = true,
-                Action = "redact_copy",
+                Action = requestedAction,
                 Message = string.IsNullOrWhiteSpace(response.Message) ? "已打码复制" : response.Message,
                 PngBase64 = response.PngBase64,
                 X = pinX,
                 Y = pinY,
                 Width = response.Width > 0 ? response.Width : physical.Width,
                 Height = response.Height > 0 ? response.Height : physical.Height,
+                SavedPath = savedPath,
                 ClipboardWritten = true,
+                Redacted = true,
                 Pinned = pinned,
                 PinPositioned = pinned,
                 PinX = pinX,
@@ -2176,6 +2175,90 @@ internal sealed class OverlayWindow : Window
         finally
         {
             SetRedactBusy(false);
+            TryDeleteFile(tempPath);
+        }
+    }
+
+    private async Task FinishQrCopyAsync()
+    {
+        var totalStarted = Environment.TickCount64;
+        if (_ocrBusy || _redactBusy)
+        {
+            ShowPersistentFeedback(_redactBusy ? "正在打码并复制" : "OCR 识别中");
+            return;
+        }
+
+        CommitTextAnnotation();
+        var physical = SelectionPhysical();
+        var selection = SelectionDip();
+        if (physical.Width < 2 || physical.Height < 2 || selection.Width < 2 || selection.Height < 2)
+        {
+            ShowFeedback("先拖拽选择区域");
+            return;
+        }
+
+        byte[] png;
+        long renderMs;
+        try
+        {
+            var renderStarted = Environment.TickCount64;
+            png = RenderSelectionPng(physical, selection);
+            renderMs = Environment.TickCount64 - renderStarted;
+        }
+        catch (Exception ex)
+        {
+            ShowFeedback("截图失败: " + ex.Message);
+            return;
+        }
+
+        var tempPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "fancun-qr-copy-" + Guid.NewGuid().ToString("N") + ".png");
+        SetOcrBusy(true);
+        try
+        {
+            ShowPersistentFeedback("正在识别二维码");
+            await File.WriteAllBytesAsync(tempPath, png);
+            var qrStarted = Environment.TickCount64;
+            var response = await PinActionClient.SendAsync(_request.CallbackPipeName, new PinActionRequest
+            {
+                Action = "qr_copy",
+                NativePinId = Guid.NewGuid().ToString("N"),
+                ImagePath = tempPath
+            });
+            if (_completed)
+            {
+                return;
+            }
+            var clipboardMs = Environment.TickCount64 - qrStarted;
+            if (!response.Ok || !response.ClipboardWritten)
+            {
+                ShowFeedback(string.IsNullOrWhiteSpace(response.Message) ? "未识别到二维码" : response.Message);
+                return;
+            }
+
+            Complete(new CaptureResponse
+            {
+                Ok = true,
+                Action = "qr",
+                Message = string.IsNullOrWhiteSpace(response.Message) ? "二维码已复制" : response.Message,
+                PngBase64 = Convert.ToBase64String(png),
+                X = _capture.Bounds.X + physical.X,
+                Y = _capture.Bounds.Y + physical.Y,
+                Width = physical.Width,
+                Height = physical.Height,
+                ClipboardWritten = true,
+                RenderMs = renderMs,
+                ClipboardMs = clipboardMs,
+                TotalMs = Environment.TickCount64 - totalStarted,
+                Operations = ExportOperations(selection, physical)
+            });
+        }
+        catch (Exception ex)
+        {
+            ShowFeedback("二维码识别失败: " + ex.Message);
+        }
+        finally
+        {
+            SetOcrBusy(false);
             TryDeleteFile(tempPath);
         }
     }
@@ -2232,8 +2315,8 @@ internal sealed class OverlayWindow : Window
                 return;
             }
 
-            Clipboard.SetText(text);
-            Complete(new CaptureResponse { Ok = true, Action = "ocr", Message = "OCR 文本已复制" });
+            NativeClipboard.WriteTextWithRetry(text);
+            Complete(new CaptureResponse { Ok = true, Action = "ocr", Message = "OCR 文本已复制", ClipboardWritten = true });
         }
         catch (Exception ex)
         {

@@ -137,6 +137,31 @@ internal static class Program
                     isOverlayKeyboardFocusWithin: true),
                 "pointer move does not steal focus from active text annotation editor");
 
+            AssertEqual(
+                OverlayClipboardMode.DirectNativeWrite,
+                CaptureClipboardPolicy.ResolveMode("copy", autoCopy: false, directClipboardCopy: true),
+                "plain copy writes clipboard natively before closing overlay");
+            AssertEqual(
+                OverlayClipboardMode.RedactCopyCallback,
+                CaptureClipboardPolicy.ResolveMode("copy", autoCopy: false, directClipboardCopy: false),
+                "auto-redacted copy waits for redact-copy callback before closing overlay");
+            AssertEqual(
+                OverlayClipboardMode.RedactCopyCallback,
+                CaptureClipboardPolicy.ResolveMode("redact_copy", autoCopy: false, directClipboardCopy: true),
+                "explicit redact_copy always uses redact-copy callback");
+            AssertEqual(
+                OverlayClipboardMode.DirectNativeWrite,
+                CaptureClipboardPolicy.ResolveMode("pin", autoCopy: true, directClipboardCopy: true),
+                "pin with autoCopy writes clipboard before closing overlay");
+            AssertEqual(
+                OverlayClipboardMode.RedactCopyCallback,
+                CaptureClipboardPolicy.ResolveMode("save_as", autoCopy: true, directClipboardCopy: false),
+                "save_as with autoCopy and autoRedact waits for redact-copy callback before closing overlay");
+            AssertEqual(
+                OverlayClipboardMode.None,
+                CaptureClipboardPolicy.ResolveMode("pin", autoCopy: false, directClipboardCopy: true),
+                "pin without autoCopy skips clipboard write");
+
             NetworkMiniTests.Run();
             Console.WriteLine("Capture and native network mini tests passed.");
         }

@@ -289,8 +289,9 @@ func (s *Service) openNative(manager *nativecapture.Manager) OpenResult {
 func nativeCaptureRequest(policy ScreenshotPolicy) nativecapture.Request {
 	return nativecapture.Request{
 		Command:             "capture",
+		AutoCopy:            policy.AutoCopy,
 		AutoPin:             policy.AutoPin,
-		DirectClipboardCopy: !policy.AutoRedact,
+		DirectClipboardCopy: !redactionPolicyEnabled(policy),
 	}
 }
 
@@ -565,10 +566,16 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 	operations := nativeAnnotationOperations(response.Operations)
 	shouldCopy := action != "qr" && (action == "copy" || action == "redact_copy" || policy.AutoCopy)
 	shouldPin := action != "qr" && (action == "pin" || policy.AutoPin || response.Pinned)
+	if action == "qr" && response.ClipboardWritten {
+		if s.captures != nil {
+			go s.captures.AddPNG(append([]byte(nil), pngBytes...), width, height, "native_overlay_selection", "", actionTags(action, operations, []string{"qr"}))
+		}
+		return CaptureResult{OK: true, Message: firstNonEmpty(response.Message, "二维码已复制"), Width: width, Height: height}
+	}
 	if nativeClipboardSatisfied(response, action, policy) {
 		go s.persistNativeCopiedSelection(response, policy, append([]byte(nil), pngBytes...), width, height, operations)
 		message := firstNonEmpty(response.Message, selectionResultMessage(action, len(operations), ""))
-		if action == "copy" {
+		if action == "copy" && !strings.Contains(message, "复制") {
 			message = appendResultMessage(message, "已复制截图")
 		}
 		return CaptureResult{OK: true, Message: message, Width: width, Height: height}
@@ -593,16 +600,18 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 	}
 
 	redactedCount := 0
-	if redactionPolicy, ok := redactionPolicyForAction(action, policy); ok {
-		var redactErr error
-		pngBytes, redactedCount, redactErr = s.redactSelectionPNG(pngBytes, redactionPolicy)
-		if redactErr != nil {
-			return CaptureResult{OK: false, Message: "自动打码失败: " + redactErr.Error()}
+	if !response.Redacted {
+		if redactionPolicy, ok := redactionPolicyForAction(action, policy); ok {
+			var redactErr error
+			pngBytes, redactedCount, redactErr = s.redactSelectionPNG(pngBytes, redactionPolicy)
+			if redactErr != nil {
+				return CaptureResult{OK: false, Message: "自动打码失败: " + redactErr.Error()}
+			}
 		}
 	}
 
 	sideEffects := []string{}
-	if redactedCount > 0 {
+	if redactedCount > 0 || response.Redacted {
 		sideEffects = append(sideEffects, "redacted")
 	}
 	savedPath := ""
@@ -634,8 +643,8 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 	if shouldPin {
 		sideEffects = append(sideEffects, "pin")
 	}
-	clipboardWritten := false
-	if shouldCopy {
+	clipboardWritten := response.ClipboardWritten && (!redactionPolicyEnabled(policy) || response.Redacted || action == "redact_copy")
+	if shouldCopy && !clipboardWritten {
 		if err := writePNGToClipboard(pngBytes); err != nil {
 			return CaptureResult{OK: false, Message: "复制失败: " + err.Error()}
 		}
@@ -737,10 +746,10 @@ func nativeClipboardSatisfied(response nativecapture.Response, action string, po
 	if !response.ClipboardWritten {
 		return false
 	}
-	if action == "redact_copy" {
+	if action == "redact_copy" || (action == "copy" && response.Redacted) {
 		return true
 	}
-	return action == "copy" && !policy.AutoRedact
+	return action == "copy" && !redactionPolicyEnabled(policy)
 }
 
 func (s *Service) persistNativeCopiedSelection(response nativecapture.Response, policy ScreenshotPolicy, pngBytes []byte, width int, height int, operations []AnnotationOperation) {
@@ -750,7 +759,7 @@ func (s *Service) persistNativeCopiedSelection(response nativecapture.Response, 
 	savedPath := ""
 	action := normalizeAction(response.Action)
 	sideEffects := []string{"copy"}
-	if action == "redact_copy" {
+	if action == "redact_copy" || response.Redacted {
 		sideEffects = append(sideEffects, "redacted")
 	}
 	if policy.AutoSave {
@@ -766,16 +775,18 @@ func (s *Service) persistNativeCopiedSelection(response nativecapture.Response, 
 
 func (s *Service) persistNativePinnedSelection(response nativecapture.Response, policy ScreenshotPolicy, pngBytes []byte, width int, height int, action string, operations []AnnotationOperation, shouldCopy bool) {
 	redactedCount := 0
-	if redactionPolicy, ok := redactionPolicyForAction(action, policy); ok {
-		redacted, count, err := s.redactSelectionPNG(pngBytes, redactionPolicy)
-		if err == nil {
-			pngBytes = redacted
-			redactedCount = count
+	if !response.Redacted {
+		if redactionPolicy, ok := redactionPolicyForAction(action, policy); ok {
+			redacted, count, err := s.redactSelectionPNG(pngBytes, redactionPolicy)
+			if err == nil {
+				pngBytes = redacted
+				redactedCount = count
+			}
 		}
 	}
 
 	sideEffects := []string{"pin"}
-	if redactedCount > 0 {
+	if redactedCount > 0 || response.Redacted {
 		sideEffects = append(sideEffects, "redacted")
 	}
 	savedPath := ""
@@ -792,7 +803,7 @@ func (s *Service) persistNativePinnedSelection(response nativecapture.Response, 
 	}
 
 	status := s.captures.AddPNG(pngBytes, width, height, "native_overlay_selection", savedPath, actionTags(action, operations, sideEffects))
-	if shouldCopy && len(status.Entries) > 0 {
+	if shouldCopy && !response.ClipboardWritten && len(status.Entries) > 0 {
 		_ = writeImageToClipboard(status.Entries[0].ImagePath)
 	}
 }
@@ -822,6 +833,8 @@ func (s *Service) handleNativePinAction(request nativecapture.PinActionRequest) 
 		return nativecapture.PinActionResponse{OK: true, Message: "OCR 已完成", Text: strings.TrimSpace(result.Text)}
 	case "redact_copy":
 		return s.handleNativeRedactCopyAction(request)
+	case "qr_copy":
+		return s.handleNativeQRCopyAction(request)
 	default:
 		return nativecapture.PinActionResponse{OK: false, Message: "不支持的贴图动作"}
 	}
@@ -842,7 +855,7 @@ func (s *Service) handleNativeRedactCopyAction(request nativecapture.PinActionRe
 
 	policy := s.screenshotPolicy()
 	policy.AutoRedact = true
-	pngBytes, _, err = s.redactSelectionPNG(pngBytes, policy)
+	pngBytes, redactedCount, err := s.redactSelectionPNG(pngBytes, policy)
 	if err != nil {
 		return nativecapture.PinActionResponse{OK: false, Message: "自动打码失败: " + err.Error()}
 	}
@@ -854,12 +867,40 @@ func (s *Service) handleNativeRedactCopyAction(request nativecapture.PinActionRe
 	if err != nil {
 		return nativecapture.PinActionResponse{OK: false, Message: "读取打码截图尺寸失败: " + err.Error()}
 	}
+	message := "已复制截图"
+	if redactedCount > 0 {
+		message = "已打码复制"
+	}
 	return nativecapture.PinActionResponse{
 		OK:               true,
-		Message:          "已打码复制",
+		Message:          message,
 		PNGBase64:        base64.StdEncoding.EncodeToString(pngBytes),
 		Width:            config.Width,
 		Height:           config.Height,
+		ClipboardWritten: true,
+	}
+}
+
+func (s *Service) handleNativeQRCopyAction(request nativecapture.PinActionRequest) nativecapture.PinActionResponse {
+	imagePath := strings.TrimSpace(request.ImagePath)
+	if imagePath == "" {
+		return nativecapture.PinActionResponse{OK: false, Message: "缺少截图数据"}
+	}
+	qr := qrscan.DecodeImagePath(imagePath)
+	if !qr.OK {
+		return nativecapture.PinActionResponse{OK: false, Message: firstNonEmpty(qr.Error, "未识别到二维码")}
+	}
+	text := strings.TrimSpace(qr.Text)
+	if text == "" {
+		return nativecapture.PinActionResponse{OK: false, Message: "未识别到二维码"}
+	}
+	if err := writeTextToClipboard(text); err != nil {
+		return nativecapture.PinActionResponse{OK: false, Message: "复制失败: " + err.Error()}
+	}
+	return nativecapture.PinActionResponse{
+		OK:               true,
+		Message:          "二维码已复制",
+		Text:             text,
 		ClipboardWritten: true,
 	}
 }

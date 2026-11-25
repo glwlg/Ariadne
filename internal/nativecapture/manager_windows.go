@@ -34,6 +34,7 @@ type Options struct {
 
 type Request struct {
 	Command             string `json:"command"`
+	AutoCopy            bool   `json:"autoCopy"`
 	AutoPin             bool   `json:"autoPin"`
 	DirectClipboardCopy bool   `json:"directClipboardCopy"`
 	CallbackPipeName    string `json:"callbackPipeName,omitempty"`
@@ -73,6 +74,7 @@ type Response struct {
 	Height           int                   `json:"height"`
 	SavedPath        string                `json:"savedPath"`
 	ClipboardWritten bool                  `json:"clipboardWritten"`
+	Redacted         bool                  `json:"redacted,omitempty"`
 	Pinned           bool                  `json:"pinned"`
 	PinPositioned    bool                  `json:"pinPositioned"`
 	PinX             int                   `json:"pinX"`

@@ -3,6 +3,7 @@ namespace Fancun.CaptureHost;
 internal sealed class CaptureRequest
 {
     public string Command { get; set; } = "capture";
+    public bool AutoCopy { get; set; }
     public bool AutoPin { get; set; }
     public bool DirectClipboardCopy { get; set; }
     public string CallbackPipeName { get; set; } = "";
@@ -21,6 +22,7 @@ internal sealed class CaptureResponse
     public int Height { get; set; }
     public string SavedPath { get; set; } = "";
     public bool ClipboardWritten { get; set; }
+    public bool Redacted { get; set; }
     public bool Pinned { get; set; }
     public bool PinPositioned { get; set; }
     public int PinX { get; set; }

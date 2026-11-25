@@ -704,9 +704,109 @@ func TestNativeCaptureRequestUsesNativeClipboardForPlainCopy(t *testing.T) {
 }
 
 func TestNativeCaptureRequestDisablesDirectCopyWhenAutoRedactIsEnabled(t *testing.T) {
-	request := nativeCaptureRequest(ScreenshotPolicy{AutoRedact: true, RedactKeywords: []string{"token"}})
+	request := nativeCaptureRequest(ScreenshotPolicy{AutoRedact: true, RedactKeywords: []string{"token"}, AutoCopy: true})
 	if request.DirectClipboardCopy {
-		t.Fatal("native capture must disable direct clipboard copy when AutoRedact is enabled")
+		t.Fatal("native capture must disable direct clipboard copy when AutoRedact has active rules")
+	}
+	if !request.AutoCopy {
+		t.Fatal("native capture must propagate AutoCopy to native overlay")
+	}
+	noRules := nativeCaptureRequest(ScreenshotPolicy{AutoRedact: true})
+	if !noRules.DirectClipboardCopy {
+		t.Fatal("native capture should keep direct clipboard copy when AutoRedact has no phone or keyword rules")
+	}
+}
+
+func TestCaptureNativeSelectionTrustsInOverlayAutoRedactedCopyWithoutReRunningOCR(t *testing.T) {
+	captures := &blockingCaptureSink{called: make(chan struct{}), release: make(chan struct{})}
+	ocrProvider := &fakeOCRProvider{
+		result: ocr.Result{OK: true},
+	}
+	service := NewService(captures, nil, ocrProvider)
+	copiedPNG := stubPNGClipboardWriter(t)
+
+	result := service.captureNativeSelection(nativecapture.Response{
+		OK:               true,
+		Action:           "copy",
+		Message:          "已打码复制",
+		PNGBase64:        base64.StdEncoding.EncodeToString(testOverlayPNG(t, 12, 8)),
+		Width:            12,
+		Height:           8,
+		ClipboardWritten: true,
+		Redacted:         true,
+	}, ScreenshotPolicy{AutoRedact: true, RedactPhones: true})
+
+	if !result.OK || !strings.Contains(result.Message, "已打码复制") {
+		t.Fatalf("expected pre-redacted native copy to succeed, got %#v", result)
+	}
+	if ocrProvider.pathCount() != 0 || ocrProvider.regionCalls != 0 {
+		t.Fatalf("must not re-run OCR after overlay already completed redacted copy, got path=%d region=%d", ocrProvider.pathCount(), ocrProvider.regionCalls)
+	}
+	if len(*copiedPNG) != 0 {
+		t.Fatal("must not re-write clipboard after overlay already completed redacted copy")
+	}
+	select {
+	case <-captures.called:
+	case <-time.After(time.Second):
+		t.Fatal("expected pre-redacted native copy history to persist asynchronously")
+	}
+	close(captures.release)
+}
+
+func TestCaptureNativeSelectionPinWithPreWrittenClipboardDoesNotRewriteClipboard(t *testing.T) {
+	dir := t.TempDir()
+	captures := capturehistory.NewServiceWithPaths(filepath.Join(dir, "capture_history.json"), filepath.Join(dir, "capture_images"))
+	ocrProvider := &fakeOCRProvider{result: ocr.Result{OK: true}}
+	service := NewService(captures, nil, ocrProvider)
+	imageWriterCalled := false
+	previousWriter := writeImageToClipboard
+	writeImageToClipboard = func(path string) error {
+		imageWriterCalled = true
+		return nil
+	}
+	t.Cleanup(func() {
+		writeImageToClipboard = previousWriter
+	})
+
+	result := service.captureNativeSelection(nativecapture.Response{
+		OK:               true,
+		Action:           "pin",
+		Pinned:           true,
+		NativePinID:      "pin-auto-copy",
+		PNGBase64:        base64.StdEncoding.EncodeToString(testOverlayPNG(t, 12, 8)),
+		Width:            12,
+		Height:           8,
+		ClipboardWritten: true,
+		Redacted:         true,
+	}, ScreenshotPolicy{AutoCopy: true, AutoRedact: true, RedactPhones: true})
+
+	if !result.OK || result.Pin == nil {
+		t.Fatalf("expected pinned native selection to succeed, got %#v", result)
+	}
+	waitForCondition(t, time.Second, func() bool {
+		return captures.Status().Count == 1
+	})
+	if imageWriterCalled {
+		t.Fatal("must not rewrite clipboard in background goroutine when overlay already wrote clipboard")
+	}
+	if ocrProvider.pathCount() != 0 {
+		t.Fatalf("must not re-run OCR for pre-redacted pin, got %d calls", ocrProvider.pathCount())
+	}
+}
+
+func TestNativeQRCopyActionFailsWithoutClosingWhenNoQRFound(t *testing.T) {
+	service := NewService(nil, nil)
+	copiedText := stubTextClipboardWriter(t)
+	imagePath := filepath.Join(t.TempDir(), "blank.png")
+	if err := os.WriteFile(imagePath, testOverlayPNG(t, 24, 24), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	response := service.handleNativePinAction(nativecapture.PinActionRequest{
+		Action:    "qr_copy",
+		ImagePath: imagePath,
+	})
+	if response.OK || response.ClipboardWritten || *copiedText != "" {
+		t.Fatalf("blank image must not claim QR clipboard write: %#v copied=%q", response, *copiedText)
 	}
 }
 
