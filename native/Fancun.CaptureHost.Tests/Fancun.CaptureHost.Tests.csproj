@@ -9,6 +9,7 @@
     <Compile Include="..\Fancun.CaptureHost\ColorPickerShortcutResolver.cs" Link="ColorPickerShortcutResolver.cs" />
     <Compile Include="..\Fancun.CaptureHost\ColorFormatPreferences.cs" Link="ColorFormatPreferences.cs" />
     <Compile Include="..\Fancun.CaptureHost\CaptureClipboardPolicy.cs" Link="CaptureClipboardPolicy.cs" />
+    <Compile Include="..\Fancun.CaptureHost\CaptureImagePolicy.cs" Link="CaptureImagePolicy.cs" />
     <Compile Include="..\Fancun.CaptureHost\OverlayFocusTargetResolver.cs" Link="OverlayFocusTargetResolver.cs" />
     <Compile Include="..\Fancun.CaptureHost\NetworkMiniModels.cs" Link="NetworkMiniModels.cs" />
     <Compile Include="..\Fancun.CaptureHost\NetworkMiniInteraction.cs" Link="NetworkMiniInteraction.cs" />

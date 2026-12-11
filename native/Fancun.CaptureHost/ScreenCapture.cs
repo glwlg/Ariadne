@@ -40,9 +40,114 @@ internal sealed class ScreenCapture : IDisposable
 
     public byte[] CropPng(Int32Rect physicalRect)
     {
-        var crop = CropSource(physicalRect);
+        return EncodePng(CropSource(physicalRect), compressForSize: false).Png;
+    }
+
+    public static (byte[] Png, int Width, int Height) EncodePng(
+        BitmapSource source,
+        int quality = CaptureImagePolicy.DefaultQuality,
+        bool compressForSize = true)
+    {
+        BitmapSource opaque = source.Format == PixelFormats.Bgr24
+            ? source
+            : new FormatConvertedBitmap(source, PixelFormats.Bgr24, null, 0);
+        if (!opaque.IsFrozen)
+        {
+            opaque.Freeze();
+        }
+
+        var allowOptimize = compressForSize && CaptureImagePolicy.ShouldCompressForSize(quality);
+        var png = EncodeBestPngForOpaque(opaque, allowOptimize);
+        var currentWidth = opaque.PixelWidth;
+        var currentHeight = opaque.PixelHeight;
+        if (!allowOptimize)
+        {
+            return (png, currentWidth, currentHeight);
+        }
+
+        // ponytail: WIC PngBitmapEncoder uses default deflate; Go recompresses history/files with BestCompression.
+        while (true)
+        {
+            var nextEdge = CaptureImagePolicy.NextMaxLongEdge(currentWidth, currentHeight, png.Length, quality);
+            if (nextEdge <= 0)
+            {
+                break;
+            }
+            var (targetWidth, targetHeight) = CaptureImagePolicy.FitLongEdge(opaque.PixelWidth, opaque.PixelHeight, nextEdge);
+            if (targetWidth >= currentWidth && targetHeight >= currentHeight)
+            {
+                break;
+            }
+            var scaled = new TransformedBitmap(
+                opaque,
+                new ScaleTransform(
+                    (double)targetWidth / opaque.PixelWidth,
+                    (double)targetHeight / opaque.PixelHeight));
+            scaled.Freeze();
+            BitmapSource scaledOpaque = scaled.Format == PixelFormats.Bgr24
+                ? scaled
+                : new FormatConvertedBitmap(scaled, PixelFormats.Bgr24, null, 0);
+            if (!scaledOpaque.IsFrozen)
+            {
+                scaledOpaque.Freeze();
+            }
+            png = EncodeBestPngForOpaque(scaledOpaque, allowQuantize: true);
+            currentWidth = scaledOpaque.PixelWidth;
+            currentHeight = scaledOpaque.PixelHeight;
+        }
+
+        return (png, currentWidth, currentHeight);
+    }
+
+    private static byte[] EncodeBestPngForOpaque(BitmapSource opaque, bool allowQuantize)
+    {
+        var width = opaque.PixelWidth;
+        var height = opaque.PixelHeight;
+        if (allowQuantize && (long)width * height >= 65536)
+        {
+            var png8 = TryEncodeQuantizedPng8(opaque);
+            if (png8 != null)
+            {
+                return png8;
+            }
+            return EncodePngRaw(opaque);
+        }
+
+        var png24 = EncodePngRaw(opaque);
+        if (!allowQuantize || png24.Length < CaptureImagePolicy.MinQuantizePngBytes)
+        {
+            return png24;
+        }
+        var smallPng8 = TryEncodeQuantizedPng8(opaque);
+        return smallPng8 != null && smallPng8.Length < png24.Length ? smallPng8 : png24;
+    }
+
+    private static byte[]? TryEncodeQuantizedPng8(BitmapSource opaque)
+    {
+        var width = opaque.PixelWidth;
+        var height = opaque.PixelHeight;
+        var stride = (width * 3 + 3) & ~3;
+        var pixels = new byte[checked(stride * height)];
+        opaque.CopyPixels(pixels, stride, 0);
+        if (!CaptureImagePolicy.TryQuantizeBgr24ToIndexed8(pixels, width, height, stride, out var indices, out var paletteRgb, out _))
+        {
+            return null;
+        }
+        var palCount = paletteRgb.Length / 3;
+        var colors = new Color[palCount];
+        for (var i = 0; i < palCount; i++)
+        {
+            colors[i] = Color.FromRgb(paletteRgb[i * 3], paletteRgb[i * 3 + 1], paletteRgb[i * 3 + 2]);
+        }
+        var indexed = BitmapSource.Create(width, height, 96, 96, PixelFormats.Indexed8, new BitmapPalette(colors), indices, width);
+        indexed.Freeze();
+        return EncodePngRaw(indexed);
+    }
+
+    private static byte[] EncodePngRaw(BitmapSource source)
+    {
         var encoder = new PngBitmapEncoder();
-        encoder.Frames.Add(BitmapFrame.Create(crop));
+        encoder.Frames.Add(BitmapFrame.Create(source));
         using var stream = new MemoryStream();
         encoder.Save(stream);
         return stream.ToArray();

@@ -448,6 +448,7 @@ func applyCaptureOverlayRuntime(service *captureoverlay.Service, config settings
 		AutoSave:         config.AutoSave,
 		SaveDir:          config.SaveDir,
 		FilenameTemplate: config.FilenameTemplate,
+		Quality:          config.Quality,
 		AutoRedact:       config.AutoRedact,
 		RedactPhones:     config.RedactPhones,
 		RedactKeywords:   config.RedactKeywords,

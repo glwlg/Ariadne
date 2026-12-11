@@ -1962,7 +1962,7 @@ internal sealed class OverlayWindow : Window
             var dialog = new WpfSaveFileDialog
             {
                 Title = "保存截图",
-                Filter = "PNG 图片|*.png",
+                Filter = "PNG 图片|*.png|JPEG 图片|*.jpg;*.jpeg",
                 FileName = "Fancun_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".png",
                 AddExtension = true,
                 DefaultExt = ".png"
@@ -1983,11 +1983,14 @@ internal sealed class OverlayWindow : Window
         }
 
         byte[] png;
+        int encodedWidth;
+        int encodedHeight;
         long renderMs;
         try
         {
             var renderStarted = Environment.TickCount64;
-            png = RenderSelectionPng(physical, selection);
+            var compressForSize = CaptureImagePolicy.ShouldCompressOverlayPng(action, savedPath, clipboardMode, _request.Quality);
+            (png, encodedWidth, encodedHeight) = RenderSelectionPng(physical, selection, compressForSize);
             renderMs = Environment.TickCount64 - renderStarted;
         }
         catch (Exception ex)
@@ -2042,8 +2045,8 @@ internal sealed class OverlayWindow : Window
             PngBase64 = Convert.ToBase64String(png),
             X = pinX,
             Y = pinY,
-            Width = physical.Width,
-            Height = physical.Height,
+            Width = encodedWidth,
+            Height = encodedHeight,
             SavedPath = savedPath,
             ClipboardWritten = clipboardWritten,
             Pinned = pinned,
@@ -2071,7 +2074,7 @@ internal sealed class OverlayWindow : Window
         try
         {
             var renderStarted = Environment.TickCount64;
-            png = RenderSelectionPng(physical, selection);
+            (png, _, _) = RenderSelectionPng(physical, selection, compressForSize: false);
             renderMs = Environment.TickCount64 - renderStarted;
         }
         catch (Exception ex)
@@ -2202,7 +2205,7 @@ internal sealed class OverlayWindow : Window
         try
         {
             var renderStarted = Environment.TickCount64;
-            png = RenderSelectionPng(physical, selection);
+            (png, _, _) = RenderSelectionPng(physical, selection, compressForSize: false);
             renderMs = Environment.TickCount64 - renderStarted;
         }
         catch (Exception ex)
@@ -2343,12 +2346,12 @@ internal sealed class OverlayWindow : Window
         }
     }
 
-    private byte[] RenderSelectionPng(Int32Rect physical, Rect selection)
+    private (byte[] Png, int Width, int Height) RenderSelectionPng(Int32Rect physical, Rect selection, bool compressForSize = true)
     {
         var crop = _capture.CropSource(physical);
         if (_operations.Count == 0)
         {
-            return _capture.CropPng(physical);
+            return ScreenCapture.EncodePng(crop, _request.Quality, compressForSize);
         }
 
         var visual = new DrawingVisual();
@@ -2368,11 +2371,7 @@ internal sealed class OverlayWindow : Window
         var bitmap = new RenderTargetBitmap(physical.Width, physical.Height, 96, 96, PixelFormats.Pbgra32);
         bitmap.Render(visual);
         bitmap.Freeze();
-        var encoder = new PngBitmapEncoder();
-        encoder.Frames.Add(BitmapFrame.Create(bitmap));
-        using var stream = new MemoryStream();
-        encoder.Save(stream);
-        return stream.ToArray();
+        return ScreenCapture.EncodePng(bitmap, _request.Quality, compressForSize);
     }
 
     private void DrawOperation(DrawingContext context, AnnotationOperation operation, BitmapSource crop, Rect selection)

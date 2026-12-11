@@ -589,7 +589,10 @@ async function runSaveAsAction() {
       Title: '另存截图',
       Filename: defaultCaptureFilename(),
       ButtonText: '保存',
-      Filters: [{ DisplayName: 'PNG 图片', Pattern: '*.png' }],
+      Filters: [
+        { DisplayName: 'PNG 图片', Pattern: '*.png' },
+        { DisplayName: 'JPEG 图片', Pattern: '*.jpg;*.jpeg' },
+      ],
     })
   } catch {
     showFeedback('无法打开保存对话框')

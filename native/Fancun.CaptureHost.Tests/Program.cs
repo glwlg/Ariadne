@@ -162,6 +162,78 @@ internal static class Program
                 CaptureClipboardPolicy.ResolveMode("pin", autoCopy: false, directClipboardCopy: true),
                 "pin without autoCopy skips clipboard write");
 
+            AssertEqual(90, CaptureImagePolicy.NormalizeQuality(0), "unset quality defaults to 90");
+            AssertEqual(100, CaptureImagePolicy.NormalizeQuality(120), "quality above 100 clamps to 100");
+            AssertEqual(false, CaptureImagePolicy.ShouldCompressForSize(100), "quality 100 disables size-capped downscaling");
+            AssertEqual(true, CaptureImagePolicy.ShouldCompressForSize(90), "default quality enables size-capped downscaling");
+            AssertEqual(
+                0,
+                CaptureImagePolicy.NextMaxLongEdge(3840, 2160, CaptureImagePolicy.TargetMaxPngBytes, 90),
+                "PNG within 2 MiB budget stays at native resolution");
+            AssertEqual(
+                2048,
+                CaptureImagePolicy.NextMaxLongEdge(3840, 2160, CaptureImagePolicy.TargetMaxPngBytes + 1, 90),
+                "oversized 4K PNG first steps down to 2048px long edge");
+            AssertEqual(
+                1600,
+                CaptureImagePolicy.NextMaxLongEdge(2048, 1152, CaptureImagePolicy.TargetMaxPngBytes + 1, 90),
+                "still-oversized 2048px PNG steps down to 1600px");
+            AssertEqual(
+                0,
+                CaptureImagePolicy.NextMaxLongEdge(1280, 720, CaptureImagePolicy.TargetMaxPngBytes + 1, 90),
+                "PNG compression stops at 1280px floor to preserve text readability");
+            AssertEqual(
+                (2048, 1152),
+                CaptureImagePolicy.FitLongEdge(3840, 2160, 2048),
+                "4K 16:9 fits cleanly into 2048x1152");
+            AssertEqual(
+                false,
+                CaptureImagePolicy.ShouldCompressOverlayPng("save_as", "shot.jpg", OverlayClipboardMode.None, 90),
+                "JPEG-only save_as skips PNG downscale so Go encodes JPEG from crisp source");
+            AssertEqual(
+                false,
+                CaptureImagePolicy.ShouldCompressOverlayPng("qr", "", OverlayClipboardMode.None, 90),
+                "QR action skips size-capped downscaling");
+
+            // UI-like BGR24 image with crisp blocks quantizes cleanly above PSNR threshold.
+            var uiW = 64;
+            var uiH = 32;
+            var uiStride = uiW * 3;
+            var uiPixels = new byte[uiStride * uiH];
+            for (var y = 0; y < uiH; y++)
+            {
+                for (var x = 0; x < uiW; x++)
+                {
+                    var p = y * uiStride + x * 3;
+                    byte c = (x % 8 < 2 && y % 6 < 3) ? (byte)24 : (byte)255;
+                    uiPixels[p] = c;
+                    uiPixels[p + 1] = c;
+                    uiPixels[p + 2] = c;
+                }
+            }
+            var quantizedOk = CaptureImagePolicy.TryQuantizeBgr24ToIndexed8(uiPixels, uiW, uiH, uiStride, out var uiIndices, out var uiPal, out var uiPsnr);
+            AssertEqual(true, quantizedOk, "UI screenshot quantizes cleanly to PNG-8");
+            AssertEqual(uiW * uiH, uiIndices.Length, "quantized index buffer matches pixel count");
+            AssertEqual(true, uiPal.Length >= 6 && uiPsnr >= 50.0, "UI screenshot preserves crisp fidelity");
+
+            // Full smooth RGB rainbow triggers PSNR guard so photos do not band.
+            var photoW = 128;
+            var photoH = 128;
+            var photoStride = photoW * 3;
+            var photoPixels = new byte[photoStride * photoH];
+            for (var y = 0; y < photoH; y++)
+            {
+                for (var x = 0; x < photoW; x++)
+                {
+                    var p = y * photoStride + x * 3;
+                    photoPixels[p] = (byte)(128 + 120 * Math.Sin(x / 6.0) * Math.Cos(y / 6.0));
+                    photoPixels[p + 1] = (byte)(y * 2);
+                    photoPixels[p + 2] = (byte)(x * 2);
+                }
+            }
+            var photoOk = CaptureImagePolicy.TryQuantizeBgr24ToIndexed8(photoPixels, photoW, photoH, photoStride, out _, out _, out var photoPsnr);
+            AssertEqual(false, photoOk, $"smooth rainbow photo rejects PNG-8 banding (psnr={photoPsnr:F1})");
+
             NetworkMiniTests.Run();
             Console.WriteLine("Capture and native network mini tests passed.");
         }

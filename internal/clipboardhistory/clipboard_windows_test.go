@@ -255,3 +255,66 @@ func TestImageToDIBAndDIBToImageRoundTrip(t *testing.T) {
 		t.Fatalf("dibToPNG produced invalid PNG: %v", err)
 	}
 }
+
+func TestWriteImageToSystemClipboardWritesPNGAndDIB(t *testing.T) {
+	const pngFmt = uintptr(0xC201)
+	oldOpen, oldClose, oldEmpty, oldAvail, oldReg, oldSet, oldAlloc, oldFree, oldLock, oldUnlock :=
+		procOpenClipboard, procCloseClipboard, procEmptyClipboard, procIsFormatAvailable,
+		procRegisterClipboardFormatW, procSetClipboardData, procGlobalAlloc, procGlobalFree,
+		procGlobalLock, procGlobalUnlock
+	t.Cleanup(func() {
+		procOpenClipboard, procCloseClipboard, procEmptyClipboard, procIsFormatAvailable,
+			procRegisterClipboardFormatW, procSetClipboardData, procGlobalAlloc, procGlobalFree,
+			procGlobalLock, procGlobalUnlock =
+			oldOpen, oldClose, oldEmpty, oldAvail, oldReg, oldSet, oldAlloc, oldFree, oldLock, oldUnlock
+	})
+
+	procOpenClipboard = fakeClipboardProc(func(...uintptr) (uintptr, uintptr, error) { return 1, 0, nil })
+	procCloseClipboard = fakeClipboardProc(func(...uintptr) (uintptr, uintptr, error) { return 1, 0, nil })
+	procEmptyClipboard = fakeClipboardProc(func(...uintptr) (uintptr, uintptr, error) { return 1, 0, nil })
+	procRegisterClipboardFormatW = fakeClipboardProc(func(args ...uintptr) (uintptr, uintptr, error) {
+		if args[0] == uintptr(unsafe.Pointer(pngFormatName)) {
+			return pngFmt, 0, nil
+		}
+		return 0, 0, nil
+	})
+	allocs := map[uintptr][]byte{}
+	nextHandle := uintptr(100)
+	procGlobalAlloc = fakeClipboardProc(func(args ...uintptr) (uintptr, uintptr, error) {
+		nextHandle++
+		allocs[nextHandle] = make([]byte, int(args[1]))
+		return nextHandle, 0, nil
+	})
+	procGlobalFree = fakeClipboardProc(func(args ...uintptr) (uintptr, uintptr, error) {
+		delete(allocs, args[0])
+		return 0, 0, nil
+	})
+	procGlobalLock = fakeClipboardProc(func(args ...uintptr) (uintptr, uintptr, error) {
+		buf := allocs[args[0]]
+		return uintptr(unsafe.Pointer(&buf[0])), 0, nil
+	})
+	procGlobalUnlock = fakeClipboardProc(func(...uintptr) (uintptr, uintptr, error) { return 1, 0, nil })
+	written := map[uintptr][]byte{}
+	procSetClipboardData = fakeClipboardProc(func(args ...uintptr) (uintptr, uintptr, error) {
+		written[args[0]] = append([]byte(nil), allocs[args[1]]...)
+		return args[1], 0, nil
+	})
+	procIsFormatAvailable = fakeClipboardProc(func(args ...uintptr) (uintptr, uintptr, error) {
+		if _, ok := written[args[0]]; ok {
+			return 1, 0, nil
+		}
+		return 0, 0, nil
+	})
+
+	dib := []byte{40, 0, 0, 0}
+	pngData := append([]byte(nil), pngSignature...)
+	if err := writeImageToSystemClipboardOnce(dib, pngData); err != nil {
+		t.Fatalf("writeImageToSystemClipboardOnce failed: %v", err)
+	}
+	if !bytes.Equal(written[pngFmt], pngData) {
+		t.Fatalf("expected registered PNG format to be written, got %x", written[pngFmt])
+	}
+	if !bytes.Equal(written[cfDIB], dib) {
+		t.Fatalf("expected CF_DIB format to be written, got %x", written[cfDIB])
+	}
+}

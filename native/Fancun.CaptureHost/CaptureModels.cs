@@ -6,6 +6,7 @@ internal sealed class CaptureRequest
     public bool AutoCopy { get; set; }
     public bool AutoPin { get; set; }
     public bool DirectClipboardCopy { get; set; }
+    public int Quality { get; set; } = CaptureImagePolicy.DefaultQuality;
     public string CallbackPipeName { get; set; } = "";
 }
 

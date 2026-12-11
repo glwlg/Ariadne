@@ -147,7 +147,7 @@ func MonitorBounds() []ScreenBounds {
 }
 
 func captureRegionPNG(x int, y int, width int, height int) ([]byte, int, int, error) {
-	return captureRegionPNGWithCompression(x, y, width, height, png.DefaultCompression)
+	return captureRegionPNGWithCompression(x, y, width, height, png.BestCompression)
 }
 
 func captureRegionPNGWithCompression(x int, y int, width int, height int, compression png.CompressionLevel) ([]byte, int, int, error) {

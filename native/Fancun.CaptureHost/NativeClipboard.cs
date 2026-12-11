@@ -42,7 +42,7 @@ internal static class NativeClipboard
         {
             try
             {
-                WriteDibOnce(dib);
+                WriteImageOnce(dib, png);
                 return;
             }
             catch (Exception ex)
@@ -103,14 +103,13 @@ internal static class NativeClipboard
         return image;
     }
 
-    private static void WriteDibOnce(byte[] dib)
+    private static void WriteImageOnce(byte[] dib, byte[] png)
     {
         if (!OpenClipboard(IntPtr.Zero))
         {
             throw NativeMethods.LastWin32Error("OpenClipboard");
         }
 
-        var handle = IntPtr.Zero;
         try
         {
             if (!EmptyClipboard())
@@ -118,31 +117,14 @@ internal static class NativeClipboard
                 throw NativeMethods.LastWin32Error("EmptyClipboard");
             }
 
-            handle = GlobalAlloc(GmemMoveable, new UIntPtr((uint)dib.Length));
-            if (handle == IntPtr.Zero)
+            // Provide compressed PNG bytes alongside CF_DIB so Chromium/Electron clients paste without re-encoding raw DIB.
+            var pngFormat = RegisterClipboardFormatW("PNG");
+            if (pngFormat != 0 && png.Length > 0)
             {
-                throw NativeMethods.LastWin32Error("GlobalAlloc");
+                SetClipboardBytes(pngFormat, png);
             }
 
-            var pointer = GlobalLock(handle);
-            if (pointer == IntPtr.Zero)
-            {
-                throw NativeMethods.LastWin32Error("GlobalLock");
-            }
-            try
-            {
-                Marshal.Copy(dib, 0, pointer, dib.Length);
-            }
-            finally
-            {
-                GlobalUnlock(handle);
-            }
-
-            if (SetClipboardData(CfDib, handle) == IntPtr.Zero)
-            {
-                throw NativeMethods.LastWin32Error("SetClipboardData");
-            }
-            handle = IntPtr.Zero;
+            SetClipboardBytes(CfDib, dib);
 
             if (!IsClipboardFormatAvailable(CfDib))
             {
@@ -151,11 +133,45 @@ internal static class NativeClipboard
         }
         finally
         {
+            CloseClipboard();
+        }
+    }
+
+    private static void SetClipboardBytes(uint format, byte[] data)
+    {
+        var handle = GlobalAlloc(GmemMoveable, new UIntPtr((uint)data.Length));
+        if (handle == IntPtr.Zero)
+        {
+            throw NativeMethods.LastWin32Error("GlobalAlloc");
+        }
+        try
+        {
+            var pointer = GlobalLock(handle);
+            if (pointer == IntPtr.Zero)
+            {
+                throw NativeMethods.LastWin32Error("GlobalLock");
+            }
+            try
+            {
+                Marshal.Copy(data, 0, pointer, data.Length);
+            }
+            finally
+            {
+                GlobalUnlock(handle);
+            }
+
+            if (SetClipboardData(format, handle) == IntPtr.Zero)
+            {
+                throw NativeMethods.LastWin32Error("SetClipboardData");
+            }
+            handle = IntPtr.Zero;
+        }
+        finally
+        {
             if (handle != IntPtr.Zero)
             {
                 GlobalFree(handle);
             }
-            CloseClipboard();
         }
     }
 
@@ -185,6 +201,9 @@ internal static class NativeClipboard
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern IntPtr SetClipboardData(uint format, IntPtr handle);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint RegisterClipboardFormatW(string format);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

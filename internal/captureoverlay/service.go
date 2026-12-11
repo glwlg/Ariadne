@@ -57,6 +57,7 @@ type ScreenshotPolicy struct {
 	AutoSave         bool
 	SaveDir          string
 	FilenameTemplate string
+	Quality          int
 	AutoRedact       bool
 	RedactPhones     bool
 	RedactKeywords   []string
@@ -287,11 +288,13 @@ func (s *Service) openNative(manager *nativecapture.Manager) OpenResult {
 }
 
 func nativeCaptureRequest(policy ScreenshotPolicy) nativecapture.Request {
+	policy = normalizeScreenshotPolicy(policy)
 	return nativecapture.Request{
 		Command:             "capture",
 		AutoCopy:            policy.AutoCopy,
 		AutoPin:             policy.AutoPin,
 		DirectClipboardCopy: !redactionPolicyEnabled(policy),
+		Quality:             policy.Quality,
 	}
 }
 
@@ -396,7 +399,9 @@ func (s *Service) CaptureSelection(request SelectionRequest) CaptureResult {
 
 	action := normalizeAction(request.Action)
 	policy := s.screenshotPolicy()
-	pngBytes, err := renderSelectionPNG(session.pngBytes, cropSelection, cropBounds, request.Operations, request.RenderedImage)
+	jpegSaveAs := action == "save_as" && isJPEGPath(request.SavedPath)
+	compressForSize := action != "qr" && !jpegSaveAs
+	pngBytes, width, height, err := renderSelectionPNG(session.pngBytes, cropSelection, cropBounds, request.Operations, request.RenderedImage, policy.Quality, compressForSize)
 	if err != nil {
 		return CaptureResult{OK: false, Message: err.Error()}
 	}
@@ -407,6 +412,9 @@ func (s *Service) CaptureSelection(request SelectionRequest) CaptureResult {
 		if redactErr != nil {
 			return CaptureResult{OK: false, Message: "自动打码失败: " + redactErr.Error()}
 		}
+		if redactedCount > 0 && compressForSize {
+			pngBytes, width, height = optimizeNativePNG(pngBytes, width, height, policy.Quality, true)
+		}
 	}
 	savedPath := ""
 	sideEffects := []string{}
@@ -416,18 +424,21 @@ func (s *Service) CaptureSelection(request SelectionRequest) CaptureResult {
 	autoSaveError := ""
 	if action == "save_as" {
 		var err error
-		savedPath, err = writeExternalPNG(request.SavedPath, pngBytes)
+		savedPath, err = writeExternalScreenshot(request.SavedPath, pngBytes, policy.Quality, false)
 		if err != nil {
 			return CaptureResult{OK: false, Message: err.Error()}
 		}
 		sideEffects = append(sideEffects, "save")
+		if jpegSaveAs {
+			pngBytes, width, height = optimizeNativePNG(pngBytes, width, height, policy.Quality, true)
+		}
 	} else if action != "qr" && policy.AutoSave {
 		autoSavePath, err := autoSavePath(policy, time.Now())
 		if err != nil {
 			autoSaveError = err.Error()
 		} else {
 			var writeErr error
-			savedPath, writeErr = writeExternalPNG(autoSavePath, pngBytes)
+			savedPath, writeErr = writeExternalScreenshot(autoSavePath, pngBytes, policy.Quality, true)
 			if writeErr != nil {
 				autoSaveError = writeErr.Error()
 				savedPath = ""
@@ -452,7 +463,7 @@ func (s *Service) CaptureSelection(request SelectionRequest) CaptureResult {
 		clipboardWritten = true
 	}
 
-	status := s.captures.AddPNG(pngBytes, cropSelection.Dx(), cropSelection.Dy(), "overlay_selection", savedPath, actionTags(action, request.Operations, sideEffects))
+	status := s.captures.AddPNG(pngBytes, width, height, "overlay_selection", savedPath, actionTags(action, request.Operations, sideEffects))
 	if status.LastCaptureError != "" || status.LastSaveError != "" || len(status.Entries) == 0 {
 		return CaptureResult{OK: false, Message: firstNonEmpty(status.LastCaptureError, status.LastSaveError, "截图保存失败")}
 	}
@@ -610,6 +621,11 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 		}
 	}
 
+	jpegSaveAs := action == "save_as" && isJPEGPath(response.SavedPath)
+	if action != "qr" && !jpegSaveAs {
+		pngBytes, width, height = optimizeNativePNG(pngBytes, width, height, policy.Quality, true)
+	}
+
 	sideEffects := []string{}
 	if redactedCount > 0 || response.Redacted {
 		sideEffects = append(sideEffects, "redacted")
@@ -617,17 +633,20 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 	savedPath := ""
 	autoSaveError := ""
 	if action == "save_as" {
-		savedPath, err = writeExternalPNG(response.SavedPath, pngBytes)
+		savedPath, err = writeExternalScreenshot(response.SavedPath, pngBytes, policy.Quality, false)
 		if err != nil {
 			return CaptureResult{OK: false, Message: err.Error()}
 		}
 		sideEffects = append(sideEffects, "save")
+		if jpegSaveAs {
+			pngBytes, width, height = optimizeNativePNG(pngBytes, width, height, policy.Quality, true)
+		}
 	} else if action != "qr" && policy.AutoSave {
 		autoSavePath, err := autoSavePath(policy, time.Now())
 		if err != nil {
 			autoSaveError = err.Error()
 		} else {
-			savedPath, err = writeExternalPNG(autoSavePath, pngBytes)
+			savedPath, err = writeExternalScreenshot(autoSavePath, pngBytes, policy.Quality, true)
 			if err != nil {
 				autoSaveError = err.Error()
 				savedPath = ""
@@ -756,6 +775,7 @@ func (s *Service) persistNativeCopiedSelection(response nativecapture.Response, 
 	if s.captures == nil || len(pngBytes) == 0 {
 		return
 	}
+	pngBytes, width, height = optimizeNativePNG(pngBytes, width, height, policy.Quality, true)
 	savedPath := ""
 	action := normalizeAction(response.Action)
 	sideEffects := []string{"copy"}
@@ -764,7 +784,7 @@ func (s *Service) persistNativeCopiedSelection(response nativecapture.Response, 
 	}
 	if policy.AutoSave {
 		if autoSavePath, err := autoSavePath(policy, time.Now()); err == nil {
-			if path, err := writeExternalPNG(autoSavePath, pngBytes); err == nil {
+			if path, err := writeExternalScreenshot(autoSavePath, pngBytes, policy.Quality, true); err == nil {
 				savedPath = path
 				sideEffects = append(sideEffects, "save")
 			}
@@ -785,6 +805,7 @@ func (s *Service) persistNativePinnedSelection(response nativecapture.Response, 
 		}
 	}
 
+	pngBytes, width, height = optimizeNativePNG(pngBytes, width, height, policy.Quality, true)
 	sideEffects := []string{"pin"}
 	if redactedCount > 0 || response.Redacted {
 		sideEffects = append(sideEffects, "redacted")
@@ -792,7 +813,7 @@ func (s *Service) persistNativePinnedSelection(response nativecapture.Response, 
 	savedPath := ""
 	if action != "qr" && policy.AutoSave {
 		if autoSavePath, err := autoSavePath(policy, time.Now()); err == nil {
-			if path, err := writeExternalPNG(autoSavePath, pngBytes); err == nil {
+			if path, err := writeExternalScreenshot(autoSavePath, pngBytes, policy.Quality, true); err == nil {
 				savedPath = path
 				sideEffects = append(sideEffects, "save")
 			}
@@ -859,13 +880,17 @@ func (s *Service) handleNativeRedactCopyAction(request nativecapture.PinActionRe
 	if err != nil {
 		return nativecapture.PinActionResponse{OK: false, Message: "自动打码失败: " + err.Error()}
 	}
+	pngBytes, width, height := optimizeNativePNG(pngBytes, 0, 0, policy.Quality, true)
 	if err := writePNGToClipboard(pngBytes); err != nil {
 		return nativecapture.PinActionResponse{OK: false, Message: "复制失败: " + err.Error()}
 	}
 
-	config, err := png.DecodeConfig(bytes.NewReader(pngBytes))
-	if err != nil {
-		return nativecapture.PinActionResponse{OK: false, Message: "读取打码截图尺寸失败: " + err.Error()}
+	if width <= 0 || height <= 0 {
+		config, err := png.DecodeConfig(bytes.NewReader(pngBytes))
+		if err != nil {
+			return nativecapture.PinActionResponse{OK: false, Message: "读取打码截图尺寸失败: " + err.Error()}
+		}
+		width, height = config.Width, config.Height
 	}
 	message := "已复制截图"
 	if redactedCount > 0 {
@@ -875,8 +900,8 @@ func (s *Service) handleNativeRedactCopyAction(request nativecapture.PinActionRe
 		OK:               true,
 		Message:          message,
 		PNGBase64:        base64.StdEncoding.EncodeToString(pngBytes),
-		Width:            config.Width,
-		Height:           config.Height,
+		Width:            width,
+		Height:           height,
 		ClipboardWritten: true,
 	}
 }
@@ -1082,11 +1107,11 @@ func applyRedactionRectsToPNG(data []byte, rects []image.Rectangle) ([]byte, int
 	for _, rect := range rects {
 		redactTextRect(img, rect)
 	}
-	var out bytes.Buffer
-	if err := png.Encode(&out, img); err != nil {
+	encoded, err := encodeOpaqueBestPNG(img)
+	if err != nil {
 		return nil, 0, err
 	}
-	return out.Bytes(), len(rects), nil
+	return encoded, len(rects), nil
 }
 
 func (s *Service) beginRedactionPrepare(key string) (*redactionCacheEntry, bool) {
@@ -1105,7 +1130,7 @@ func (s *Service) beginRedactionPrepare(key string) (*redactionCacheEntry, bool)
 }
 
 func (s *Service) runRedactionPrepare(key string, entry *redactionCacheEntry, source []byte, selection image.Rectangle, bounds capturehistory.ScreenBounds, policy ScreenshotPolicy) {
-	pngBytes, err := renderSelectionPNG(source, selection, bounds, nil, "")
+	pngBytes, _, _, err := renderSelectionPNG(source, selection, bounds, nil, "", policy.Quality, false)
 	var rects []image.Rectangle
 	missingGeometry := false
 	if err == nil {
@@ -1955,6 +1980,7 @@ func normalizeScreenshotPolicy(policy ScreenshotPolicy) ScreenshotPolicy {
 	if policy.FilenameTemplate == "" {
 		policy.FilenameTemplate = "fancun_{date}_{time}"
 	}
+	policy.Quality = normalizeScreenshotQuality(policy.Quality)
 	policy.RedactKeywords = cleanStringList(policy.RedactKeywords)
 	return policy
 }
@@ -2018,7 +2044,8 @@ func screenshotFilename(template string, now time.Time) string {
 	if name == "" {
 		name = "fancun_" + now.Format("20060102_150405")
 	}
-	if !strings.EqualFold(filepath.Ext(name), ".png") {
+	ext := strings.ToLower(filepath.Ext(name))
+	if ext != ".png" && ext != ".jpg" && ext != ".jpeg" {
 		name += ".png"
 	}
 	return name
@@ -2057,44 +2084,36 @@ func appendResultMessage(message string, addition string) string {
 	return message + "，" + addition
 }
 
-func renderSelectionPNG(source []byte, selection image.Rectangle, bounds capturehistory.ScreenBounds, operations []AnnotationOperation, renderedImage string) ([]byte, error) {
+func renderSelectionPNG(source []byte, selection image.Rectangle, bounds capturehistory.ScreenBounds, operations []AnnotationOperation, renderedImage string, quality int, compressForSize bool) ([]byte, int, int, error) {
 	if strings.TrimSpace(renderedImage) != "" {
-		return decodeRenderedPNG(renderedImage, selection.Dx(), selection.Dy())
+		return decodeRenderedPNG(renderedImage, selection.Dx(), selection.Dy(), quality, compressForSize)
 	}
 	cropped, err := cropImage(source, selection, bounds)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	applyAnnotationOperations(cropped, operations)
-	var out bytes.Buffer
-	if err := png.Encode(&out, cropped); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
+	return optimizeScreenshotImage(cropped, quality, compressForSize)
 }
 
-func decodeRenderedPNG(value string, expectedWidth int, expectedHeight int) ([]byte, error) {
+func decodeRenderedPNG(value string, expectedWidth int, expectedHeight int, quality int, compressForSize bool) ([]byte, int, int, error) {
 	value = strings.TrimSpace(value)
 	value = strings.TrimPrefix(value, "data:image/png;base64,")
 	data, err := base64.StdEncoding.DecodeString(value)
 	if err != nil {
-		return nil, fmt.Errorf("标注截图解码失败: %w", err)
+		return nil, 0, 0, fmt.Errorf("标注截图解码失败: %w", err)
 	}
 	img, format, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("标注截图无效: %w", err)
+		return nil, 0, 0, fmt.Errorf("标注截图无效: %w", err)
 	}
 	if format != "png" {
-		return nil, errors.New("标注截图必须是 PNG")
+		return nil, 0, 0, errors.New("标注截图必须是 PNG")
 	}
 	if img.Bounds().Dx() != expectedWidth || img.Bounds().Dy() != expectedHeight {
-		return nil, fmt.Errorf("标注截图尺寸不匹配: %dx%d != %dx%d", img.Bounds().Dx(), img.Bounds().Dy(), expectedWidth, expectedHeight)
+		return nil, 0, 0, fmt.Errorf("标注截图尺寸不匹配: %dx%d != %dx%d", img.Bounds().Dx(), img.Bounds().Dy(), expectedWidth, expectedHeight)
 	}
-	var out bytes.Buffer
-	if err := png.Encode(&out, img); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
+	return optimizeScreenshotImage(img, quality, compressForSize)
 }
 
 func cropImage(source []byte, selection image.Rectangle, bounds capturehistory.ScreenBounds) (*image.RGBA, error) {
@@ -2441,28 +2460,6 @@ func annotationColor(value string) color.RGBA {
 		return color.RGBA{R: 220, G: 38, B: 38, A: 255}
 	}
 	return color.RGBA{R: uint8(raw >> 16), G: uint8(raw >> 8), B: uint8(raw), A: 255}
-}
-
-func writeExternalPNG(path string, data []byte) (string, error) {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return "", errors.New("未选择保存路径")
-	}
-	if strings.TrimSpace(filepath.Ext(path)) == "" {
-		path += ".png"
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", fmt.Errorf("创建保存目录失败: %w", err)
-	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		return "", fmt.Errorf("另存截图失败: %w", err)
-	}
-	absolute, err := filepath.Abs(path)
-	if err != nil {
-		return path, nil
-	}
-	return absolute, nil
 }
 
 func clampInt(value int, minValue int, maxValue int, fallback int) int {

@@ -46,11 +46,11 @@ var (
 	kernel32                                      = windows.NewLazySystemDLL("kernel32.dll")
 	procOpenClipboard               clipboardProc = user32.NewProc("OpenClipboard")
 	procCloseClipboard              clipboardProc = user32.NewProc("CloseClipboard")
-	procEmptyClipboard                            = user32.NewProc("EmptyClipboard")
+	procEmptyClipboard              clipboardProc = user32.NewProc("EmptyClipboard")
 	procGetClipboardData            clipboardProc = user32.NewProc("GetClipboardData")
 	procIsFormatAvailable           clipboardProc = user32.NewProc("IsClipboardFormatAvailable")
 	procRegisterClipboardFormatW    clipboardProc = user32.NewProc("RegisterClipboardFormatW")
-	procSetClipboardData                          = user32.NewProc("SetClipboardData")
+	procSetClipboardData            clipboardProc = user32.NewProc("SetClipboardData")
 	procAddClipboardFormatListener                = user32.NewProc("AddClipboardFormatListener")
 	procRemoveClipboardFormatListen               = user32.NewProc("RemoveClipboardFormatListener")
 	procCreateWindowExW                           = user32.NewProc("CreateWindowExW")
@@ -63,12 +63,13 @@ var (
 	procRegisterClassExW                          = user32.NewProc("RegisterClassExW")
 	procTranslateMessage                          = user32.NewProc("TranslateMessage")
 	procGetModuleHandleW                          = kernel32.NewProc("GetModuleHandleW")
-	procGlobalAlloc                               = kernel32.NewProc("GlobalAlloc")
-	procGlobalFree                                = kernel32.NewProc("GlobalFree")
+	procGlobalAlloc                 clipboardProc = kernel32.NewProc("GlobalAlloc")
+	procGlobalFree                  clipboardProc = kernel32.NewProc("GlobalFree")
 	procGlobalLock                  clipboardProc = kernel32.NewProc("GlobalLock")
 	procGlobalUnlock                clipboardProc = kernel32.NewProc("GlobalUnlock")
 	procGlobalSize                  clipboardProc = kernel32.NewProc("GlobalSize")
 
+	pngFormatName             = windows.StringToUTF16Ptr("PNG")
 	excludeMonitorFormatName  = windows.StringToUTF16Ptr("ExcludeClipboardContentFromMonitorProcessing")
 	canIncludeHistoryName     = windows.StringToUTF16Ptr("CanIncludeInClipboardHistory")
 	clipboardWatcherClassName = windows.StringToUTF16Ptr("FancunClipboardWatcherWindow")
@@ -76,6 +77,7 @@ var (
 	clipboardWatcherCallbacks sync.Map
 	clipboardWriteSleep       = time.Sleep
 	clipboardAccess           sync.Mutex
+	pngSignature              = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 )
 
 const clipboardWriteAttempts = 12
@@ -238,6 +240,7 @@ func readSystemClipboardText() (string, error) {
 }
 
 func readSystemClipboardEntryOnce(imageDir string, source string) (Entry, error) {
+	var pngData []byte
 	var dib []byte
 	var text string
 	imageAvailable := false
@@ -246,6 +249,15 @@ func readSystemClipboardEntryOnce(imageDir string, source string) (Entry, error)
 		if isClipboardCaptureExcluded() {
 			excluded = true
 			return nil
+		}
+		if pngFmt, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(pngFormatName))); pngFmt != 0 {
+			if available, _, _ := procIsFormatAvailable.Call(pngFmt); available != 0 {
+				rawPNG, readErr := copyClipboardData(pngFmt)
+				if readErr == nil && hasPNGSignature(rawPNG) {
+					pngData = rawPNG
+					return nil
+				}
+			}
 		}
 		for _, format := range []uintptr{cfDIBV5, cfDIB} {
 			if available, _, _ := procIsFormatAvailable.Call(format); available != 0 {
@@ -265,10 +277,17 @@ func readSystemClipboardEntryOnce(imageDir string, source string) (Entry, error)
 	if excluded {
 		return Entry{}, nil
 	}
+	if len(pngData) > 0 {
+		return makeImageEntryFromPNG(pngData, imageDir, source)
+	}
 	if imageAvailable {
 		return makeImageEntryFromDIB(dib, imageDir, source)
 	}
 	return makeTextEntry(text, source), nil
+}
+
+func hasPNGSignature(data []byte) bool {
+	return len(data) >= len(pngSignature) && bytes.Equal(data[:len(pngSignature)], pngSignature)
 }
 
 func isClipboardCaptureExcluded() bool {
@@ -379,7 +398,8 @@ func makeImageEntryFromDIB(dib []byte, imageDir string, source string) (Entry, e
 		return Entry{}, err
 	}
 	var out bytes.Buffer
-	if err := png.Encode(&out, img); err != nil {
+	encoder := png.Encoder{CompressionLevel: png.BestCompression}
+	if err := encoder.Encode(&out, img); err != nil {
 		return Entry{}, err
 	}
 	return makeImageEntryFromImage(img, out.Bytes(), imageDir, source)
@@ -401,37 +421,53 @@ func writePNGToSystemClipboard(data []byte) error {
 	dib := imageToDIB(img)
 
 	return writeClipboardWithRetry(func() error {
-		return writeImageDIBToSystemClipboardOnce(dib)
+		return writeImageToSystemClipboardOnce(dib, data)
 	})
 }
 
-func writeImageDIBToSystemClipboardOnce(dib []byte) error {
+func writeImageToSystemClipboardOnce(dib []byte, pngData []byte) error {
 	return withOpenClipboard(func() error {
 		if ok, _, emptyErr := procEmptyClipboard.Call(); ok == 0 {
 			return fmt.Errorf("empty clipboard: %w", emptyErr)
 		}
 
-		handle, _, allocErr := procGlobalAlloc.Call(gmemMoveable, uintptr(len(dib)))
-		if handle == 0 {
-			return fmt.Errorf("alloc clipboard image: %w", allocErr)
+		// Provide compressed PNG bytes alongside CF_DIB so Chromium/Electron clients paste without re-encoding raw DIB.
+		if len(pngData) > 0 {
+			if pngFmt, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(pngFormatName))); pngFmt != 0 {
+				if err := setClipboardBytes(pngFmt, pngData); err != nil {
+					return err
+				}
+			}
 		}
-		ptr, _, lockErr := procGlobalLock.Call(handle)
-		if ptr == 0 {
-			procGlobalFree.Call(handle)
-			return fmt.Errorf("lock clipboard image: %w", lockErr)
-		}
-		copy(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len(dib)), dib)
-		procGlobalUnlock.Call(handle)
 
-		if result, _, setErr := procSetClipboardData.Call(cfDIB, handle); result == 0 {
-			procGlobalFree.Call(handle)
-			return fmt.Errorf("set clipboard image: %w", setErr)
+		if err := setClipboardBytes(cfDIB, dib); err != nil {
+			return err
 		}
 		if available, _, _ := procIsFormatAvailable.Call(cfDIB); available == 0 {
 			return fmt.Errorf("set clipboard image: image format unavailable after write")
 		}
 		return nil
 	})
+}
+
+func setClipboardBytes(format uintptr, payload []byte) error {
+	handle, _, allocErr := procGlobalAlloc.Call(gmemMoveable, uintptr(len(payload)))
+	if handle == 0 {
+		return fmt.Errorf("alloc clipboard image: %w", allocErr)
+	}
+	ptr, _, lockErr := procGlobalLock.Call(handle)
+	if ptr == 0 {
+		procGlobalFree.Call(handle)
+		return fmt.Errorf("lock clipboard image: %w", lockErr)
+	}
+	copy(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len(payload)), payload)
+	procGlobalUnlock.Call(handle)
+
+	if result, _, setErr := procSetClipboardData.Call(format, handle); result == 0 {
+		procGlobalFree.Call(handle)
+		return fmt.Errorf("set clipboard image: %w", setErr)
+	}
+	return nil
 }
 
 func writeTextToSystemClipboard(text string) error {
@@ -494,7 +530,8 @@ func dibToPNG(dib []byte) ([]byte, error) {
 		return nil, err
 	}
 	var out bytes.Buffer
-	if err := png.Encode(&out, img); err != nil {
+	encoder := png.Encoder{CompressionLevel: png.BestCompression}
+	if err := encoder.Encode(&out, img); err != nil {
 		return nil, err
 	}
 	return out.Bytes(), nil

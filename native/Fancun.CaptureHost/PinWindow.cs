@@ -202,7 +202,7 @@ internal sealed class PinWindow : Window
     {
         try
         {
-            Clipboard.SetImage(_image);
+            NativeClipboard.WritePngWithRetry(_pngBytes);
             ShowFeedback("图片已复制");
         }
         catch

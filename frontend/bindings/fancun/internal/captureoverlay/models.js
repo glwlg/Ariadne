@@ -371,6 +371,13 @@ export class ScreenshotPolicy {
              */
             this["FilenameTemplate"] = "";
         }
+        if (!("Quality" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["Quality"] = 0;
+        }
         if (!("AutoRedact" in $$source)) {
             /**
              * @member
@@ -402,10 +409,10 @@ export class ScreenshotPolicy {
      * @returns {ScreenshotPolicy}
      */
     static createFrom($$source = {}) {
-        const $$createField7_0 = $$createType7;
+        const $$createField8_0 = $$createType7;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("RedactKeywords" in $$parsedSource) {
-            $$parsedSource["RedactKeywords"] = $$createField7_0($$parsedSource["RedactKeywords"]);
+            $$parsedSource["RedactKeywords"] = $$createField8_0($$parsedSource["RedactKeywords"]);
         }
         return new ScreenshotPolicy(/** @type {Partial<ScreenshotPolicy>} */($$parsedSource));
     }

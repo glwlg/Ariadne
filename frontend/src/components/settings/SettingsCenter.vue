@@ -726,7 +726,7 @@ onMounted(() => {
               </label>
 
               <label v-if="activeSettingsPage === 'screenshot'" class="settings-field">
-                <span>截图质量</span>
+                <span>截图质量（100 无损原图，&lt;100 自动保清晰压缩）</span>
                 <input v-model.number="settings.settings.screenshot.quality" class="settings-input" type="number" min="1" max="100" />
               </label>
             </section>
