@@ -175,10 +175,12 @@ func stopWindowsService(service *mgr.Service) error {
 	if status.State == svc.Stopped {
 		return nil
 	}
-	if _, err := service.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
-		return err
+	if status.State != svc.StopPending {
+		if _, err := service.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+			return err
+		}
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		status, err = service.Query()
 		if err != nil {
@@ -189,7 +191,39 @@ func stopWindowsService(service *mgr.Service) error {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+	// If the old service process hangs in StopPending (e.g., blocked ETW/USN call),
+	// terminate its PID so SCM can immediately complete Stop and Delete during upgrades.
+	if status.ProcessId != 0 {
+		_ = terminateProcessByID(status.ProcessId)
+		killDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(killDeadline) {
+			status, err = service.Query()
+			if err != nil {
+				return err
+			}
+			if status.State == svc.Stopped {
+				return nil
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
 	return fmt.Errorf("停止搜索服务超时")
+}
+
+func terminateProcessByID(pid uint32) error {
+	if pid == 0 {
+		return nil
+	}
+	handle, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(handle)
+	if err := windows.TerminateProcess(handle, 1); err != nil {
+		return err
+	}
+	_, _ = windows.WaitForSingleObject(handle, 3000)
+	return nil
 }
 
 func waitWindowsServiceDeleted(manager *mgr.Mgr, serviceName string, timeout time.Duration) error {
