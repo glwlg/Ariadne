@@ -17,15 +17,13 @@ type hostsBackup struct {
 }
 
 func loadProfilesFromSQLite(path string) ([]Profile, bool, error) {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return nil, false, err
-	}
-	defer conn.Close()
-	if err := ensureHostsSchema(conn); err != nil {
-		return nil, false, err
-	}
-	profiles, ok, err := readProfiles(conn)
+	var profiles []Profile
+	var ok bool
+	err := appdb.WithConn(path, "hosts", ensureHostsSchema, func(conn *sqlite.Conn) error {
+		var readErr error
+		profiles, ok, readErr = readProfiles(conn)
+		return readErr
+	})
 	if err != nil || ok {
 		return profiles, ok, err
 	}
@@ -45,15 +43,7 @@ func loadProfilesFromSQLite(path string) ([]Profile, bool, error) {
 }
 
 func saveProfilesToSQLite(path string, profiles []Profile) error {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := ensureHostsSchema(conn); err != nil {
-		return err
-	}
-	return appdb.Immediate(conn, func() error {
+	return appdb.WithTx(path, "hosts", ensureHostsSchema, func(conn *sqlite.Conn) error {
 		if err := sqlitex.Execute(conn, `DELETE FROM hosts_profiles`, nil); err != nil {
 			return err
 		}
@@ -72,6 +62,46 @@ func saveProfilesToSQLite(path string, profiles []Profile) error {
 	})
 }
 
+func upsertHostProfileToSQLite(path string, profile Profile) error {
+	profile = normalizeProfile(profile)
+	if profile.ID == "" || profile.System || profile.ID == systemProfileID {
+		return nil
+	}
+	return appdb.WithTx(path, "hosts", ensureHostsSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `INSERT INTO hosts_profiles(id, title, content, enabled, type, url, updated_at)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+ON CONFLICT(id) DO UPDATE SET
+  title = excluded.title,
+  content = excluded.content,
+  enabled = excluded.enabled,
+  type = excluded.type,
+  url = excluded.url,
+  updated_at = excluded.updated_at`, &sqlitex.ExecOptions{
+			Args: []any{profile.ID, profile.Title, profile.Content, appdb.BoolInt(profile.Enabled), profile.Type, profile.URL, profile.UpdatedAt},
+		})
+	})
+}
+
+func setHostProfileEnabledInSQLite(path string, id string, enabled bool, updatedAt int64) error {
+	if id == "" || id == systemProfileID {
+		return nil
+	}
+	return appdb.WithTx(path, "hosts", ensureHostsSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `UPDATE hosts_profiles SET enabled = ?2, updated_at = ?3 WHERE id = ?1`, &sqlitex.ExecOptions{
+			Args: []any{id, appdb.BoolInt(enabled), updatedAt},
+		})
+	})
+}
+
+func deleteHostProfileFromSQLite(path string, id string) error {
+	if id == "" || id == systemProfileID {
+		return nil
+	}
+	return appdb.WithTx(path, "hosts", ensureHostsSchema, func(conn *sqlite.Conn) error {
+		return appdb.DeleteByKey(conn, "hosts_profiles", "id", id)
+	})
+}
+
 func ensureHostsSchema(conn *sqlite.Conn) error {
 	return sqlitex.ExecScript(conn, `
 CREATE TABLE IF NOT EXISTS hosts_profiles(
@@ -83,7 +113,6 @@ CREATE TABLE IF NOT EXISTS hosts_profiles(
   url TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_hosts_profiles_enabled ON hosts_profiles(enabled);
 CREATE TABLE IF NOT EXISTS hosts_backups(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   created_at INTEGER NOT NULL,
@@ -92,21 +121,12 @@ CREATE TABLE IF NOT EXISTS hosts_backups(
   content TEXT NOT NULL DEFAULT '',
   reason TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_hosts_backups_created_at ON hosts_backups(id DESC);
 `)
 }
 
 func saveHostsBackupToSQLite(path string, backup hostsBackup) (int64, error) {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return 0, err
-	}
-	defer conn.Close()
-	if err := ensureHostsSchema(conn); err != nil {
-		return 0, err
-	}
 	var insertedID int64
-	err = appdb.Immediate(conn, func() error {
+	err := appdb.WithTx(path, "hosts", ensureHostsSchema, func(conn *sqlite.Conn) error {
 		if err := sqlitex.Execute(conn, `INSERT INTO hosts_backups(created_at, created_at_text, hosts_path, content, reason) VALUES (?1, ?2, ?3, ?4, ?5)`, &sqlitex.ExecOptions{
 			Args: []any{backup.CreatedAt, backup.CreatedAtText, backup.HostsPath, backup.Content, backup.Reason},
 		}); err != nil {
@@ -122,15 +142,7 @@ func deleteHostsBackupFromSQLite(path string, id int64) error {
 	if path == "" || id <= 0 {
 		return nil
 	}
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := ensureHostsSchema(conn); err != nil {
-		return err
-	}
-	return appdb.Immediate(conn, func() error {
+	return appdb.WithTx(path, "hosts", ensureHostsSchema, func(conn *sqlite.Conn) error {
 		return sqlitex.Execute(conn, `DELETE FROM hosts_backups WHERE id = ?1`, &sqlitex.ExecOptions{
 			Args: []any{id},
 		})
@@ -138,29 +150,23 @@ func deleteHostsBackupFromSQLite(path string, id int64) error {
 }
 
 func loadLatestHostsBackupFromSQLite(path string) (hostsBackup, bool, error) {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return hostsBackup{}, false, err
-	}
-	defer conn.Close()
-	if err := ensureHostsSchema(conn); err != nil {
-		return hostsBackup{}, false, err
-	}
 	var backup hostsBackup
 	found := false
-	err = sqlitex.Execute(conn, `SELECT id, created_at, created_at_text, hosts_path, content, reason FROM hosts_backups ORDER BY id DESC LIMIT 1`, &sqlitex.ExecOptions{
-		ResultFunc: func(stmt *sqlite.Stmt) error {
-			backup = hostsBackup{
-				ID:            stmt.ColumnInt64(0),
-				CreatedAt:     stmt.ColumnInt64(1),
-				CreatedAtText: stmt.ColumnText(2),
-				HostsPath:     stmt.ColumnText(3),
-				Content:       stmt.ColumnText(4),
-				Reason:        stmt.ColumnText(5),
-			}
-			found = true
-			return nil
-		},
+	err := appdb.WithConn(path, "hosts", ensureHostsSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `SELECT id, created_at, created_at_text, hosts_path, content, reason FROM hosts_backups ORDER BY id DESC LIMIT 1`, &sqlitex.ExecOptions{
+			ResultFunc: func(stmt *sqlite.Stmt) error {
+				backup = hostsBackup{
+					ID:            stmt.ColumnInt64(0),
+					CreatedAt:     stmt.ColumnInt64(1),
+					CreatedAtText: stmt.ColumnText(2),
+					HostsPath:     stmt.ColumnText(3),
+					Content:       stmt.ColumnText(4),
+					Reason:        stmt.ColumnText(5),
+				}
+				found = true
+				return nil
+			},
+		})
 	})
 	if err != nil {
 		return hostsBackup{}, false, err
@@ -169,13 +175,7 @@ func loadLatestHostsBackupFromSQLite(path string) (hostsBackup, bool, error) {
 }
 
 func readProfiles(conn *sqlite.Conn) ([]Profile, bool, error) {
-	count := 0
-	if err := sqlitex.Execute(conn, `SELECT count(*) FROM hosts_profiles`, &sqlitex.ExecOptions{
-		ResultFunc: func(stmt *sqlite.Stmt) error { count = stmt.ColumnInt(0); return nil },
-	}); err != nil || count == 0 {
-		return nil, false, err
-	}
-	profiles := make([]Profile, 0, count)
+	profiles := []Profile{}
 	err := sqlitex.Execute(conn, `SELECT id, title, content, enabled, type, url, updated_at FROM hosts_profiles`, &sqlitex.ExecOptions{
 		ResultFunc: func(stmt *sqlite.Stmt) error {
 			id := stmt.ColumnText(0)
@@ -195,7 +195,7 @@ func readProfiles(conn *sqlite.Conn) ([]Profile, bool, error) {
 			return nil
 		},
 	})
-	if err != nil {
+	if err != nil || len(profiles) == 0 {
 		return nil, false, err
 	}
 	return normalizeProfiles(profiles), true, nil

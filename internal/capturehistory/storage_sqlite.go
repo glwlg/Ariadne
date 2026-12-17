@@ -2,7 +2,6 @@ package capturehistory
 
 import (
 	"slices"
-	"sort"
 
 	"fancun/internal/appdb"
 
@@ -11,15 +10,13 @@ import (
 )
 
 func loadEntriesFromSQLite(path string) ([]Entry, bool, error) {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return nil, false, err
-	}
-	defer conn.Close()
-	if err := ensureCaptureSchema(conn); err != nil {
-		return nil, false, err
-	}
-	entries, ok, err := readCaptureEntries(conn)
+	var entries []Entry
+	var ok bool
+	err := appdb.WithConn(path, "capture", ensureCaptureSchema, func(conn *sqlite.Conn) error {
+		var readErr error
+		entries, ok, readErr = readCaptureEntries(conn)
+		return readErr
+	})
 	if err != nil || ok {
 		return entries, ok, err
 	}
@@ -45,14 +42,6 @@ func loadEntriesFromSQLite(path string) ([]Entry, bool, error) {
 }
 
 func saveEntriesToSQLite(path string, entries []Entry) error {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := ensureCaptureSchema(conn); err != nil {
-		return err
-	}
 	desired := make([]Entry, 0, len(entries))
 	desiredByID := make(map[string]Entry, len(entries))
 	for _, entry := range entries {
@@ -66,7 +55,7 @@ func saveEntriesToSQLite(path string, entries []Entry) error {
 		desired = append(desired, entry)
 		desiredByID[entry.ID] = entry
 	}
-	return appdb.Immediate(conn, func() error {
+	return appdb.WithTx(path, "capture", ensureCaptureSchema, func(conn *sqlite.Conn) error {
 		existingByID, err := readRawCaptureEntryMap(conn)
 		if err != nil {
 			return err
@@ -98,6 +87,95 @@ func saveEntriesToSQLite(path string, entries []Entry) error {
 	})
 }
 
+func upsertAndDeleteCaptureEntriesToSQLite(path string, upserts []Entry, deleteIDs []string) error {
+	if len(upserts) == 0 && len(deleteIDs) == 0 {
+		return nil
+	}
+	return appdb.WithTx(path, "capture", ensureCaptureSchema, func(conn *sqlite.Conn) error {
+		for _, id := range deleteIDs {
+			if id == "" {
+				continue
+			}
+			if err := deleteCaptureEntryByID(conn, id); err != nil {
+				return err
+			}
+		}
+		for _, entry := range upserts {
+			if entry.ID == "" || entry.ImagePath == "" {
+				continue
+			}
+			if err := upsertCaptureEntry(conn, entry); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func setCapturePinnedInSQLite(path string, id string, pinned bool) error {
+	if id == "" {
+		return nil
+	}
+	return appdb.WithTx(path, "capture", ensureCaptureSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `UPDATE capture_entries SET pinned = ?2 WHERE id = ?1`, &sqlitex.ExecOptions{
+			Args: []any{id, appdb.BoolInt(pinned)},
+		})
+	})
+}
+
+func deleteCaptureEntriesFromSQLite(path string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return appdb.WithTx(path, "capture", ensureCaptureSchema, func(conn *sqlite.Conn) error {
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			if err := deleteCaptureEntryByID(conn, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func upsertCaptureEntry(conn *sqlite.Conn, entry Entry) error {
+	if entry.ID == "" || entry.ImagePath == "" {
+		return nil
+	}
+	if err := sqlitex.Execute(conn, `INSERT INTO capture_entries(id, image_path, thumbnail_path, thumbnail_width, thumbnail_height, thumbnail_bytes, saved_path, created_at, source, pinned, width, height, bytes, signature)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+ON CONFLICT(id) DO UPDATE SET
+  image_path = excluded.image_path,
+  thumbnail_path = excluded.thumbnail_path,
+  thumbnail_width = excluded.thumbnail_width,
+  thumbnail_height = excluded.thumbnail_height,
+  thumbnail_bytes = excluded.thumbnail_bytes,
+  saved_path = excluded.saved_path,
+  created_at = excluded.created_at,
+  source = excluded.source,
+  pinned = excluded.pinned,
+  width = excluded.width,
+  height = excluded.height,
+  bytes = excluded.bytes,
+  signature = excluded.signature`, &sqlitex.ExecOptions{
+		Args: []any{entry.ID, entry.ImagePath, entry.ThumbnailPath, entry.ThumbnailWidth, entry.ThumbnailHeight, entry.ThumbnailBytes, entry.SavedPath, entry.CreatedAt, entry.Source, appdb.BoolInt(entry.Pinned), entry.Width, entry.Height, entry.Bytes, entry.Signature},
+	}); err != nil {
+		return err
+	}
+	if err := sqlitex.Execute(conn, `DELETE FROM capture_entry_actions WHERE entry_id = ?1`, &sqlitex.ExecOptions{Args: []any{entry.ID}}); err != nil {
+		return err
+	}
+	if err := sqlitex.Execute(conn, `DELETE FROM capture_entry_tags WHERE entry_id = ?1`, &sqlitex.ExecOptions{Args: []any{entry.ID}}); err != nil {
+		return err
+	}
+	if err := insertOrderedValues(conn, `capture_entry_actions`, entry.ID, entry.Actions); err != nil {
+		return err
+	}
+	return insertOrderedValues(conn, `capture_entry_tags`, entry.ID, entry.Tags)
+}
+
 func ensureCaptureSchema(conn *sqlite.Conn) error {
 	return sqlitex.ExecScript(conn, `
 CREATE TABLE IF NOT EXISTS capture_entries(
@@ -116,8 +194,7 @@ CREATE TABLE IF NOT EXISTS capture_entries(
   bytes INTEGER NOT NULL DEFAULT 0,
   signature TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_capture_entries_created_at ON capture_entries(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_capture_entries_source ON capture_entries(source);
+CREATE INDEX IF NOT EXISTS idx_capture_entries_pinned_created ON capture_entries(pinned DESC, created_at DESC);
 CREATE TABLE IF NOT EXISTS capture_entry_actions(
   entry_id TEXT NOT NULL,
   position INTEGER NOT NULL,
@@ -158,7 +235,7 @@ func readRawCaptureEntryMap(conn *sqlite.Conn) (map[string]Entry, error) {
 
 func readRawCaptureEntries(conn *sqlite.Conn, normalize bool) ([]Entry, error) {
 	entries := []Entry{}
-	err := sqlitex.Execute(conn, `SELECT id, image_path, thumbnail_path, thumbnail_width, thumbnail_height, thumbnail_bytes, saved_path, created_at, source, pinned, width, height, bytes, signature FROM capture_entries ORDER BY created_at DESC`, &sqlitex.ExecOptions{
+	err := sqlitex.Execute(conn, `SELECT id, image_path, thumbnail_path, thumbnail_width, thumbnail_height, thumbnail_bytes, saved_path, created_at, source, pinned, width, height, bytes, signature FROM capture_entries`, &sqlitex.ExecOptions{
 		ResultFunc: func(stmt *sqlite.Stmt) error {
 			entry := Entry{
 				ID:              stmt.ColumnText(0),
@@ -223,16 +300,6 @@ func readAllOrderedValues(conn *sqlite.Conn, table string) (map[string][]string,
 }
 
 func deleteCaptureEntryByID(conn *sqlite.Conn, entryID string) error {
-	if err := sqlitex.Execute(conn, `DELETE FROM capture_entry_actions WHERE entry_id = ?1`, &sqlitex.ExecOptions{
-		Args: []any{entryID},
-	}); err != nil {
-		return err
-	}
-	if err := sqlitex.Execute(conn, `DELETE FROM capture_entry_tags WHERE entry_id = ?1`, &sqlitex.ExecOptions{
-		Args: []any{entryID},
-	}); err != nil {
-		return err
-	}
 	return sqlitex.Execute(conn, `DELETE FROM capture_entries WHERE id = ?1`, &sqlitex.ExecOptions{
 		Args: []any{entryID},
 	})
@@ -333,15 +400,4 @@ func nonEmptyValues(values []string) []string {
 		}
 	}
 	return out
-}
-
-func sortedCaptureIDs(entries []Entry) []string {
-	ids := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if entry.ID != "" {
-			ids = append(ids, entry.ID)
-		}
-	}
-	sort.Strings(ids)
-	return ids
 }

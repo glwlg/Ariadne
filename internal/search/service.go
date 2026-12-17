@@ -280,6 +280,13 @@ func (s *Service) UsageStatus() UsageStatus {
 	return s.state.Status()
 }
 
+func (s *Service) PruneUsage(maxNonFavorite int, maxAge time.Duration) int {
+	if s.state == nil {
+		return 0
+	}
+	return s.state.Prune(maxNonFavorite, maxAge)
+}
+
 func (s *Service) ClearUsage() ClearUsageResult {
 	if s.state == nil {
 		return ClearUsageResult{OK: true, Message: "没有可清理的搜索收藏或最近使用记录"}
@@ -392,12 +399,17 @@ func matches(result contracts.SearchResult, query string) bool {
 }
 
 func (s *Service) applyUsageState(results []contracts.SearchResult) []contracts.SearchResult {
-	if s.state == nil {
+	if s.state == nil || len(results) == 0 {
 		return results
 	}
+	ids := make([]string, len(results))
+	for i := range results {
+		ids[i] = results[i].ID
+	}
+	records := s.state.LookupBatch(ids)
 	now := time.Now()
 	for i := range results {
-		record := s.state.Get(results[i].ID)
+		record := records[results[i].ID]
 		results[i].Score += usageBoost(record, now)
 		results[i].Actions = append([]contracts.PreviewAction(nil), results[i].Actions...)
 		results[i].Tags = append([]string(nil), results[i].Tags...)

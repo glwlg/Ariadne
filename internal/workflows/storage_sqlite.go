@@ -15,15 +15,13 @@ type workflowState struct {
 }
 
 func loadWorkflowStateFromSQLite(path string) (workflowState, bool, error) {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return workflowState{}, false, err
-	}
-	defer conn.Close()
-	if err := ensureWorkflowSchema(conn); err != nil {
-		return workflowState{}, false, err
-	}
-	state, ok, err := readWorkflowState(conn)
+	var state workflowState
+	var ok bool
+	err := appdb.WithConn(path, "workflows", ensureWorkflowSchema, func(conn *sqlite.Conn) error {
+		var readErr error
+		state, ok, readErr = readWorkflowState(conn)
+		return readErr
+	})
 	if err != nil || ok {
 		return state, ok, err
 	}
@@ -49,15 +47,7 @@ func loadWorkflowStateFromSQLite(path string) (workflowState, bool, error) {
 }
 
 func saveWorkflowStateToSQLite(path string, state workflowState) error {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := ensureWorkflowSchema(conn); err != nil {
-		return err
-	}
-	return appdb.Immediate(conn, func() error {
+	return appdb.WithTx(path, "workflows", ensureWorkflowSchema, func(conn *sqlite.Conn) error {
 		for _, stmt := range []string{`DELETE FROM workflow_steps`, `DELETE FROM workflow_removed`, `DELETE FROM workflows`} {
 			if err := sqlitex.Execute(conn, stmt, nil); err != nil {
 				return err
@@ -107,13 +97,7 @@ CREATE TABLE IF NOT EXISTS workflow_removed(
 }
 
 func readWorkflowState(conn *sqlite.Conn) (workflowState, bool, error) {
-	count := 0
-	if err := sqlitex.Execute(conn, `SELECT count(*) FROM workflows`, &sqlitex.ExecOptions{
-		ResultFunc: func(stmt *sqlite.Stmt) error { count = stmt.ColumnInt(0); return nil },
-	}); err != nil || count == 0 {
-		return workflowState{}, false, err
-	}
-	state := workflowState{Workflows: make([]Workflow, 0, count), Removed: map[string]bool{}}
+	state := workflowState{Workflows: []Workflow{}, Removed: map[string]bool{}}
 	err := sqlitex.Execute(conn, `SELECT id, name, description, updated_at FROM workflows`, &sqlitex.ExecOptions{
 		ResultFunc: func(stmt *sqlite.Stmt) error {
 			state.Workflows = append(state.Workflows, Workflow{
@@ -128,17 +112,6 @@ func readWorkflowState(conn *sqlite.Conn) (workflowState, bool, error) {
 	if err != nil {
 		return workflowState{}, false, err
 	}
-	stepsByWorkflow, err := readAllWorkflowSteps(conn)
-	if err != nil {
-		return workflowState{}, false, err
-	}
-	for index := range state.Workflows {
-		if steps, ok := stepsByWorkflow[state.Workflows[index].ID]; ok {
-			state.Workflows[index].Steps = steps
-		} else {
-			state.Workflows[index].Steps = []Step{}
-		}
-	}
 	if err := sqlitex.Execute(conn, `SELECT id FROM workflow_removed`, &sqlitex.ExecOptions{
 		ResultFunc: func(stmt *sqlite.Stmt) error {
 			state.Removed[stmt.ColumnText(0)] = true
@@ -147,7 +120,23 @@ func readWorkflowState(conn *sqlite.Conn) (workflowState, bool, error) {
 	}); err != nil {
 		return workflowState{}, false, err
 	}
-	sortWorkflows(state.Workflows)
+	if len(state.Workflows) == 0 && len(state.Removed) == 0 {
+		return workflowState{}, false, nil
+	}
+	if len(state.Workflows) > 0 {
+		stepsByWorkflow, err := readAllWorkflowSteps(conn)
+		if err != nil {
+			return workflowState{}, false, err
+		}
+		for index := range state.Workflows {
+			if steps, ok := stepsByWorkflow[state.Workflows[index].ID]; ok {
+				state.Workflows[index].Steps = steps
+			} else {
+				state.Workflows[index].Steps = []Step{}
+			}
+		}
+		sortWorkflows(state.Workflows)
+	}
 	return state, true, nil
 }
 

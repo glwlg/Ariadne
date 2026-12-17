@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"fancun/internal/aiclient"
 	"fancun/internal/airplay"
 	"fancun/internal/apitesting"
+	"fancun/internal/appdb"
 	"fancun/internal/applog"
 	"fancun/internal/apps"
 	"fancun/internal/appupdate"
@@ -217,6 +219,7 @@ func main() {
 		}),
 	)
 
+	maintenanceCtx, stopMaintenance := context.WithCancel(context.Background())
 	app := application.New(application.Options{
 		Name:        "Fancun",
 		Description: "Fancun desktop productivity tools",
@@ -227,6 +230,7 @@ func main() {
 		SingleInstance: shellManager.SingleInstanceOptions(),
 		OnShutdown: func() {
 			log.Println("Fancun shutting down")
+			stopMaintenance()
 			if result := airplayService.Stop(); !result.OK {
 				log.Printf("stop airplay: %s", result.Message)
 			}
@@ -242,6 +246,8 @@ func main() {
 			}
 			fileSearchService.Close()
 			clipboardService.StopWatcher()
+			captureService.Flush()
+			appdb.CloseAll()
 			if err := logService.Stop(); err != nil {
 				log.Printf("stop app log: %v", err)
 			}
@@ -295,6 +301,16 @@ func main() {
 	clipboardhistory.RegisterChangeHandler(clipboardService, func() {
 		app.Event.Emit("fancun:clipboard-updated")
 	})
+	capturehistory.RegisterDeleteHandler(captureService, func(ids []string) {
+		for _, id := range ids {
+			imageIndexService.RemoveBySource(imageindex.SourceCaptureHistory, id)
+		}
+	})
+	clipboardhistory.RegisterDeleteHandler(clipboardService, func(ids []string) {
+		for _, id := range ids {
+			imageIndexService.RemoveBySource(imageindex.SourceClipboardHistory, id)
+		}
+	})
 	pinnedImageService.Attach(app)
 	toolWindowService.Attach(app)
 
@@ -328,13 +344,31 @@ func main() {
 	deferStartupMaintenance(func() {
 		latest := settingsService.GetSettings()
 		applyOCRAIRuntime(ocrService, latest.AI)
-		applyRetentionPolicies(captureService, clipboardService, imageIndexService, latest.History)
 		clipboardService.ApplyWatcherSettings(latest.History.PrivacyMode, latest.History.ClipboardEnabled)
+		// Run user-visible readiness tasks concurrently ahead of retention & thumbnail backfill.
+		go appService.Shortcuts()
+		go toolwindows.WarmLauncher(toolWindowService)
+		go fileSearchService.StartIndexing()
+
+		applyRetentionPolicies(captureService, clipboardService, imageIndexService, latest.History)
 		capturehistory.BackfillThumbnails(captureService)
 		clipboardhistory.BackfillThumbnails(clipboardService)
-		appService.Shortcuts()
-		toolwindows.WarmLauncher(toolWindowService)
-		fileSearchService.StartIndexing()
+		captureService.PruneOrphanFiles(10 * time.Minute)
+		clipboardService.PruneOrphanFiles(10 * time.Minute)
+		searchService.PruneUsage(2000, 180*24*time.Hour)
+		if err := appdb.Maintain(settingsService.ConfigPath()); err != nil {
+			log.Printf("sqlite startup maintain: %v", err)
+		}
+		startPeriodicMaintenance(maintenanceCtx, 6*time.Hour, func() {
+			current := settingsService.GetSettings()
+			applyRetentionPolicies(captureService, clipboardService, imageIndexService, current.History)
+			captureService.PruneOrphanFiles(10 * time.Minute)
+			clipboardService.PruneOrphanFiles(10 * time.Minute)
+			searchService.PruneUsage(2000, 180*24*time.Hour)
+			if err := appdb.Maintain(settingsService.ConfigPath()); err != nil {
+				log.Printf("sqlite periodic maintain: %v", err)
+			}
+		})
 	})
 
 	if err := app.Run(); err != nil {
@@ -384,6 +418,24 @@ func deferStartupMaintenance(fn func()) {
 	}()
 }
 
+func startPeriodicMaintenance(ctx context.Context, interval time.Duration, fn func()) {
+	if interval <= 0 || fn == nil {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				fn()
+			}
+		}
+	}()
+}
+
 func applyRetentionPolicies(
 	captureService *capturehistory.Service,
 	clipboardService *clipboardhistory.Service,
@@ -402,11 +454,39 @@ func applyFileSearchRuntime(service *filesearch.Service, config settings.SearchS
 
 func fileSearchPolicyProvider(args []string) filesearch.PolicyProvider {
 	configPath := fileSearchSettingsConfigPath(args)
-	return func() filesearch.FileSearchPolicy {
-		if strings.TrimSpace(configPath) != "" {
-			return fileSearchPolicyFromSettings(settings.NewServiceWithPaths(configPath, "").GetSettings().Search)
+	dbPath := appdb.DatabasePathForPath(configPath)
+	if dbPath == "" {
+		dbPath = appdb.DatabasePathForPath(settings.DefaultConfigPath())
+	}
+	type fileStamp struct {
+		exists  bool
+		modNano int64
+		size    int64
+	}
+	readStamp := func(path string) fileStamp {
+		if path == "" {
+			return fileStamp{}
 		}
-		return fileSearchPolicyFromSettings(settings.NewService().GetSettings().Search)
+		info, err := os.Stat(path)
+		if err != nil {
+			return fileStamp{}
+		}
+		return fileStamp{exists: true, modNano: info.ModTime().UnixNano(), size: info.Size()}
+	}
+	var lastDB, lastWAL fileStamp
+	var cached filesearch.FileSearchPolicy
+	hasCached := false
+	return func() filesearch.FileSearchPolicy {
+		curDB := readStamp(dbPath)
+		curWAL := readStamp(dbPath + "-wal")
+		if hasCached && curDB == lastDB && curWAL == lastWAL {
+			return cached
+		}
+		cached = fileSearchPolicyFromSettings(settings.LoadSearchSettingsReadOnly(configPath))
+		lastDB = curDB
+		lastWAL = curWAL
+		hasCached = true
+		return cached
 	}
 }
 

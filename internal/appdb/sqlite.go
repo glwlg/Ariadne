@@ -19,19 +19,17 @@ func OpenForPath(path string) (*sqlite.Conn, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 		return nil, err
 	}
-	conn, err := sqlite.OpenConn(dbPath, sqlite.OpenReadWrite, sqlite.OpenCreate, sqlite.OpenWAL)
+	conn, err := sqlite.OpenConn(dbPath, sqlite.OpenReadWrite, sqlite.OpenCreate)
 	if err != nil {
 		return nil, err
 	}
-	for _, pragma := range []string{
-		`PRAGMA foreign_keys = ON`,
-		`PRAGMA synchronous = NORMAL`,
-		`PRAGMA busy_timeout = 5000`,
-	} {
-		if err := sqlitex.Execute(conn, pragma, nil); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
+	if err := prepareConnection(conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if err := initializeDatabaseOnce(conn); err != nil {
+		_ = conn.Close()
+		return nil, err
 	}
 	return conn, nil
 }
@@ -75,20 +73,14 @@ func LegacyLoadJSON(path string, key string, target any) (bool, error) {
 }
 
 func DropLegacyDocument(path string, key string) error {
-	conn, err := OpenForPath(path)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := ensureSchema(conn); err != nil {
-		return err
-	}
 	key = strings.TrimSpace(strings.ToLower(key))
 	if key == "" {
 		key = documentKeyForPath(path)
 	}
-	return sqlitex.Execute(conn, `DELETE FROM state_documents WHERE key = ?1`, &sqlitex.ExecOptions{
-		Args: []any{key},
+	return WithConn(path, "state_documents", ensureSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `DELETE FROM state_documents WHERE key = ?1`, &sqlitex.ExecOptions{
+			Args: []any{key},
+		})
 	})
 }
 
@@ -96,12 +88,11 @@ func readLegacyDocumentPayload(path string, key string) ([]byte, bool, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, false, nil
 	}
-	conn, err := OpenForPath(path)
-	if err != nil {
-		return nil, false, err
-	}
-	defer conn.Close()
-	if err := ensureSchema(conn); err != nil {
+	dbPath := DatabasePathForPath(path)
+	if _, err := os.Stat(dbPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
 		return nil, false, err
 	}
 	if strings.TrimSpace(key) != "" {
@@ -109,7 +100,14 @@ func readLegacyDocumentPayload(path string, key string) ([]byte, bool, error) {
 	} else {
 		key = documentKeyForPath(path)
 	}
-	return readStateDocumentPayload(conn, key)
+	var raw []byte
+	var ok bool
+	err := WithConn(path, "state_documents", ensureSchema, func(conn *sqlite.Conn) error {
+		var readErr error
+		raw, ok, readErr = readStateDocumentPayload(conn, key)
+		return readErr
+	})
+	return raw, ok, err
 }
 
 func BoolInt(value bool) int {

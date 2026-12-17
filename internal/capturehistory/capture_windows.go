@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -287,20 +288,31 @@ func activeWindowBounds() (ScreenBounds, error) {
 	return intersectBounds(bounds, virtualScreenBounds())
 }
 
+var (
+	monitorBoundsMu       sync.Mutex
+	monitorBoundsTarget   *[]ScreenBounds
+	monitorBoundsCallback = syscall.NewCallback(enumMonitorBoundsCallback)
+)
+
+func enumMonitorBoundsCallback(monitor uintptr, hdc uintptr, rect uintptr, data uintptr) uintptr {
+	info := monitorInfo{Size: uint32(unsafe.Sizeof(monitorInfo{}))}
+	ok, _, _ := procGetMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&info)))
+	if ok != 0 && monitorBoundsTarget != nil {
+		bound := rectToBounds(info.Monitor)
+		if bound.Width > 0 && bound.Height > 0 {
+			*monitorBoundsTarget = append(*monitorBoundsTarget, bound)
+		}
+	}
+	return 1
+}
+
 func monitorBounds() []ScreenBounds {
 	bounds := []ScreenBounds{}
-	callback := syscall.NewCallback(func(monitor uintptr, hdc uintptr, rect uintptr, data uintptr) uintptr {
-		info := monitorInfo{Size: uint32(unsafe.Sizeof(monitorInfo{}))}
-		ok, _, _ := procGetMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&info)))
-		if ok != 0 {
-			bound := rectToBounds(info.Monitor)
-			if bound.Width > 0 && bound.Height > 0 {
-				bounds = append(bounds, bound)
-			}
-		}
-		return 1
-	})
-	procEnumDisplayMonitors.Call(0, 0, callback, 0)
+	monitorBoundsMu.Lock()
+	monitorBoundsTarget = &bounds
+	procEnumDisplayMonitors.Call(0, 0, monitorBoundsCallback, 0)
+	monitorBoundsTarget = nil
+	monitorBoundsMu.Unlock()
 	if len(bounds) == 0 {
 		bounds = append(bounds, virtualScreenBounds())
 	}

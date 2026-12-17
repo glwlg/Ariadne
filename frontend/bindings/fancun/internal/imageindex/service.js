@@ -68,6 +68,15 @@ export function List(query, limit) {
 }
 
 /**
+ * @param {string} source
+ * @param {string} sourceID
+ * @returns {$CancellablePromise<void>}
+ */
+export function RemoveBySource(source, sourceID) {
+    return $Call.ByID(2616451367, source, sourceID);
+}
+
+/**
  * @param {string} query
  * @returns {$CancellablePromise<contracts$0.SearchResult[]>}
  */

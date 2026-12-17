@@ -9,6 +9,9 @@ import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Cr
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import * as contracts$0 from "../contracts/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as time$0 from "../../../time/models.js";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -117,6 +120,13 @@ export function Entry(id) {
 }
 
 /**
+ * @returns {$CancellablePromise<void>}
+ */
+export function Flush() {
+    return $Call.ByID(2687189126);
+}
+
+/**
  * @param {string} id
  * @returns {$CancellablePromise<string>}
  */
@@ -150,6 +160,14 @@ export function List(query, limit) {
     return $Call.ByID(2499816584, query, limit).then(/** @type {($result: any) => any} */(($result) => {
         return $$createType3($result);
     }));
+}
+
+/**
+ * @param {time$0.Duration} minAge
+ * @returns {$CancellablePromise<number>}
+ */
+export function PruneOrphanFiles(minAge) {
+    return $Call.ByID(947784593, minAge);
 }
 
 /**

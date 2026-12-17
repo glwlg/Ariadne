@@ -135,3 +135,50 @@ INSERT INTO child(parent_id, pos) VALUES ('p1', 0), ('p1', 1);
 		t.Fatalf("expected ON DELETE CASCADE to remove child rows, got %d", childCount)
 	}
 }
+
+func TestPoolReusePragmasSchemaOnceAndMaintain(t *testing.T) {
+	prev := forcePoolDuringTests
+	forcePoolDuringTests = true
+	t.Cleanup(func() {
+		CloseAll()
+		forcePoolDuringTests = prev
+	})
+
+	dbFile := filepath.Join(t.TempDir(), "pooled.json")
+	ensureCalls := 0
+	ensure := func(conn *sqlite.Conn) error {
+		ensureCalls++
+		return sqlitex.ExecScript(conn, `CREATE TABLE IF NOT EXISTS items(id TEXT PRIMARY KEY, body TEXT NOT NULL);`)
+	}
+
+	if err := WithTx(dbFile, "items_test", ensure, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `INSERT INTO items(id, body) VALUES ('a', 'hello')`, nil)
+	}); err != nil {
+		t.Fatalf("WithTx insert: %v", err)
+	}
+	if err := WithConn(dbFile, "items_test", ensure, func(conn *sqlite.Conn) error {
+		var tempStore, cacheSize int
+		_ = sqlitex.ExecuteTransient(conn, `PRAGMA temp_store`, &sqlitex.ExecOptions{
+			ResultFunc: func(stmt *sqlite.Stmt) error { tempStore = stmt.ColumnInt(0); return nil },
+		})
+		_ = sqlitex.ExecuteTransient(conn, `PRAGMA cache_size`, &sqlitex.ExecOptions{
+			ResultFunc: func(stmt *sqlite.Stmt) error { cacheSize = stmt.ColumnInt(0); return nil },
+		})
+		if tempStore != 2 {
+			t.Fatalf("expected temp_store=MEMORY(2), got %d", tempStore)
+		}
+		if cacheSize != -8000 {
+			t.Fatalf("expected cache_size=-8000, got %d", cacheSize)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithConn verify: %v", err)
+	}
+	if ensureCalls != 1 {
+		t.Fatalf("expected ensureSchema to run once per pool, got %d", ensureCalls)
+	}
+	if err := Maintain(dbFile); err != nil {
+		t.Fatalf("Maintain failed: %v", err)
+	}
+	CloseForPath(dbFile)
+}

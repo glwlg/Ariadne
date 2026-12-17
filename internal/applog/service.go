@@ -123,8 +123,17 @@ func (s *Service) rotateLocked() error {
 	if err != nil {
 		return err
 	}
+	reopen := func() {
+		if f, openErr := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); openErr == nil {
+			s.file = f
+			if info, statErr := f.Stat(); statErr == nil {
+				s.bytes = info.Size()
+			}
+		}
+	}
 	oldest := s.path + "." + strconv.Itoa(logBackupCount)
 	if err := os.Remove(oldest); err != nil && !errors.Is(err, os.ErrNotExist) {
+		reopen()
 		return err
 	}
 	for i := logBackupCount - 1; i >= 0; i-- {
@@ -133,6 +142,7 @@ func (s *Service) rotateLocked() error {
 			source += "." + strconv.Itoa(i)
 		}
 		if err := os.Rename(source, s.path+"."+strconv.Itoa(i+1)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			reopen()
 			return err
 		}
 	}

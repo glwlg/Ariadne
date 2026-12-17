@@ -11,15 +11,13 @@ import (
 )
 
 func loadImageIndexFromSQLite(path string) ([]Entry, bool, error) {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return nil, false, err
-	}
-	defer conn.Close()
-	if err := ensureImageIndexSchema(conn); err != nil {
-		return nil, false, err
-	}
-	entries, ok, err := readImageIndexEntries(conn)
+	var entries []Entry
+	var ok bool
+	err := appdb.WithConn(path, "imageindex", ensureImageIndexSchema, func(conn *sqlite.Conn) error {
+		var readErr error
+		entries, ok, readErr = readImageIndexEntries(conn)
+		return readErr
+	})
 	if err != nil || ok {
 		return entries, ok, err
 	}
@@ -39,15 +37,7 @@ func loadImageIndexFromSQLite(path string) ([]Entry, bool, error) {
 }
 
 func saveImageIndexToSQLite(path string, entries []Entry) error {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := ensureImageIndexSchema(conn); err != nil {
-		return err
-	}
-	return appdb.Immediate(conn, func() error {
+	return appdb.WithTx(path, "imageindex", ensureImageIndexSchema, func(conn *sqlite.Conn) error {
 		if err := sqlitex.Execute(conn, `DELETE FROM image_index_lines`, nil); err != nil {
 			return err
 		}
@@ -56,6 +46,66 @@ func saveImageIndexToSQLite(path string, entries []Entry) error {
 		}
 		for _, entry := range entries {
 			if err := insertImageIndexEntry(conn, entry); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func upsertImageIndexEntryToSQLite(path string, entry Entry) error {
+	entry = normalizeEntry(entry)
+	if entry.ID == "" {
+		return nil
+	}
+	return appdb.WithTx(path, "imageindex", ensureImageIndexSchema, func(conn *sqlite.Conn) error {
+		if err := sqlitex.Execute(conn, `INSERT INTO image_index_entries(id, source, source_id, image_path, text, provider, created_at, indexed_at, width, height, ok, sensitive, redacted, error, recognized_at)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+ON CONFLICT(id) DO UPDATE SET
+  source = excluded.source,
+  source_id = excluded.source_id,
+  image_path = excluded.image_path,
+  text = excluded.text,
+  provider = excluded.provider,
+  created_at = excluded.created_at,
+  indexed_at = excluded.indexed_at,
+  width = excluded.width,
+  height = excluded.height,
+  ok = excluded.ok,
+  sensitive = excluded.sensitive,
+  redacted = excluded.redacted,
+  error = excluded.error,
+  recognized_at = excluded.recognized_at`, &sqlitex.ExecOptions{
+			Args: []any{entry.ID, entry.Source, entry.SourceID, entry.ImagePath, entry.Text, entry.Provider, entry.CreatedAt, entry.IndexedAt, entry.Width, entry.Height, appdb.BoolInt(entry.OK), appdb.BoolInt(entry.Sensitive), appdb.BoolInt(entry.Redacted), entry.Error, entry.RecognizedAt},
+		}); err != nil {
+			return err
+		}
+		if err := sqlitex.Execute(conn, `DELETE FROM image_index_lines WHERE entry_id = ?1`, &sqlitex.ExecOptions{
+			Args: []any{entry.ID},
+		}); err != nil {
+			return err
+		}
+		for position, line := range entry.Lines {
+			if err := sqlitex.Execute(conn, `INSERT INTO image_index_lines(entry_id, position, text, confidence, x, y, width, height) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`, &sqlitex.ExecOptions{
+				Args: []any{entry.ID, position, line.Text, line.Confidence, line.Rect.X, line.Rect.Y, line.Rect.Width, line.Rect.Height},
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func deleteImageIndexEntriesFromSQLite(path string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return appdb.WithTx(path, "imageindex", ensureImageIndexSchema, func(conn *sqlite.Conn) error {
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			if err := appdb.DeleteByKey(conn, "image_index_entries", "id", id); err != nil {
 				return err
 			}
 		}
@@ -83,7 +133,6 @@ CREATE TABLE IF NOT EXISTS image_index_entries(
   recognized_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_image_index_source ON image_index_entries(source, source_id);
-CREATE INDEX IF NOT EXISTS idx_image_index_indexed_at ON image_index_entries(indexed_at DESC);
 CREATE TABLE IF NOT EXISTS image_index_lines(
   entry_id TEXT NOT NULL,
   position INTEGER NOT NULL,
@@ -100,13 +149,7 @@ CREATE TABLE IF NOT EXISTS image_index_lines(
 }
 
 func readImageIndexEntries(conn *sqlite.Conn) ([]Entry, bool, error) {
-	count := 0
-	if err := sqlitex.Execute(conn, `SELECT count(*) FROM image_index_entries`, &sqlitex.ExecOptions{
-		ResultFunc: func(stmt *sqlite.Stmt) error { count = stmt.ColumnInt(0); return nil },
-	}); err != nil || count == 0 {
-		return nil, false, err
-	}
-	entries := make([]Entry, 0, count)
+	entries := []Entry{}
 	err := sqlitex.Execute(conn, `SELECT id, source, source_id, image_path, text, provider, created_at, indexed_at, width, height, ok, sensitive, redacted, error, recognized_at FROM image_index_entries`, &sqlitex.ExecOptions{
 		ResultFunc: func(stmt *sqlite.Stmt) error {
 			entries = append(entries, Entry{
@@ -129,17 +172,42 @@ func readImageIndexEntries(conn *sqlite.Conn) ([]Entry, bool, error) {
 			return nil
 		},
 	})
+	if err != nil || len(entries) == 0 {
+		return nil, false, err
+	}
+	linesByEntry, err := readAllImageIndexLines(conn)
 	if err != nil {
 		return nil, false, err
 	}
 	for index := range entries {
-		lines, err := readImageIndexLines(conn, entries[index].ID)
-		if err != nil {
-			return nil, false, err
+		if lines, ok := linesByEntry[entries[index].ID]; ok {
+			entries[index].Lines = lines
+		} else {
+			entries[index].Lines = []ocr.Line{}
 		}
-		entries[index].Lines = lines
 	}
 	return normalizeEntries(entries), true, nil
+}
+
+func readAllImageIndexLines(conn *sqlite.Conn) (map[string][]ocr.Line, error) {
+	linesByEntry := make(map[string][]ocr.Line)
+	err := sqlitex.Execute(conn, `SELECT entry_id, text, confidence, x, y, width, height FROM image_index_lines ORDER BY entry_id, position`, &sqlitex.ExecOptions{
+		ResultFunc: func(stmt *sqlite.Stmt) error {
+			entryID := stmt.ColumnText(0)
+			linesByEntry[entryID] = append(linesByEntry[entryID], ocr.Line{
+				Text:       stmt.ColumnText(1),
+				Confidence: stmt.ColumnFloat(2),
+				Rect: ocr.Rect{
+					X:      stmt.ColumnInt(3),
+					Y:      stmt.ColumnInt(4),
+					Width:  stmt.ColumnInt(5),
+					Height: stmt.ColumnInt(6),
+				},
+			})
+			return nil
+		},
+	})
+	return linesByEntry, err
 }
 
 func insertImageIndexEntry(conn *sqlite.Conn, entry Entry) error {
@@ -161,27 +229,6 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`, &sql
 		}
 	}
 	return nil
-}
-
-func readImageIndexLines(conn *sqlite.Conn, entryID string) ([]ocr.Line, error) {
-	lines := []ocr.Line{}
-	err := sqlitex.Execute(conn, `SELECT text, confidence, x, y, width, height FROM image_index_lines WHERE entry_id = ?1 ORDER BY position`, &sqlitex.ExecOptions{
-		Args: []any{entryID},
-		ResultFunc: func(stmt *sqlite.Stmt) error {
-			lines = append(lines, ocr.Line{
-				Text:       stmt.ColumnText(0),
-				Confidence: stmt.ColumnFloat(1),
-				Rect: ocr.Rect{
-					X:      stmt.ColumnInt(2),
-					Y:      stmt.ColumnInt(3),
-					Width:  stmt.ColumnInt(4),
-					Height: stmt.ColumnInt(5),
-				},
-			})
-			return nil
-		},
-	})
-	return lines, err
 }
 
 func normalizeEntries(entries []Entry) []Entry {

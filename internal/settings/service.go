@@ -2,7 +2,6 @@ package settings
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -336,17 +335,28 @@ func (s *Service) load() {
 	}
 }
 
+func DefaultConfigPath() string {
+	return defaultConfigPath()
+}
+
+func LoadSearchSettingsReadOnly(configPath string) SearchSettings {
+	path := strings.TrimSpace(configPath)
+	if path == "" {
+		path = defaultConfigPath()
+	}
+	if loaded, ok, err := loadSearchSettingsReadOnlyFromSQLite(path); err == nil && ok {
+		tmp := defaultSettings()
+		tmp.Search = loaded
+		return normalizeSettings(tmp).Search
+	}
+	return defaultSettings().Search
+}
+
 func (s *Service) saveLocked() error {
 	if s.configPath == "" {
 		return nil
 	}
-	if err := saveSettingsToSQLite(s.configPath, s.settings); err != nil {
-		return err
-	}
-	if _, err := readSettingsFile(s.configPath); err != nil {
-		return fmt.Errorf("settings write could not be read back: %w", err)
-	}
-	return nil
+	return saveSettingsToSQLite(s.configPath, s.settings)
 }
 
 func readSettingsFile(path string) (AppSettings, error) {

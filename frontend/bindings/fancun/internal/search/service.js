@@ -9,6 +9,9 @@ import { Call as $Call, CancellablePromise as $CancellablePromise, Create as $Cr
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import * as contracts$0 from "../contracts/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as time$0 from "../../../time/models.js";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -30,6 +33,15 @@ export function PerformanceStatus() {
     return $Call.ByID(955245038).then(/** @type {($result: any) => any} */(($result) => {
         return $$createType1($result);
     }));
+}
+
+/**
+ * @param {number} maxNonFavorite
+ * @param {time$0.Duration} maxAge
+ * @returns {$CancellablePromise<number>}
+ */
+export function PruneUsage(maxNonFavorite, maxAge) {
+    return $Call.ByID(1904152025, maxNonFavorite, maxAge);
 }
 
 /**

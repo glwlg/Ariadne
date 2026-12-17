@@ -10,15 +10,13 @@ import (
 )
 
 func loadNetworkMiniConfigFromSQLite(path string, fallback networkMiniConfig) (networkMiniConfig, bool, error) {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return fallback, false, err
-	}
-	defer conn.Close()
-	if err := ensureToolWindowSchema(conn); err != nil {
-		return fallback, false, err
-	}
-	config, ok, err := readNetworkMiniConfig(conn, fallback)
+	config := fallback
+	ok := false
+	err := appdb.WithConn(path, "toolwindows", ensureToolWindowSchema, func(conn *sqlite.Conn) error {
+		var readErr error
+		config, ok, readErr = readNetworkMiniConfig(conn, fallback)
+		return readErr
+	})
 	if err != nil || ok {
 		return config, ok, err
 	}
@@ -58,19 +56,15 @@ func loadNetworkMiniConfigFromSQLite(path string, fallback networkMiniConfig) (n
 }
 
 func saveNetworkMiniConfigToSQLite(path string, config networkMiniConfig) error {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := ensureToolWindowSchema(conn); err != nil {
-		return err
-	}
-	return appdb.Immediate(conn, func() error {
-		if err := sqlitex.Execute(conn, `DELETE FROM tool_window_network_mini`, nil); err != nil {
-			return err
-		}
-		return sqlitex.Execute(conn, `INSERT INTO tool_window_network_mini(id, anchor, screen_mode, screen_id, auto_hide_fullscreen, visible) VALUES (1, ?1, ?2, ?3, ?4, ?5)`, &sqlitex.ExecOptions{
+	return appdb.WithTx(path, "toolwindows", ensureToolWindowSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `INSERT INTO tool_window_network_mini(id, anchor, screen_mode, screen_id, auto_hide_fullscreen, visible)
+VALUES (1, ?1, ?2, ?3, ?4, ?5)
+ON CONFLICT(id) DO UPDATE SET
+  anchor = excluded.anchor,
+  screen_mode = excluded.screen_mode,
+  screen_id = excluded.screen_id,
+  auto_hide_fullscreen = excluded.auto_hide_fullscreen,
+  visible = excluded.visible`, &sqlitex.ExecOptions{
 			Args: []any{config.Anchor, config.ScreenMode, config.ScreenID, appdb.BoolInt(config.AutoHideFullscreen), appdb.BoolInt(config.Visible)},
 		})
 	})

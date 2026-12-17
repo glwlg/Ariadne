@@ -62,6 +62,60 @@ func (s *StateStore) Get(resultID string) UsageRecord {
 	return s.records[resultID]
 }
 
+func (s *StateStore) LookupBatch(ids []string) map[string]UsageRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]UsageRecord, len(ids))
+	for _, id := range ids {
+		if rec, ok := s.records[id]; ok {
+			out[id] = rec
+		}
+	}
+	return out
+}
+
+func (s *StateStore) Prune(maxNonFavorite int, maxAge time.Duration) int {
+	if maxNonFavorite <= 0 && maxAge <= 0 {
+		return 0
+	}
+	cutoffMs := int64(0)
+	if maxAge > 0 {
+		cutoffMs = time.Now().Add(-maxAge).UnixMilli()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nonFavorites := make([]UsageRecord, 0, len(s.records))
+	var removeIDs []string
+	for _, rec := range s.records {
+		if rec.Favorite {
+			continue
+		}
+		if cutoffMs > 0 && rec.LastUsedAt > 0 && rec.LastUsedAt < cutoffMs {
+			removeIDs = append(removeIDs, rec.ResultID)
+			continue
+		}
+		nonFavorites = append(nonFavorites, rec)
+	}
+	if maxNonFavorite > 0 && len(nonFavorites) > maxNonFavorite {
+		sortUsageRecords(nonFavorites)
+		for _, rec := range nonFavorites[maxNonFavorite:] {
+			removeIDs = append(removeIDs, rec.ResultID)
+		}
+	}
+	if len(removeIDs) == 0 {
+		return 0
+	}
+	if s.path != "" {
+		if err := deleteUsageRecordsFromSQLite(s.path, removeIDs); err != nil {
+			return 0
+		}
+	}
+	for _, id := range removeIDs {
+		delete(s.records, id)
+	}
+	return len(removeIDs)
+}
+
 func (s *StateStore) RecordUse(resultID string) (UsageRecord, error) {
 	resultID = strings.TrimSpace(resultID)
 	if resultID == "" {

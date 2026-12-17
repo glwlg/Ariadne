@@ -120,13 +120,22 @@ type Service struct {
 	thumbnailDir     string
 	entries          []Entry
 	maxEntries       int
+	maxStorageMB     int
+	keepPinned       bool
 	lastSaveError    string
 	lastCaptureError string
 	observers        []func(Entry)
+	deleteHandlers   []func([]string)
 	saveDirty        bool
 	saveScheduled    bool
+	dirtyUpserts     map[string]Entry
+	dirtyDeletes     map[string]struct{}
 	virtualizedMu    sync.Mutex
 	virtualizedCache *virtualizedSnapshot
+	thumbStatsMu     sync.Mutex
+	thumbStatsValid  bool
+	thumbCount       int
+	thumbBytes       int64
 }
 
 func NewService() *Service {
@@ -144,6 +153,23 @@ func BackfillThumbnails(service *Service) {
 		return
 	}
 	service.ensureThumbnails()
+}
+
+func RegisterDeleteHandler(service *Service, handler func([]string)) {
+	if service == nil || handler == nil {
+		return
+	}
+	service.mu.Lock()
+	service.deleteHandlers = append(service.deleteHandlers, handler)
+	service.mu.Unlock()
+}
+
+func (s *Service) Flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.saveDirty {
+		s.flushIncrementalLocked()
+	}
 }
 
 func (s *Service) Status() Status {
@@ -316,31 +342,56 @@ func (s *Service) ImportLegacyEntries(entries []Entry) Status {
 
 func (s *Service) addPNGWithTags(data []byte, width int, height int, source string, savedPath string, actions []string, tags []string) Status {
 	entry := s.makeEntry(data, width, height, source, savedPath, actions, tags)
-	s.mu.Lock()
 	if entry.ID == "" || len(data) == 0 {
+		s.mu.RLock()
 		status := s.statusLocked(false)
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return status
 	}
+	// Write image and generate thumbnail outside s.mu to avoid blocking launcher search.
 	if err := s.writeImage(entry.ImagePath, data); err != nil {
+		s.mu.Lock()
 		s.lastCaptureError = err.Error()
 		status := s.statusLocked(true)
 		s.mu.Unlock()
 		return status
 	}
 	s.writeThumbnail(&entry, data)
+	s.invalidateThumbStats()
+
+	s.mu.Lock()
 	s.lastCaptureError = ""
 	s.entries = append([]Entry{entry}, s.entries...)
-	s.trimLocked()
+	evictedIDs := s.trimLocked()
+	var budgetRemovedIDs []string
+	if s.maxStorageMB > 0 {
+		budgetRemovedIDs = s.enforceStorageBudgetLocked(storageBudgetBytes(s.maxStorageMB), s.keepPinned)
+	}
+	allRemoved := append(evictedIDs, budgetRemovedIDs...)
 	if shouldSaveCaptureHistoryAsync(source) {
+		s.markDirtyLocked([]Entry{entry}, allRemoved)
 		s.scheduleSaveLocked()
 	} else {
-		s.saveLockedWithStatus()
+		s.markDirtyLocked([]Entry{entry}, allRemoved)
+		s.flushIncrementalLocked()
 	}
 	status := s.statusLocked(true)
 	s.mu.Unlock()
 	s.notifyEntryObservers(entry)
+	s.notifyDeleteHandlers(allRemoved)
 	return status
+}
+
+func (s *Service) notifyDeleteHandlers(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	s.mu.RLock()
+	handlers := append([]func([]string){}, s.deleteHandlers...)
+	s.mu.RUnlock()
+	for _, handler := range handlers {
+		handler(ids)
+	}
 }
 
 func (s *Service) notifyEntryObservers(entry Entry) {
@@ -359,36 +410,53 @@ func (s *Service) TogglePin(id string) Status {
 	id = strings.TrimSpace(id)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	changed := false
+	pinned := false
 	for i := range s.entries {
 		if s.entries[i].ID == id {
 			s.entries[i].Pinned = !s.entries[i].Pinned
+			pinned = s.entries[i].Pinned
+			changed = true
 			break
 		}
 	}
-	s.saveLockedWithStatus()
+	if changed && s.path != "" {
+		s.lastSaveError = ""
+		if err := setCapturePinnedInSQLite(s.path, id, pinned); err != nil {
+			s.lastSaveError = err.Error()
+		}
+	}
 	return s.statusLocked(true)
 }
 
 func (s *Service) Delete(id string) Status {
 	id = strings.TrimSpace(id)
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var removedIDs []string
 	next := make([]Entry, 0, len(s.entries))
 	for _, entry := range s.entries {
 		if entry.ID == id {
 			s.removeStoredEntry(entry)
+			removedIDs = append(removedIDs, entry.ID)
 			continue
 		}
 		next = append(next, entry)
 	}
 	s.entries = next
-	s.saveLockedWithStatus()
-	return s.statusLocked(true)
+	if len(removedIDs) > 0 {
+		s.invalidateThumbStats()
+		s.markDirtyLocked(nil, removedIDs)
+		s.flushIncrementalLocked()
+	}
+	status := s.statusLocked(true)
+	s.mu.Unlock()
+	s.notifyDeleteHandlers(removedIDs)
+	return status
 }
 
 func (s *Service) ClearUnpinned() Status {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var removedIDs []string
 	next := make([]Entry, 0, len(s.entries))
 	for _, entry := range s.entries {
 		if entry.Pinned {
@@ -396,10 +464,18 @@ func (s *Service) ClearUnpinned() Status {
 			continue
 		}
 		s.removeStoredEntry(entry)
+		removedIDs = append(removedIDs, entry.ID)
 	}
 	s.entries = next
-	s.saveLockedWithStatus()
-	return s.statusLocked(true)
+	if len(removedIDs) > 0 {
+		s.invalidateThumbStats()
+		s.markDirtyLocked(nil, removedIDs)
+		s.flushIncrementalLocked()
+	}
+	status := s.statusLocked(true)
+	s.mu.Unlock()
+	s.notifyDeleteHandlers(removedIDs)
+	return status
 }
 
 func (s *Service) ApplyRetentionPolicy(retentionDays int, keepPinned bool) RetentionResult {
@@ -417,7 +493,7 @@ func (s *Service) ApplyRetentionPolicy(retentionDays int, keepPinned bool) Reten
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var removedIDs []string
 	next := make([]Entry, 0, len(s.entries))
 	for _, entry := range s.entries {
 		if keepPinned && entry.Pinned {
@@ -432,17 +508,26 @@ func (s *Service) ApplyRetentionPolicy(retentionDays int, keepPinned bool) Reten
 			continue
 		}
 		result.Removed++
+		removedIDs = append(removedIDs, entry.ID)
 		s.removeStoredEntry(entry)
 	}
 	s.entries = next
-	if result.Removed > 0 {
-		s.saveLockedWithStatus()
+	if len(removedIDs) > 0 {
+		s.invalidateThumbStats()
+		s.markDirtyLocked(nil, removedIDs)
+		s.flushIncrementalLocked()
 	}
 	result.RemainingCount = len(s.entries)
+	s.mu.Unlock()
+	s.notifyDeleteHandlers(removedIDs)
 	return result
 }
 
 func (s *Service) ApplyStoragePolicy(maxStorageMB int, keepPinned bool) RetentionResult {
+	s.mu.Lock()
+	s.maxStorageMB = maxStorageMB
+	s.keepPinned = keepPinned
+	s.mu.Unlock()
 	return s.applyStorageBudget(maxStorageMB, storageBudgetBytes(maxStorageMB), keepPinned)
 }
 
@@ -470,7 +555,6 @@ func (s *Service) applyStorageBudget(maxStorageMB int, budgetBytes int64, keepPi
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	entryBytes := make(map[string]int64, len(s.entries))
 	totalBytes := int64(0)
 	for _, entry := range s.entries {
@@ -487,6 +571,7 @@ func (s *Service) applyStorageBudget(maxStorageMB int, budgetBytes int64, keepPi
 				result.KeptPinned++
 			}
 		}
+		s.mu.Unlock()
 		return result
 	}
 
@@ -518,7 +603,12 @@ func (s *Service) applyStorageBudget(maxStorageMB int, budgetBytes int64, keepPi
 		result.RemovedByStorage++
 		s.removeStoredEntry(entry)
 	}
+	var removedSlice []string
 	if len(removeIDs) > 0 {
+		removedSlice = make([]string, 0, len(removeIDs))
+		for id := range removeIDs {
+			removedSlice = append(removedSlice, id)
+		}
 		next := make([]Entry, 0, len(s.entries)-len(removeIDs))
 		for _, entry := range s.entries {
 			if removeIDs[entry.ID] {
@@ -527,7 +617,9 @@ func (s *Service) applyStorageBudget(maxStorageMB int, budgetBytes int64, keepPi
 			next = append(next, entry)
 		}
 		s.entries = next
-		s.saveLockedWithStatus()
+		s.invalidateThumbStats()
+		s.markDirtyLocked(nil, removedSlice)
+		s.flushIncrementalLocked()
 	}
 	result.Kept = len(s.entries)
 	result.RemainingCount = len(s.entries)
@@ -537,6 +629,8 @@ func (s *Service) applyStorageBudget(maxStorageMB int, budgetBytes int64, keepPi
 			result.KeptPinned++
 		}
 	}
+	s.mu.Unlock()
+	s.notifyDeleteHandlers(removedSlice)
 	return result
 }
 
@@ -653,9 +747,25 @@ func (s *Service) cachedVirtualizedStatus() virtualizedSnapshot {
 	return snapshot
 }
 
+func (s *Service) cachedThumbStats() (int, int64) {
+	s.thumbStatsMu.Lock()
+	defer s.thumbStatsMu.Unlock()
+	if !s.thumbStatsValid {
+		s.thumbCount, s.thumbBytes = countFilesInDir(s.thumbnailDir)
+		s.thumbStatsValid = true
+	}
+	return s.thumbCount, s.thumbBytes
+}
+
+func (s *Service) invalidateThumbStats() {
+	s.thumbStatsMu.Lock()
+	s.thumbStatsValid = false
+	s.thumbStatsMu.Unlock()
+}
+
 func (s *Service) statusLocked(includeEntries bool) Status {
 	virt := s.cachedVirtualizedStatus()
-	thumbnailCount, thumbnailBytes := countFilesInDir(s.thumbnailDir)
+	thumbnailCount, thumbnailBytes := s.cachedThumbStats()
 	status := Status{
 		Path:                  firstNonEmpty(appdb.DatabasePathForPath(s.path), s.path),
 		ImageDir:              s.imageDir,
@@ -730,6 +840,56 @@ func (s *Service) scheduleSaveLocked() {
 	time.AfterFunc(delay, s.runScheduledSave)
 }
 
+func (s *Service) markDirtyLocked(upserts []Entry, deleteIDs []string) {
+	if s.dirtyUpserts == nil {
+		s.dirtyUpserts = map[string]Entry{}
+	}
+	if s.dirtyDeletes == nil {
+		s.dirtyDeletes = map[string]struct{}{}
+	}
+	for _, entry := range upserts {
+		if entry.ID == "" {
+			continue
+		}
+		delete(s.dirtyDeletes, entry.ID)
+		s.dirtyUpserts[entry.ID] = entry
+	}
+	for _, id := range deleteIDs {
+		if id == "" {
+			continue
+		}
+		delete(s.dirtyUpserts, id)
+		s.dirtyDeletes[id] = struct{}{}
+	}
+	s.saveDirty = len(s.dirtyUpserts) > 0 || len(s.dirtyDeletes) > 0
+}
+
+func (s *Service) flushIncrementalLocked() {
+	s.saveDirty = false
+	s.lastSaveError = ""
+	if s.path == "" {
+		s.dirtyUpserts = nil
+		s.dirtyDeletes = nil
+		return
+	}
+	upserts := make([]Entry, 0, len(s.dirtyUpserts))
+	for _, entry := range s.dirtyUpserts {
+		upserts = append(upserts, entry)
+	}
+	deletes := make([]string, 0, len(s.dirtyDeletes))
+	for id := range s.dirtyDeletes {
+		deletes = append(deletes, id)
+	}
+	s.dirtyUpserts = nil
+	s.dirtyDeletes = nil
+	if len(upserts) == 0 && len(deletes) == 0 {
+		return
+	}
+	if err := upsertAndDeleteCaptureEntriesToSQLite(s.path, upserts, deletes); err != nil {
+		s.lastSaveError = err.Error()
+	}
+}
+
 func (s *Service) runScheduledSave() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -737,7 +897,7 @@ func (s *Service) runScheduledSave() {
 	if !s.saveDirty {
 		return
 	}
-	s.saveLockedWithStatus()
+	s.flushIncrementalLocked()
 }
 
 func (s *Service) saveLocked() error {
@@ -752,10 +912,11 @@ func shouldSaveCaptureHistoryAsync(source string) bool {
 	return strings.Contains(source, "time_machine")
 }
 
-func (s *Service) trimLocked() {
+func (s *Service) trimLocked() []string {
 	if s.maxEntries <= 0 {
-		return
+		return nil
 	}
+	var removed []string
 	for len(s.entries) > s.maxEntries {
 		remove := len(s.entries) - 1
 		for i := len(s.entries) - 1; i >= 0; i-- {
@@ -764,26 +925,143 @@ func (s *Service) trimLocked() {
 				break
 			}
 		}
+		removed = append(removed, s.entries[remove].ID)
 		s.removeStoredEntry(s.entries[remove])
 		s.entries = append(s.entries[:remove], s.entries[remove+1:]...)
 	}
+	if len(removed) > 0 {
+		s.invalidateThumbStats()
+	}
+	return removed
+}
+
+func (s *Service) enforceStorageBudgetLocked(budgetBytes int64, keepPinned bool) []string {
+	if budgetBytes <= 0 {
+		return nil
+	}
+	totalBytes := int64(0)
+	for _, entry := range s.entries {
+		totalBytes += entryStorageBytes(entry)
+	}
+	if totalBytes <= budgetBytes {
+		return nil
+	}
+	removable := make([]Entry, 0, len(s.entries))
+	for _, entry := range s.entries {
+		if keepPinned && entry.Pinned {
+			continue
+		}
+		removable = append(removable, entry)
+	}
+	sort.SliceStable(removable, func(i, j int) bool {
+		if removable[i].CreatedAt == removable[j].CreatedAt {
+			return removable[i].ID < removable[j].ID
+		}
+		return removable[i].CreatedAt < removable[j].CreatedAt
+	})
+	removeIDs := make(map[string]bool)
+	var removedSlice []string
+	for _, entry := range removable {
+		if totalBytes <= budgetBytes {
+			break
+		}
+		removeIDs[entry.ID] = true
+		removedSlice = append(removedSlice, entry.ID)
+		totalBytes -= entryStorageBytes(entry)
+		s.removeStoredEntry(entry)
+	}
+	if len(removeIDs) > 0 {
+		next := make([]Entry, 0, len(s.entries)-len(removeIDs))
+		for _, entry := range s.entries {
+			if !removeIDs[entry.ID] {
+				next = append(next, entry)
+			}
+		}
+		s.entries = next
+		s.invalidateThumbStats()
+	}
+	return removedSlice
+}
+
+func (s *Service) PruneOrphanFiles(minAge time.Duration) int {
+	if minAge <= 0 {
+		minAge = 10 * time.Minute
+	}
+	cutoff := time.Now().Add(-minAge)
+	s.mu.RLock()
+	activeImages := make(map[string]struct{}, len(s.entries))
+	activeThumbs := make(map[string]struct{}, len(s.entries))
+	for _, entry := range s.entries {
+		if entry.ImagePath != "" {
+			activeImages[strings.ToLower(filepath.Clean(entry.ImagePath))] = struct{}{}
+		}
+		if entry.ThumbnailPath != "" {
+			activeThumbs[strings.ToLower(filepath.Clean(entry.ThumbnailPath))] = struct{}{}
+		}
+	}
+	imageDir := s.imageDir
+	thumbDir := s.thumbnailDir
+	s.mu.RUnlock()
+
+	removed := pruneOrphanDir(imageDir, activeImages, cutoff)
+	removedThumbs := pruneOrphanDir(thumbDir, activeThumbs, cutoff)
+	if removedThumbs > 0 {
+		s.invalidateThumbStats()
+	}
+	return removed + removedThumbs
+}
+
+func pruneOrphanDir(dir string, active map[string]struct{}, cutoff time.Time) int {
+	if strings.TrimSpace(dir) == "" {
+		return 0
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		fullPath := filepath.Clean(filepath.Join(dir, entry.Name()))
+		if _, ok := active[strings.ToLower(fullPath)]; ok {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		if os.Remove(fullPath) == nil {
+			removed++
+		}
+	}
+	return removed
 }
 
 func (s *Service) ensureThumbnails() thumbnailBackfillResult {
 	result := thumbnailBackfillResult{}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	changed := false
-	for i := range s.entries {
-		entry := &s.entries[i]
+	s.mu.RLock()
+	snapshot := append([]Entry(nil), s.entries...)
+	s.mu.RUnlock()
+
+	type thumbUpdate struct {
+		id              string
+		thumbnailPath   string
+		thumbnailWidth  int
+		thumbnailHeight int
+		thumbnailBytes  int64
+		clear           bool
+	}
+	var updates []thumbUpdate
+	for _, entry := range snapshot {
 		if entry.ThumbnailPath != "" && fileExists(entry.ThumbnailPath) {
 			result.Skipped++
 			continue
 		}
 		if entry.Width > 0 && entry.Height > 0 && entry.Width <= imagepreview.DefaultMaxSide && entry.Height <= imagepreview.DefaultMaxSide {
 			if entry.ThumbnailPath != "" {
-				clearThumbnailFields(entry)
-				changed = true
+				updates = append(updates, thumbUpdate{id: entry.ID, clear: true})
 			}
 			result.Skipped++
 			continue
@@ -793,25 +1071,59 @@ func (s *Service) ensureThumbnails() thumbnailBackfillResult {
 			result.Failed++
 			continue
 		}
-		if entry.ThumbnailPath == "" {
-			entry.ThumbnailPath = s.thumbnailPathForEntry(*entry)
+		candidate := entry
+		if candidate.ThumbnailPath == "" {
+			candidate.ThumbnailPath = s.thumbnailPathForEntry(candidate)
 		}
-		s.writeThumbnail(entry, raw)
-		if entry.ThumbnailPath != "" && fileExists(entry.ThumbnailPath) {
+		s.writeThumbnail(&candidate, raw)
+		if candidate.ThumbnailPath != "" && fileExists(candidate.ThumbnailPath) {
 			result.Created++
-			changed = true
+			updates = append(updates, thumbUpdate{
+				id:              candidate.ID,
+				thumbnailPath:   candidate.ThumbnailPath,
+				thumbnailWidth:  candidate.ThumbnailWidth,
+				thumbnailHeight: candidate.ThumbnailHeight,
+				thumbnailBytes:  candidate.ThumbnailBytes,
+			})
 			continue
 		}
-		if entry.Width > imagepreview.DefaultMaxSide || entry.Height > imagepreview.DefaultMaxSide {
+		if candidate.Width > imagepreview.DefaultMaxSide || candidate.Height > imagepreview.DefaultMaxSide {
 			result.Failed++
 		} else {
 			result.Skipped++
-			changed = true
+			updates = append(updates, thumbUpdate{id: candidate.ID, clear: true})
 		}
 	}
-	if changed {
-		s.saveLockedWithStatus()
+	if len(updates) == 0 {
+		return result
 	}
+	byID := make(map[string]thumbUpdate, len(updates))
+	for _, u := range updates {
+		byID[u.id] = u
+	}
+	s.mu.Lock()
+	var changedEntries []Entry
+	for i := range s.entries {
+		u, ok := byID[s.entries[i].ID]
+		if !ok {
+			continue
+		}
+		if u.clear {
+			clearThumbnailFields(&s.entries[i])
+		} else {
+			s.entries[i].ThumbnailPath = u.thumbnailPath
+			s.entries[i].ThumbnailWidth = u.thumbnailWidth
+			s.entries[i].ThumbnailHeight = u.thumbnailHeight
+			s.entries[i].ThumbnailBytes = u.thumbnailBytes
+		}
+		changedEntries = append(changedEntries, s.entries[i])
+	}
+	if len(changedEntries) > 0 {
+		s.invalidateThumbStats()
+		s.markDirtyLocked(changedEntries, nil)
+		s.flushIncrementalLocked()
+	}
+	s.mu.Unlock()
 	return result
 }
 
@@ -1214,17 +1526,17 @@ func storageBudgetBytes(maxStorageMB int) int64 {
 }
 
 func entryStorageBytes(entry Entry) int64 {
-	total := fileSize(entry.ImagePath) + fileSize(entry.ThumbnailPath)
-	if total > 0 {
-		return total
-	}
+	total := int64(0)
 	if entry.Bytes > 0 {
 		total += entry.Bytes
 	}
 	if entry.ThumbnailBytes > 0 {
 		total += entry.ThumbnailBytes
 	}
-	return total
+	if total > 0 {
+		return total
+	}
+	return fileSize(entry.ImagePath) + fileSize(entry.ThumbnailPath)
 }
 
 func fileSize(path string) int64 {

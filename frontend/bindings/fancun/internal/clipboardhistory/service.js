@@ -15,6 +15,9 @@ import * as contracts$0 from "../contracts/models.js";
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import * as qrscan$0 from "../qrscan/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as time$0 from "../../../time/models.js";
 
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
@@ -177,6 +180,14 @@ export function List(query, limit) {
     return $Call.ByID(692821480, query, limit).then(/** @type {($result: any) => any} */(($result) => {
         return $$createType7($result);
     }));
+}
+
+/**
+ * @param {time$0.Duration} minAge
+ * @returns {$CancellablePromise<number>}
+ */
+export function PruneOrphanFiles(minAge) {
+    return $Call.ByID(3019892337, minAge);
 }
 
 /**

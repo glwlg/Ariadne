@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"fancun/internal/appdb"
 
@@ -15,27 +16,22 @@ import (
 )
 
 func loadSettingsFromSQLite(path string) (AppSettings, bool, error) {
-	conn, err := appdb.OpenForPath(path)
+	scope := settingsScope(path)
+	loaded := defaultSettings()
+	hasRows := false
+	err := appdb.WithConn(path, "settings", ensureSettingsSchema, func(conn *sqlite.Conn) error {
+		var readErr error
+		hasRows, readErr = readSettingsRows(conn, scope, &loaded)
+		return readErr
+	})
 	if err != nil {
 		return AppSettings{}, false, err
 	}
-	defer conn.Close()
-	if err := ensureSettingsSchema(conn); err != nil {
-		return AppSettings{}, false, err
-	}
-	scope := settingsScope(path)
-	if hasRows, err := hasSettingsRows(conn, scope); err != nil || hasRows {
-		if err != nil {
-			return AppSettings{}, false, err
-		}
-		loaded := defaultSettings()
-		if err := readSettingsRows(conn, scope, &loaded); err != nil {
-			return AppSettings{}, false, err
-		}
+	if hasRows {
 		return loaded, true, nil
 	}
 	var legacy AppSettings
-	if loaded, err := appdb.LegacyLoadJSON(path, "", &legacy); err != nil || !loaded {
+	if ok, err := appdb.LegacyLoadJSON(path, "", &legacy); err != nil || !ok {
 		return AppSettings{}, false, err
 	}
 	if err := saveSettingsToSQLite(path, legacy); err != nil {
@@ -46,31 +42,24 @@ func loadSettingsFromSQLite(path string) (AppSettings, bool, error) {
 }
 
 func saveSettingsToSQLite(path string, value AppSettings) error {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := ensureSettingsSchema(conn); err != nil {
-		return err
-	}
-	return appdb.Immediate(conn, func() error {
+	scope := settingsScope(path)
+	return appdb.WithTx(path, "settings", ensureSettingsSchema, func(conn *sqlite.Conn) error {
 		for _, stmt := range []string{
 			`DELETE FROM settings2_values WHERE scope = ?1`,
 			`DELETE FROM settings2_string_lists WHERE scope = ?1`,
 			`DELETE FROM settings2_plugins WHERE scope = ?1`,
 		} {
-			if err := sqlitex.Execute(conn, stmt, &sqlitex.ExecOptions{Args: []any{settingsScope(path)}}); err != nil {
+			if err := sqlitex.Execute(conn, stmt, &sqlitex.ExecOptions{Args: []any{scope}}); err != nil {
 				return err
 			}
 		}
-		if err := writeSettingsScalars(conn, settingsScope(path), value); err != nil {
+		if err := writeSettingsScalars(conn, scope, value); err != nil {
 			return err
 		}
-		if err := writeSettingsStringLists(conn, settingsScope(path), value); err != nil {
+		if err := writeSettingsStringLists(conn, scope, value); err != nil {
 			return err
 		}
-		return writeSettingsPlugins(conn, settingsScope(path), value.Plugins.Enabled)
+		return writeSettingsPlugins(conn, scope, value.Plugins.Enabled)
 	})
 }
 
@@ -101,23 +90,58 @@ CREATE TABLE IF NOT EXISTS settings2_plugins(
 `)
 }
 
-func hasSettingsRows(conn *sqlite.Conn, scope string) (bool, error) {
-	for _, table := range []string{"settings2_values", "settings2_string_lists", "settings2_plugins"} {
-		count := 0
-		if err := sqlitex.Execute(conn, `SELECT count(*) FROM `+table+` WHERE scope = ?1`, &sqlitex.ExecOptions{
+func loadSearchSettingsReadOnlyFromSQLite(path string) (SearchSettings, bool, error) {
+	dbPath := appdb.DatabasePathForPath(path)
+	if strings.TrimSpace(dbPath) == "" {
+		return SearchSettings{}, false, nil
+	}
+	conn, err := sqlite.OpenConn(dbPath, sqlite.OpenReadOnly)
+	if err != nil {
+		return SearchSettings{}, false, err
+	}
+	defer conn.Close()
+	conn.SetBusyTimeout(2 * time.Second)
+	scope := settingsScope(path)
+	lists := map[string][]string{}
+	hasRows := false
+	err = sqlitex.ExecuteTransient(conn, `SELECT path, value FROM settings2_string_lists WHERE scope = ?1 AND path LIKE 'search.%' ORDER BY path, position`, &sqlitex.ExecOptions{
+		Args: []any{scope},
+		ResultFunc: func(stmt *sqlite.Stmt) error {
+			hasRows = true
+			p := stmt.ColumnText(0)
+			lists[p] = append(lists[p], stmt.ColumnText(1))
+			return nil
+		},
+	})
+	if err != nil {
+		return SearchSettings{}, false, err
+	}
+	search := defaultSettings().Search
+	if !hasRows {
+		var exists int
+		err = sqlitex.ExecuteTransient(conn, `SELECT 1 FROM settings2_values WHERE scope = ?1 LIMIT 1`, &sqlitex.ExecOptions{
 			Args: []any{scope},
 			ResultFunc: func(stmt *sqlite.Stmt) error {
-				count = stmt.ColumnInt(0)
+				exists = stmt.ColumnInt(0)
 				return nil
 			},
-		}); err != nil {
-			return false, err
-		}
-		if count > 0 {
-			return true, nil
+		})
+		if err != nil || exists == 0 {
+			return search, false, err
 		}
 	}
-	return false, nil
+	search.FileExcludeFolders = nonNilStrings(lists["search.fileExcludeFolders"])
+	search.FileExcludePatterns = nonNilStrings(lists["search.fileExcludePatterns"])
+	search.FileIncludeExtensions = nonNilStrings(lists["search.fileIncludeExtensions"])
+	search.FileExcludeExtensions = nonNilStrings(lists["search.fileExcludeExtensions"])
+	return search, true, nil
+}
+
+func nonNilStrings(values []string) []string {
+	if len(values) == 0 {
+		return []string{}
+	}
+	return values
 }
 
 func writeSettingsScalars(conn *sqlite.Conn, scope string, value AppSettings) error {
@@ -184,7 +208,7 @@ func insertSettingValue(conn *sqlite.Conn, scope string, path string, kind strin
 	})
 }
 
-func readSettingsRows(conn *sqlite.Conn, scope string, target *AppSettings) error {
+func readSettingsRows(conn *sqlite.Conn, scope string, target *AppSettings) (bool, error) {
 	legacyHistoryPaths := map[string]string{
 		"workMemory.sourceClipboard":      "history.clipboardEnabled",
 		"workMemory.privacyMode":          "history.privacyMode",
@@ -192,22 +216,48 @@ func readSettingsRows(conn *sqlite.Conn, scope string, target *AppSettings) erro
 		"workMemory.maxStorageMb":         "history.maxStorageMb",
 		"workMemory.keepFavoritesForever": "history.keepFavoritesForever",
 	}
+	type deferredScalar struct {
+		path    string
+		kind    string
+		text    string
+		integer int64
+		boolean bool
+	}
+	hasRows := false
+	seenCanonical := map[string]bool{}
+	var legacyScalars []deferredScalar
 	legacyBaseURL := ""
-	if err := sqlitex.Execute(conn, `SELECT path, type, text_value, int_value, bool_value FROM settings2_values WHERE scope = ?1
-ORDER BY CASE WHEN path LIKE 'workMemory.%' THEN 0 ELSE 1 END`, &sqlitex.ExecOptions{
+	if err := sqlitex.Execute(conn, `SELECT path, type, text_value, int_value, bool_value FROM settings2_values WHERE scope = ?1`, &sqlitex.ExecOptions{
 		Args: []any{scope},
 		ResultFunc: func(stmt *sqlite.Stmt) error {
+			hasRows = true
 			path := stmt.ColumnText(0)
+			kind := stmt.ColumnText(1)
+			text := stmt.ColumnText(2)
+			integer := stmt.ColumnInt64(3)
+			boolean := stmt.ColumnInt(4) != 0
 			if path == "ai.baseUrl" {
-				legacyBaseURL = stmt.ColumnText(2)
+				legacyBaseURL = text
 			}
 			if migrated, ok := legacyHistoryPaths[path]; ok {
-				path = migrated
+				legacyScalars = append(legacyScalars, deferredScalar{
+					path: migrated, kind: kind, text: text, integer: integer, boolean: boolean,
+				})
+				return nil
 			}
-			return setSettingScalar(target, path, stmt.ColumnText(1), stmt.ColumnText(2), stmt.ColumnInt64(3), stmt.ColumnInt(4) != 0)
+			seenCanonical[path] = true
+			return setSettingScalar(target, path, kind, text, integer, boolean)
 		},
 	}); err != nil {
-		return err
+		return false, err
+	}
+	for _, item := range legacyScalars {
+		if seenCanonical[item.path] {
+			continue
+		}
+		if err := setSettingScalar(target, item.path, item.kind, item.text, item.integer, item.boolean); err != nil {
+			return false, err
+		}
 	}
 	if target.AI.OCRBaseURL == "" && target.AI.OCRProvider != "ollama" && target.AI.OCRProvider != "ollama-generate" && target.AI.OCRProvider != "ollama_generate" {
 		target.AI.OCRBaseURL = legacyBaseURL
@@ -216,26 +266,31 @@ ORDER BY CASE WHEN path LIKE 'workMemory.%' THEN 0 ELSE 1 END`, &sqlitex.ExecOpt
 	if err := sqlitex.Execute(conn, `SELECT path, value FROM settings2_string_lists WHERE scope = ?1 ORDER BY path, position`, &sqlitex.ExecOptions{
 		Args: []any{scope},
 		ResultFunc: func(stmt *sqlite.Stmt) error {
+			hasRows = true
 			path := stmt.ColumnText(0)
 			lists[path] = append(lists[path], stmt.ColumnText(1))
 			return nil
 		},
 	}); err != nil {
-		return err
+		return false, err
 	}
-	target.Screenshot.RedactKeywords = lists["screenshot.redactKeywords"]
-	target.Search.FileExcludeFolders = lists["search.fileExcludeFolders"]
-	target.Search.FileExcludePatterns = lists["search.fileExcludePatterns"]
-	target.Search.FileIncludeExtensions = lists["search.fileIncludeExtensions"]
-	target.Search.FileExcludeExtensions = lists["search.fileExcludeExtensions"]
+	target.Screenshot.RedactKeywords = nonNilStrings(lists["screenshot.redactKeywords"])
+	target.Search.FileExcludeFolders = nonNilStrings(lists["search.fileExcludeFolders"])
+	target.Search.FileExcludePatterns = nonNilStrings(lists["search.fileExcludePatterns"])
+	target.Search.FileIncludeExtensions = nonNilStrings(lists["search.fileIncludeExtensions"])
+	target.Search.FileExcludeExtensions = nonNilStrings(lists["search.fileExcludeExtensions"])
 	target.Plugins.Enabled = map[string]bool{}
-	return sqlitex.Execute(conn, `SELECT plugin_id, enabled FROM settings2_plugins WHERE scope = ?1`, &sqlitex.ExecOptions{
+	if err := sqlitex.Execute(conn, `SELECT plugin_id, enabled FROM settings2_plugins WHERE scope = ?1`, &sqlitex.ExecOptions{
 		Args: []any{scope},
 		ResultFunc: func(stmt *sqlite.Stmt) error {
+			hasRows = true
 			target.Plugins.Enabled[stmt.ColumnText(0)] = stmt.ColumnInt(1) != 0
 			return nil
 		},
-	})
+	}); err != nil {
+		return false, err
+	}
+	return hasRows, nil
 }
 
 func walkSettings(value reflect.Value, prefix string, fn func(string, reflect.Value) error) error {

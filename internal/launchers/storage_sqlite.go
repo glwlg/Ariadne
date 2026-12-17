@@ -15,15 +15,13 @@ type launcherState struct {
 }
 
 func loadLauncherStateFromSQLite(path string) (launcherState, bool, error) {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return launcherState{}, false, err
-	}
-	defer conn.Close()
-	if err := ensureLauncherSchema(conn); err != nil {
-		return launcherState{}, false, err
-	}
-	state, ok, err := readLauncherState(conn)
+	var state launcherState
+	var ok bool
+	err := appdb.WithConn(path, "launchers", ensureLauncherSchema, func(conn *sqlite.Conn) error {
+		var readErr error
+		state, ok, readErr = readLauncherState(conn)
+		return readErr
+	})
 	if err != nil || ok {
 		return state, ok, err
 	}
@@ -49,15 +47,7 @@ func loadLauncherStateFromSQLite(path string) (launcherState, bool, error) {
 }
 
 func saveLauncherStateToSQLite(path string, state launcherState) error {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := ensureLauncherSchema(conn); err != nil {
-		return err
-	}
-	return appdb.Immediate(conn, func() error {
+	return appdb.WithTx(path, "launchers", ensureLauncherSchema, func(conn *sqlite.Conn) error {
 		for _, stmt := range []string{
 			`DELETE FROM launcher_keywords`,
 			`DELETE FROM launcher_tags`,
@@ -100,7 +90,6 @@ CREATE TABLE IF NOT EXISTS launchers(
   working_dir TEXT NOT NULL DEFAULT '',
   enabled INTEGER NOT NULL DEFAULT 1
 );
-CREATE INDEX IF NOT EXISTS idx_launchers_name ON launchers(name);
 CREATE TABLE IF NOT EXISTS launcher_keywords(
   launcher_id TEXT NOT NULL,
   position INTEGER NOT NULL,
@@ -122,26 +111,8 @@ CREATE TABLE IF NOT EXISTS launcher_removed(
 }
 
 func readLauncherState(conn *sqlite.Conn) (launcherState, bool, error) {
-	count := 0
-	if err := sqlitex.Execute(conn, `SELECT count(*) FROM launchers`, &sqlitex.ExecOptions{
-		ResultFunc: func(stmt *sqlite.Stmt) error {
-			count = stmt.ColumnInt(0)
-			return nil
-		},
-	}); err != nil {
-		return launcherState{}, false, err
-	}
-	removedCount := 0
-	if err := sqlitex.Execute(conn, `SELECT count(*) FROM launcher_removed`, &sqlitex.ExecOptions{
-		ResultFunc: func(stmt *sqlite.Stmt) error {
-			removedCount = stmt.ColumnInt(0)
-			return nil
-		},
-	}); err != nil || count+removedCount == 0 {
-		return launcherState{}, false, err
-	}
-	state := launcherState{Launchers: make([]Launcher, 0, count), Removed: map[string]bool{}}
-	err := sqlitex.Execute(conn, `SELECT id, name, kind, target, arguments, working_dir, enabled FROM launchers ORDER BY name`, &sqlitex.ExecOptions{
+	state := launcherState{Launchers: []Launcher{}, Removed: map[string]bool{}}
+	err := sqlitex.Execute(conn, `SELECT id, name, kind, target, arguments, working_dir, enabled FROM launchers`, &sqlitex.ExecOptions{
 		ResultFunc: func(stmt *sqlite.Stmt) error {
 			state.Launchers = append(state.Launchers, normalizeLauncher(Launcher{
 				ID:         stmt.ColumnText(0),
@@ -158,27 +129,6 @@ func readLauncherState(conn *sqlite.Conn) (launcherState, bool, error) {
 	if err != nil {
 		return launcherState{}, false, err
 	}
-	keywordsByLauncher, err := readAllLauncherValues(conn, `launcher_keywords`)
-	if err != nil {
-		return launcherState{}, false, err
-	}
-	tagsByLauncher, err := readAllLauncherValues(conn, `launcher_tags`)
-	if err != nil {
-		return launcherState{}, false, err
-	}
-	for index := range state.Launchers {
-		id := state.Launchers[index].ID
-		if values, ok := keywordsByLauncher[id]; ok {
-			state.Launchers[index].Keywords = values
-		} else {
-			state.Launchers[index].Keywords = []string{}
-		}
-		if values, ok := tagsByLauncher[id]; ok {
-			state.Launchers[index].Tags = values
-		} else {
-			state.Launchers[index].Tags = []string{}
-		}
-	}
 	if err := sqlitex.Execute(conn, `SELECT id FROM launcher_removed`, &sqlitex.ExecOptions{
 		ResultFunc: func(stmt *sqlite.Stmt) error {
 			state.Removed[stmt.ColumnText(0)] = true
@@ -187,7 +137,33 @@ func readLauncherState(conn *sqlite.Conn) (launcherState, bool, error) {
 	}); err != nil {
 		return launcherState{}, false, err
 	}
-	sortLaunchers(state.Launchers)
+	if len(state.Launchers) == 0 && len(state.Removed) == 0 {
+		return launcherState{}, false, nil
+	}
+	if len(state.Launchers) > 0 {
+		keywordsByLauncher, err := readAllLauncherValues(conn, `launcher_keywords`)
+		if err != nil {
+			return launcherState{}, false, err
+		}
+		tagsByLauncher, err := readAllLauncherValues(conn, `launcher_tags`)
+		if err != nil {
+			return launcherState{}, false, err
+		}
+		for index := range state.Launchers {
+			id := state.Launchers[index].ID
+			if values, ok := keywordsByLauncher[id]; ok {
+				state.Launchers[index].Keywords = values
+			} else {
+				state.Launchers[index].Keywords = []string{}
+			}
+			if values, ok := tagsByLauncher[id]; ok {
+				state.Launchers[index].Tags = values
+			} else {
+				state.Launchers[index].Tags = []string{}
+			}
+		}
+		sortLaunchers(state.Launchers)
+	}
 	return state, true, nil
 }
 

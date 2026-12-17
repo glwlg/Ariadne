@@ -12,8 +12,13 @@ import (
 	"strings"
 	"time"
 
+	"fancun/internal/appdb"
 	"fancun/internal/brandmigration"
+
+	"zombiezen.com/go/sqlite"
 )
+
+const maxRollbackBackups = 10
 
 var errUnsafeRoot = errors.New("refusing to restore unsafe data root")
 
@@ -216,6 +221,7 @@ func (s *Service) CreateRollbackCheckpoint(request BackupRequest) BackupResult {
 	if info, err := os.Stat(archivePath); err == nil {
 		result.Bytes = info.Size()
 	}
+	pruneOldBackups(s.backupDir, maxRollbackBackups, archivePath)
 	result.Path = archivePath
 	result.FileCount = manifest.FileCount
 	if result.FileCount == 0 {
@@ -501,11 +507,26 @@ func addRootToZip(writer *zip.Writer, root DataRootStatus, excludeDir string) (i
 		if statErr != nil {
 			return statErr
 		}
+		if isSQLiteSidecarFile(path) {
+			return nil
+		}
 		relative, relErr := filepath.Rel(cleanRoot, path)
 		if relErr != nil {
 			return relErr
 		}
 		name := filepath.ToSlash(filepath.Join("data", safeZipName(firstNonEmpty(root.ArchiveName, root.Kind)), relative))
+		sourcePath := path
+		var cleanupTemp func()
+		if isSQLiteDatabaseFile(path) {
+			if snapshotPath, snapInfo, snapErr := snapshotSQLiteForBackup(path); snapErr == nil {
+				sourcePath = snapshotPath
+				info = snapInfo
+				cleanupTemp = func() { _ = os.Remove(snapshotPath) }
+			}
+		}
+		if cleanupTemp != nil {
+			defer cleanupTemp()
+		}
 		header, headerErr := zip.FileInfoHeader(info)
 		if headerErr != nil {
 			return headerErr
@@ -516,7 +537,7 @@ func addRootToZip(writer *zip.Writer, root DataRootStatus, excludeDir string) (i
 		if createErr != nil {
 			return createErr
 		}
-		source, openErr := os.Open(path)
+		source, openErr := os.Open(sourcePath)
 		if openErr != nil {
 			return openErr
 		}
@@ -575,6 +596,7 @@ func restoreRootFromZip(reader *zip.Reader, root dataRoot, backupDir string) (in
 	if err := os.MkdirAll(cleanRoot, 0o755); err != nil {
 		return 0, 0, 0, err
 	}
+	appdb.CloseUnderDir(cleanRoot)
 	if err := clearRootForRestore(cleanRoot, backupDir); err != nil {
 		return 0, 0, 0, err
 	}
@@ -787,4 +809,103 @@ func firstNonEmpty(value string, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func isSQLiteSidecarFile(path string) bool {
+	lower := strings.ToLower(path)
+	return strings.HasSuffix(lower, ".sqlite-wal") ||
+		strings.HasSuffix(lower, ".sqlite-shm") ||
+		strings.HasSuffix(lower, ".sqlite-journal") ||
+		strings.HasSuffix(lower, ".db-wal") ||
+		strings.HasSuffix(lower, ".db-shm")
+}
+
+func isSQLiteDatabaseFile(path string) bool {
+	lower := strings.ToLower(path)
+	return strings.HasSuffix(lower, ".sqlite") || strings.HasSuffix(lower, ".db")
+}
+
+func snapshotSQLiteForBackup(sourcePath string) (string, os.FileInfo, error) {
+	input, err := sqlite.OpenConn(sourcePath, sqlite.OpenReadOnly)
+	if err != nil {
+		return "", nil, err
+	}
+	defer input.Close()
+	input.SetBusyTimeout(5 * time.Second)
+
+	tempFile, err := os.CreateTemp("", "fancun-sqlite-backup-*.sqlite")
+	if err != nil {
+		return "", nil, err
+	}
+	tempPath := tempFile.Name()
+	_ = tempFile.Close()
+
+	output, err := sqlite.OpenConn(tempPath, sqlite.OpenReadWrite|sqlite.OpenCreate)
+	if err != nil {
+		_ = os.Remove(tempPath)
+		return "", nil, err
+	}
+	backup, err := sqlite.NewBackup(output, "main", input, "main")
+	if err != nil {
+		_ = output.Close()
+		_ = os.Remove(tempPath)
+		return "", nil, err
+	}
+	_, stepErr := backup.Step(-1)
+	closeBackupErr := backup.Close()
+	closeOutErr := output.Close()
+	if stepErr != nil || closeBackupErr != nil || closeOutErr != nil {
+		_ = os.Remove(tempPath)
+		return "", nil, errors.Join(stepErr, closeBackupErr, closeOutErr)
+	}
+	info, err := os.Stat(tempPath)
+	if err != nil {
+		_ = os.Remove(tempPath)
+		return "", nil, err
+	}
+	return tempPath, info, nil
+}
+
+func pruneOldBackups(dir string, keep int, protectPath string) {
+	if keep <= 0 || strings.TrimSpace(dir) == "" {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type backupItem struct {
+		path    string
+		modTime time.Time
+	}
+	items := make([]backupItem, 0, len(entries))
+	cleanProtect := filepath.Clean(protectPath)
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".zip") {
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(entry.Name()), "fancun-rollback-") {
+			continue
+		}
+		info, statErr := entry.Info()
+		if statErr != nil {
+			continue
+		}
+		items = append(items, backupItem{
+			path:    filepath.Join(dir, entry.Name()),
+			modTime: info.ModTime(),
+		})
+	}
+	if len(items) <= keep {
+		return
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].modTime.After(items[j].modTime)
+	})
+	for _, item := range items[keep:] {
+		if cleanProtect != "" && strings.EqualFold(filepath.Clean(item.path), cleanProtect) {
+			continue
+		}
+		_ = os.Remove(item.path)
+	}
 }

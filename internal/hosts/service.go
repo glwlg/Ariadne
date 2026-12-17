@@ -103,10 +103,14 @@ type Service struct {
 	lastReadError   string
 	lastApplyError  string
 	lastRemoteError string
-	legacyImported  bool
-	lastBackup      *hostsBackup
-	httpClient      *http.Client
-	writeHosts      func(string, string) error
+	legacyImported     bool
+	lastBackup         *hostsBackup
+	httpClient         *http.Client
+	writeHosts         func(string, string) error
+	virtualizedKey     string
+	virtualizedPath    string
+	virtualizedExists  bool
+	virtualizedBytes   int64
 }
 
 var runasWaitFn = elevation.RunasWait
@@ -173,7 +177,7 @@ func (s *Service) Upsert(next Profile) Status {
 		s.profiles = append(s.profiles, next)
 	}
 	sortProfiles(s.profiles)
-	s.saveLockedWithStatus()
+	s.upsertLockedWithStatus(next)
 	return s.statusLocked()
 }
 
@@ -200,7 +204,7 @@ func (s *Service) Remove(id string) Status {
 		}
 	}
 	s.profiles = next
-	s.saveLockedWithStatus()
+	s.deleteLockedWithStatus(id)
 	return s.statusLocked()
 }
 
@@ -208,14 +212,20 @@ func (s *Service) SetEnabled(id string, enabled bool) Status {
 	id = strings.TrimSpace(id)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var updatedAt int64
+	found := false
 	for i := range s.profiles {
 		if s.profiles[i].ID == id && !s.profiles[i].System {
+			updatedAt = time.Now().Unix()
 			s.profiles[i].Enabled = enabled
-			s.profiles[i].UpdatedAt = time.Now().Unix()
+			s.profiles[i].UpdatedAt = updatedAt
+			found = true
 			break
 		}
 	}
-	s.saveLockedWithStatus()
+	if found {
+		s.setEnabledLockedWithStatus(id, enabled, updatedAt)
+	}
 	return s.statusLocked()
 }
 
@@ -259,15 +269,21 @@ func (s *Service) FetchRemote(id string) Status {
 		s.lastRemoteError = err.Error()
 		return s.statusLocked()
 	}
+	var updated Profile
+	found := false
 	for i := range s.profiles {
 		if s.profiles[i].ID == id && !s.profiles[i].System {
 			s.profiles[i].Content = strings.ToValidUTF8(content, "")
 			s.profiles[i].UpdatedAt = time.Now().Unix()
+			updated = s.profiles[i]
+			found = true
 			break
 		}
 	}
 	s.lastRemoteError = ""
-	s.saveLockedWithStatus()
+	if found {
+		s.upsertLockedWithStatus(updated)
+	}
 	return s.statusLocked()
 }
 
@@ -452,7 +468,7 @@ func (s *Service) load() {
 	s.profiles = ensureSystemProfile(loaded)
 	s.refreshSystemProfileLocked()
 	sortProfiles(s.profiles)
-	if s.configPath != "" && len(loaded) > 0 {
+	if s.configPath != "" && s.legacyImported && len(loaded) > 0 {
 		s.saveLockedWithStatus()
 	}
 }
@@ -506,7 +522,7 @@ func (s *Service) statusLocked() Status {
 		systemBytes = info.Size()
 	}
 	storagePath := firstNonEmpty(appdb.DatabasePathForPath(s.configPath), s.configPath)
-	virtualizedPath, virtualizedExists, virtualizedBytes := findVirtualizedFile(storagePath, os.Getenv("APPDATA"), os.Getenv("LOCALAPPDATA"))
+	virtualizedPath, virtualizedExists, virtualizedBytes := s.virtualizedFileLocked(storagePath)
 	status := Status{
 		ConfigPath:        storagePath,
 		HostsPath:         s.hostsPath,
@@ -534,6 +550,55 @@ func (s *Service) statusLocked() Status {
 		}
 	}
 	return status
+}
+
+func (s *Service) virtualizedFileLocked(storagePath string) (string, bool, int64) {
+	appData := os.Getenv("APPDATA")
+	localAppData := os.Getenv("LOCALAPPDATA")
+	cacheKey := storagePath + "|" + appData + "|" + localAppData
+	if s.virtualizedKey != cacheKey {
+		s.virtualizedPath, s.virtualizedExists, s.virtualizedBytes = findVirtualizedFile(storagePath, appData, localAppData)
+		s.virtualizedKey = cacheKey
+	} else if s.virtualizedPath != "" {
+		if info, err := os.Stat(s.virtualizedPath); err == nil && !info.IsDir() {
+			s.virtualizedExists = true
+			s.virtualizedBytes = info.Size()
+		} else {
+			s.virtualizedExists = false
+			s.virtualizedBytes = 0
+		}
+	}
+	return s.virtualizedPath, s.virtualizedExists, s.virtualizedBytes
+}
+
+func (s *Service) upsertLockedWithStatus(profile Profile) {
+	s.lastSaveError = ""
+	if s.configPath == "" {
+		return
+	}
+	if err := upsertHostProfileToSQLite(s.configPath, profile); err != nil {
+		s.lastSaveError = err.Error()
+	}
+}
+
+func (s *Service) setEnabledLockedWithStatus(id string, enabled bool, updatedAt int64) {
+	s.lastSaveError = ""
+	if s.configPath == "" {
+		return
+	}
+	if err := setHostProfileEnabledInSQLite(s.configPath, id, enabled, updatedAt); err != nil {
+		s.lastSaveError = err.Error()
+	}
+}
+
+func (s *Service) deleteLockedWithStatus(id string) {
+	s.lastSaveError = ""
+	if s.configPath == "" {
+		return
+	}
+	if err := deleteHostProfileFromSQLite(s.configPath, id); err != nil {
+		s.lastSaveError = err.Error()
+	}
 }
 
 func (s *Service) saveLockedWithStatus() {

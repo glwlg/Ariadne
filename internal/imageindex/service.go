@@ -251,14 +251,35 @@ func (s *Service) ApplyRetentionPolicy(retentionDays int) RetentionResult {
 		AppliedAt:     now.Unix(),
 	}
 
+	var captureIDs map[string]struct{}
+	if s.captures != nil {
+		items := s.captures.List("", 100000)
+		captureIDs = make(map[string]struct{}, len(items))
+		for _, item := range items {
+			captureIDs[item.ID] = struct{}{}
+		}
+	}
+	var clipboardIDs map[string]struct{}
+	if s.clipboard != nil {
+		items := s.clipboard.List("", 100000)
+		clipboardIDs = make(map[string]struct{}, len(items))
+		for _, item := range items {
+			if item.Type == clipboardhistory.EntryImage {
+				clipboardIDs[item.ID] = struct{}{}
+			}
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := s.entries[:0]
+	var removedIDs []string
 	for _, entry := range s.entries {
 		expired := entryAgeTime(entry) != 0 && entryAgeTime(entry) < cutoff
-		stale := !s.sourceExists(entry)
+		stale := !sourceExistsInSets(entry, captureIDs, clipboardIDs)
 		if expired || stale {
 			result.Removed++
+			removedIDs = append(removedIDs, entry.ID)
 			if expired {
 				result.RemovedExpired++
 			}
@@ -272,11 +293,32 @@ func (s *Service) ApplyRetentionPolicy(retentionDays int) RetentionResult {
 	}
 	s.entries = next
 	s.lastRunAt = result.AppliedAt
-	if result.Removed > 0 {
-		s.saveLockedWithStatus()
+	if len(removedIDs) > 0 {
+		s.deleteEntriesLockedWithStatus(removedIDs)
 	}
 	result.RemainingCount = len(s.entries)
 	return result
+}
+
+func (s *Service) RemoveBySource(source string, sourceID string) {
+	id := entryID(source, sourceID)
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := -1
+	for i := range s.entries {
+		if s.entries[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	s.entries = append(s.entries[:idx], s.entries[idx+1:]...)
+	s.deleteEntriesLockedWithStatus([]string{id})
 }
 
 func (s *Service) Search(query string) []contracts.SearchResult {
@@ -309,19 +351,20 @@ func (s *Service) Search(query string) []contracts.SearchResult {
 	return results
 }
 
-func (s *Service) sourceExists(entry Entry) bool {
+func sourceExistsInSets(entry Entry, captureIDs map[string]struct{}, clipboardIDs map[string]struct{}) bool {
 	switch normalizeSource(entry.Source) {
 	case SourceCaptureHistory:
-		if s.captures == nil {
+		if captureIDs == nil {
 			return true
 		}
-		return s.captures.Entry(entry.SourceID).ID != ""
+		_, ok := captureIDs[entry.SourceID]
+		return ok
 	case SourceClipboardHistory:
-		if s.clipboard == nil {
+		if clipboardIDs == nil {
 			return true
 		}
-		item := s.clipboard.Entry(entry.SourceID)
-		return item.ID != "" && item.Type == clipboardhistory.EntryImage
+		_, ok := clipboardIDs[entry.SourceID]
+		return ok
 	default:
 		return true
 	}
@@ -455,8 +498,26 @@ func (s *Service) recordEntry(entry Entry) Entry {
 	} else {
 		s.lastError = ""
 	}
-	s.saveLockedWithStatus()
+	s.upsertEntryLockedWithStatus(entry)
 	return entry
+}
+
+func (s *Service) upsertEntryLockedWithStatus(entry Entry) {
+	if s.path == "" {
+		return
+	}
+	if err := upsertImageIndexEntryToSQLite(s.path, entry); err != nil {
+		s.lastError = err.Error()
+	}
+}
+
+func (s *Service) deleteEntriesLockedWithStatus(ids []string) {
+	if s.path == "" || len(ids) == 0 {
+		return
+	}
+	if err := deleteImageIndexEntriesFromSQLite(s.path, ids); err != nil {
+		s.lastError = err.Error()
+	}
 }
 
 func (s *Service) listLocked(query string, limit int) []Entry {

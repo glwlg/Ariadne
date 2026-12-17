@@ -10,15 +10,13 @@ import (
 )
 
 func loadEntriesFromSQLite(path string) ([]Entry, bool, error) {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return nil, false, err
-	}
-	defer conn.Close()
-	if err := ensureClipboardSchema(conn); err != nil {
-		return nil, false, err
-	}
-	entries, ok, err := readClipboardEntries(conn)
+	var entries []Entry
+	var ok bool
+	err := appdb.WithConn(path, "clipboard", ensureClipboardSchema, func(conn *sqlite.Conn) error {
+		var readErr error
+		entries, ok, readErr = readClipboardEntries(conn)
+		return readErr
+	})
 	if err != nil || ok {
 		return entries, ok, err
 	}
@@ -44,14 +42,6 @@ func loadEntriesFromSQLite(path string) ([]Entry, bool, error) {
 }
 
 func saveEntriesToSQLite(path string, entries []Entry) error {
-	conn, err := appdb.OpenForPath(path)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := ensureClipboardSchema(conn); err != nil {
-		return err
-	}
 	desired := make([]Entry, 0, len(entries))
 	desiredByID := make(map[string]Entry, len(entries))
 	for _, entry := range entries {
@@ -65,7 +55,7 @@ func saveEntriesToSQLite(path string, entries []Entry) error {
 		desired = append(desired, entry)
 		desiredByID[entry.ID] = entry
 	}
-	return appdb.Immediate(conn, func() error {
+	return appdb.WithTx(path, "clipboard", ensureClipboardSchema, func(conn *sqlite.Conn) error {
 		existingByID, err := readRawClipboardEntryMap(conn)
 		if err != nil {
 			return err
@@ -97,6 +87,94 @@ func saveEntriesToSQLite(path string, entries []Entry) error {
 	})
 }
 
+func upsertAndDeleteClipboardEntriesToSQLite(path string, upserts []Entry, deleteIDs []string) error {
+	if len(upserts) == 0 && len(deleteIDs) == 0 {
+		return nil
+	}
+	return appdb.WithTx(path, "clipboard", ensureClipboardSchema, func(conn *sqlite.Conn) error {
+		for _, id := range deleteIDs {
+			if id == "" {
+				continue
+			}
+			if err := deleteClipboardEntryByID(conn, id); err != nil {
+				return err
+			}
+		}
+		for _, entry := range upserts {
+			if entry.ID == "" {
+				continue
+			}
+			if err := upsertClipboardEntry(conn, entry); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func setClipboardPinnedInSQLite(path string, id string, pinned bool) error {
+	if id == "" {
+		return nil
+	}
+	return appdb.WithTx(path, "clipboard", ensureClipboardSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `UPDATE clipboard_entries SET pinned = ?2 WHERE id = ?1`, &sqlitex.ExecOptions{
+			Args: []any{id, appdb.BoolInt(pinned)},
+		})
+	})
+}
+
+func deleteClipboardEntriesFromSQLite(path string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return appdb.WithTx(path, "clipboard", ensureClipboardSchema, func(conn *sqlite.Conn) error {
+		for _, id := range ids {
+			if id == "" {
+				continue
+			}
+			if err := deleteClipboardEntryByID(conn, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func upsertClipboardEntry(conn *sqlite.Conn, entry Entry) error {
+	if entry.ID == "" {
+		return nil
+	}
+	if err := sqlitex.Execute(conn, `INSERT INTO clipboard_entries(id, type, text, image_path, thumbnail_path, thumbnail_width, thumbnail_height, thumbnail_bytes, created_at, pinned, signature, content_type, source, summary, width, height, bytes)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+ON CONFLICT(id) DO UPDATE SET
+  type = excluded.type,
+  text = excluded.text,
+  image_path = excluded.image_path,
+  thumbnail_path = excluded.thumbnail_path,
+  thumbnail_width = excluded.thumbnail_width,
+  thumbnail_height = excluded.thumbnail_height,
+  thumbnail_bytes = excluded.thumbnail_bytes,
+  created_at = excluded.created_at,
+  pinned = excluded.pinned,
+  signature = excluded.signature,
+  content_type = excluded.content_type,
+  source = excluded.source,
+  summary = excluded.summary,
+  width = excluded.width,
+  height = excluded.height,
+  bytes = excluded.bytes`, &sqlitex.ExecOptions{
+		Args: []any{entry.ID, string(entry.Type), entry.Text, entry.ImagePath, entry.ThumbnailPath, entry.ThumbnailWidth, entry.ThumbnailHeight, entry.ThumbnailBytes, entry.CreatedAt, appdb.BoolInt(entry.Pinned), entry.Signature, entry.ContentType, entry.Source, entry.Summary, entry.Width, entry.Height, entry.Bytes},
+	}); err != nil {
+		return err
+	}
+	if err := sqlitex.Execute(conn, `DELETE FROM clipboard_entry_tags WHERE entry_id = ?1`, &sqlitex.ExecOptions{
+		Args: []any{entry.ID},
+	}); err != nil {
+		return err
+	}
+	return insertClipboardTags(conn, entry.ID, entry.Tags)
+}
+
 func ensureClipboardSchema(conn *sqlite.Conn) error {
 	return sqlitex.ExecScript(conn, `
 CREATE TABLE IF NOT EXISTS clipboard_entries(
@@ -118,8 +196,7 @@ CREATE TABLE IF NOT EXISTS clipboard_entries(
   height INTEGER NOT NULL DEFAULT 0,
   bytes INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_clipboard_entries_created_at ON clipboard_entries(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_clipboard_entries_type ON clipboard_entries(type);
+CREATE INDEX IF NOT EXISTS idx_clipboard_entries_pinned_created ON clipboard_entries(pinned DESC, created_at DESC);
 CREATE TABLE IF NOT EXISTS clipboard_entry_tags(
   entry_id TEXT NOT NULL,
   position INTEGER NOT NULL,
@@ -153,7 +230,7 @@ func readRawClipboardEntryMap(conn *sqlite.Conn) (map[string]Entry, error) {
 
 func readRawClipboardEntries(conn *sqlite.Conn, normalize bool) ([]Entry, error) {
 	entries := []Entry{}
-	err := sqlitex.Execute(conn, `SELECT id, type, text, image_path, thumbnail_path, thumbnail_width, thumbnail_height, thumbnail_bytes, created_at, pinned, signature, content_type, source, summary, width, height, bytes FROM clipboard_entries ORDER BY created_at DESC`, &sqlitex.ExecOptions{
+	err := sqlitex.Execute(conn, `SELECT id, type, text, image_path, thumbnail_path, thumbnail_width, thumbnail_height, thumbnail_bytes, created_at, pinned, signature, content_type, source, summary, width, height, bytes FROM clipboard_entries`, &sqlitex.ExecOptions{
 		ResultFunc: func(stmt *sqlite.Stmt) error {
 			entry := Entry{
 				ID:              stmt.ColumnText(0),
@@ -211,11 +288,6 @@ func readAllClipboardTags(conn *sqlite.Conn) (map[string][]string, error) {
 }
 
 func deleteClipboardEntryByID(conn *sqlite.Conn, entryID string) error {
-	if err := sqlitex.Execute(conn, `DELETE FROM clipboard_entry_tags WHERE entry_id = ?1`, &sqlitex.ExecOptions{
-		Args: []any{entryID},
-	}); err != nil {
-		return err
-	}
 	return sqlitex.Execute(conn, `DELETE FROM clipboard_entries WHERE id = ?1`, &sqlitex.ExecOptions{
 		Args: []any{entryID},
 	})

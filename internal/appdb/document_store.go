@@ -76,7 +76,6 @@ CREATE TABLE IF NOT EXISTS state_documents(
   payload BLOB NOT NULL,
   updated_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_state_documents_updated_at ON state_documents(updated_at);
 `)
 }
 
