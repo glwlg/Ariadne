@@ -139,6 +139,10 @@ internal static class NativeVisuals
             case "pin":
                 AddPath(canvas, "M12 17 V22 M5 17 H19 M7 17 L9 4 H15 L17 17");
                 break;
+            case "picture-in-picture-2":
+                AddPath(canvas, "M21 9 V6 A2 2 0 0 0 19 4 H4 A2 2 0 0 0 2 6 V16 A2 2 0 0 0 4 18 H8");
+                AddRectangle(canvas, 12, 13, 10, 7);
+                break;
             case "qr-code":
                 AddRectangle(canvas, 3, 3, 6, 6);
                 AddRectangle(canvas, 15, 3, 6, 6);

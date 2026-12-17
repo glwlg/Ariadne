@@ -235,7 +235,8 @@ internal static class Program
             AssertEqual(false, photoOk, $"smooth rainbow photo rejects PNG-8 banding (psnr={photoPsnr:F1})");
 
             NetworkMiniTests.Run();
-            Console.WriteLine("Capture and native network mini tests passed.");
+            LivePinTests.Run();
+            Console.WriteLine("Capture, live PiP, and native network mini tests passed.");
         }
         finally
         {

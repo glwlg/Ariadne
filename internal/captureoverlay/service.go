@@ -554,6 +554,14 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 	if action == "color" && response.ClipboardWritten {
 		return CaptureResult{OK: true, Message: firstNonEmpty(response.Message, "颜色已复制")}
 	}
+	if action == "live_pin" {
+		return CaptureResult{
+			OK:      true,
+			Message: firstNonEmpty(response.Message, "已创建实时浮窗"),
+			Width:   response.Width,
+			Height:  response.Height,
+		}
+	}
 
 	pngBytes, err := base64.StdEncoding.DecodeString(response.PNGBase64)
 	if err != nil || len(pngBytes) == 0 {
@@ -1931,6 +1939,8 @@ func normalizeAction(action string) string {
 		return "redact_copy"
 	case "pin":
 		return "pin"
+	case "live_pin", "pip":
+		return "live_pin"
 	case "qr":
 		return "qr"
 	case "ocr":

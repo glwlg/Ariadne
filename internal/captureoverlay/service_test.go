@@ -1666,6 +1666,24 @@ func TestCaptureSelectionRedactionFailsWhenOCRHasNoGeometry(t *testing.T) {
 	}
 }
 
+func TestCaptureNativeLivePinActionSucceedsWithoutPNG(t *testing.T) {
+	service := NewService(nil, nil, nil)
+	result := service.captureNativeSelection(nativecapture.Response{
+		OK:      true,
+		Action:  "live_pin",
+		Message: "已创建实时浮窗",
+		Width:   791,
+		Height:  304,
+		Pinned:  true,
+	}, ScreenshotPolicy{})
+	if !result.OK {
+		t.Fatalf("expected live_pin action to succeed without PNG payload, got %#v", result)
+	}
+	if result.Message != "已创建实时浮窗" || result.Width != 791 || result.Height != 304 {
+		t.Fatalf("unexpected live_pin result: %#v", result)
+	}
+}
+
 func (s *Service) stageTestSession(t *testing.T, bounds capturehistory.ScreenBounds) Session {
 	return s.stageTestSessionWithNative(t, bounds, bounds)
 }

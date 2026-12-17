@@ -24,8 +24,14 @@ internal static class Program
 
         app.Startup += (_, _) =>
         {
+            LivePinKeepAliveManager.RecoverOrphanedWindows();
             server.Start();
             networkMini.Start();
+        };
+        app.Exit += (_, _) =>
+        {
+            LivePinWindow.CloseAll();
+            LivePinKeepAliveManager.RestoreAllActive();
         };
         app.Run();
     }

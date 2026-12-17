@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media.Imaging;
@@ -9,9 +10,41 @@ namespace Fancun.CaptureHost;
 internal static partial class NativeMethods
 {
     public const int HtCaption = 0x0002;
+    public const uint SwpNoSize = 0x0001;
+    public const uint SwpNoMove = 0x0002;
     public const int SwpNoZOrder = 0x0004;
+    public const uint SwpNoActivate = 0x0010;
+    public const uint SwpFrameChanged = 0x0020;
     public const int SwpShowWindow = 0x0040;
+    public const uint SwpAsyncWindowPos = 0x4000;
+    private const int SwHide = 0;
+    private const int SwShowMaximized = 3;
+    private const int SwShowNoActivate = 4;
     private const int SwShow = 5;
+    private const int SwRestore = 9;
+    public const uint WsPopup = 0x80000000u;
+    public const uint WsVisible = 0x10000000u;
+    public const uint CsDblClks = 0x0008u;
+    private const int IdcArrow = 32512;
+    private const int GwlExStyle = -20;
+    public const long WsExTransparent = 0x00000020L;
+    public const long WsExToolWindow = 0x00000080L;
+    public const long WsExAppWindow = 0x00040000L;
+    public const long WsExLayered = 0x00080000L;
+    public const long WsExNoActivate = 0x08000000L;
+    private const uint LwaAlpha = 0x00000002;
+    private const int DwmwaExtendedFrameBounds = 9;
+    private const int DwmwaCloaked = 14;
+    private const int DwmwaWindowCornerPreference = 33;
+    private const int DwmwaBorderColor = 34;
+    private const int DwmwcpRound = 2;
+    public const uint DwmTnpRectDestination = 0x00000001;
+    public const uint DwmTnpRectSource = 0x00000002;
+    public const uint DwmTnpOpacity = 0x00000004;
+    public const uint DwmTnpVisible = 0x00000008;
+    public const uint DwmTnpSourceClientAreaOnly = 0x00000010;
+    public static readonly IntPtr HwndTopMost = new(-1);
+    public static readonly IntPtr HwndBottom = new(1);
     public const int WmNcLButtonDown = 0x00A1;
     private const int LogPixelsX = 88;
     private const int LogPixelsY = 90;
@@ -49,6 +82,25 @@ internal static partial class NativeMethods
             return;
         }
         SetWindowPos(hwnd, IntPtr.Zero, x, y, Math.Max(1, width), Math.Max(1, height), SwpNoZOrder | SwpShowWindow);
+    }
+
+    public static void PlaceWindowInPhysicalPixelsNoActivate(System.Windows.Window window, int x, int y, int width, int height)
+    {
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+        SetWindowPos(hwnd, IntPtr.Zero, x, y, Math.Max(1, width), Math.Max(1, height), (uint)SwpNoZOrder | SwpNoActivate);
+    }
+
+    public static void PlaceHwndInPhysicalPixels(IntPtr hwnd, int x, int y, int width, int height)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+        SetWindowPos(hwnd, IntPtr.Zero, x, y, Math.Max(1, width), Math.Max(1, height), (uint)SwpNoZOrder | SwpNoActivate);
     }
 
     public static void ActivateOverlayWindow(System.Windows.Window window)
@@ -240,6 +292,393 @@ internal static partial class NativeMethods
         return new Win32Exception(Marshal.GetLastWin32Error(), operation);
     }
 
+    public static IReadOnlyList<WindowCandidate> EnumerateCaptureTargetWindows()
+    {
+        var selfPid = GetCurrentProcessId();
+        var results = new List<WindowCandidate>();
+        EnumWindowsProc callback = (IntPtr hwnd, IntPtr lParam) =>
+        {
+            if (hwnd == IntPtr.Zero || !IsWindowVisible(hwnd) || IsIconic(hwnd))
+            {
+                return true;
+            }
+            _ = GetWindowThreadProcessId(hwnd, out var pid);
+            if (pid == 0 || pid == selfPid)
+            {
+                return true;
+            }
+            if (IsWindowCloaked(hwnd))
+            {
+                return true;
+            }
+            var exStyle = GetWindowExStyle(hwnd);
+            if ((exStyle & WsExToolWindow) != 0 && (exStyle & WsExAppWindow) == 0)
+            {
+                return true;
+            }
+            var className = ReadWindowClassName(hwnd);
+            if (WindowTargetResolver.IsIgnoredClass(className))
+            {
+                return true;
+            }
+            if (!GetWindowRect(hwnd, out var rawRect))
+            {
+                return true;
+            }
+            var windowBounds = new PixelRect(rawRect.Left, rawRect.Top, rawRect.Right - rawRect.Left, rawRect.Bottom - rawRect.Top);
+            if (windowBounds.Width < 16 || windowBounds.Height < 16)
+            {
+                return true;
+            }
+            var visibleBounds = TryGetExtendedFrameBounds(hwnd, out var ext) ? ext : windowBounds;
+            if (visibleBounds.Width < 16 || visibleBounds.Height < 16)
+            {
+                return true;
+            }
+            var title = ReadWindowTitle(hwnd);
+            results.Add(new WindowCandidate(hwnd.ToInt64(), pid, title, className, visibleBounds, windowBounds));
+            return true;
+        };
+        EnumWindows(callback, IntPtr.Zero);
+        return results;
+    }
+
+    public static bool IsWindowAlive(IntPtr hwnd)
+    {
+        return hwnd != IntPtr.Zero && IsWindow(hwnd);
+    }
+
+    public static bool IsWindowMinimized(IntPtr hwnd)
+    {
+        return hwnd != IntPtr.Zero && IsIconic(hwnd);
+    }
+
+    public static bool IsWindowMaximized(IntPtr hwnd)
+    {
+        return hwnd != IntPtr.Zero && IsZoomed(hwnd);
+    }
+
+    public static void HideWindow(IntPtr hwnd)
+    {
+        if (hwnd != IntPtr.Zero)
+        {
+            _ = ShowWindow(hwnd, SwHide);
+        }
+    }
+
+    public static void ShowWindowMaximized(IntPtr hwnd)
+    {
+        if (hwnd != IntPtr.Zero)
+        {
+            _ = ShowWindow(hwnd, SwShowMaximized);
+        }
+    }
+
+    public static IntPtr GetHwndRectAsInt32Rect(IntPtr hwnd, out Int32Rect rect)
+    {
+        if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out var raw))
+        {
+            rect = new Int32Rect(raw.Left, raw.Top, Math.Max(1, raw.Right - raw.Left), Math.Max(1, raw.Bottom - raw.Top));
+            return hwnd;
+        }
+        rect = new Int32Rect(0, 0, 1, 1);
+        return IntPtr.Zero;
+    }
+
+    public static bool SetWindowExStyleChecked(IntPtr hwnd, long exStyle)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+        Marshal.SetLastPInvokeError(0);
+        var prev = SetWindowLongPtr(hwnd, GwlExStyle, new IntPtr(exStyle));
+        var err = Marshal.GetLastWin32Error();
+        if (prev == IntPtr.Zero && err != 0)
+        {
+            return false;
+        }
+        _ = SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SwpNoMove | SwpNoSize | (uint)SwpNoZOrder | SwpNoActivate | SwpFrameChanged);
+        return true;
+    }
+
+    public static void ApplyWin11RoundedCorners(IntPtr hwnd, uint? borderColorBgr = null)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+        try
+        {
+            var preference = DwmwcpRound;
+            _ = DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref preference, Marshal.SizeOf<int>());
+            if (borderColorBgr.HasValue)
+            {
+                var color = borderColorBgr.Value;
+                _ = DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref color, Marshal.SizeOf<uint>());
+            }
+        }
+        catch
+        {
+            // Windows 10 builds ignore Windows 11 corner/border attributes gracefully.
+        }
+    }
+
+    public static bool SetHwndLayeredAlpha(IntPtr hwnd, double opacity, bool clickThrough)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+        var exStyle = GetWindowExStyle(hwnd) | WsExLayered | WsExToolWindow;
+        if (clickThrough)
+        {
+            exStyle |= WsExTransparent;
+        }
+        else
+        {
+            exStyle &= ~WsExTransparent;
+        }
+        SetWindowExStyle(hwnd, exStyle);
+        var alpha = (byte)Math.Clamp((int)Math.Round(opacity * 255.0), 40, 255);
+        return SetLayeredWindowAttributes(hwnd, 0, alpha, LwaAlpha);
+    }
+
+    public static IntPtr LoadArrowCursor()
+    {
+        return LoadCursorW(IntPtr.Zero, new IntPtr(IdcArrow));
+    }
+
+    public static IntPtr CreateSolidBrushRgb(byte red, byte green, byte blue)
+    {
+        uint colorRef = (uint)(red | (green << 8) | (blue << 16));
+        return CreateSolidBrush(colorRef);
+    }
+
+    public static uint GetWindowProcessId(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return 0;
+        }
+        _ = GetWindowThreadProcessId(hwnd, out var pid);
+        return pid;
+    }
+
+    public static bool TryGetWindowBounds(IntPtr hwnd, out PixelRect bounds)
+    {
+        if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out var rect))
+        {
+            bounds = new PixelRect(rect.Left, rect.Top, Math.Max(0, rect.Right - rect.Left), Math.Max(0, rect.Bottom - rect.Top));
+            return !bounds.IsEmpty;
+        }
+        bounds = new PixelRect(0, 0, 0, 0);
+        return false;
+    }
+
+    public static long GetWindowExStyle(IntPtr hwnd)
+    {
+        return hwnd == IntPtr.Zero ? 0 : GetWindowLongPtr(hwnd, GwlExStyle).ToInt64();
+    }
+
+    public static void SetWindowExStyle(IntPtr hwnd, long exStyle)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+        _ = SetWindowLongPtr(hwnd, GwlExStyle, new IntPtr(exStyle));
+        _ = SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFrameChanged);
+    }
+
+    public static void ShowWindowNoActivate(IntPtr hwnd)
+    {
+        if (hwnd != IntPtr.Zero)
+        {
+            _ = ShowWindow(hwnd, SwShowNoActivate);
+        }
+    }
+
+    public static void RestoreAndFocusWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
+        {
+            return;
+        }
+        if (IsIconic(hwnd))
+        {
+            _ = ShowWindow(hwnd, SwRestore);
+        }
+        else
+        {
+            _ = ShowWindow(hwnd, SwShow);
+        }
+        var foreground = GetForegroundWindow();
+        var foregroundThread = foreground == IntPtr.Zero ? 0u : GetWindowThreadProcessId(foreground, out _);
+        var targetThread = GetWindowThreadProcessId(hwnd, out _);
+        var attached = false;
+        try
+        {
+            if (foregroundThread != 0 && foregroundThread != targetThread)
+            {
+                attached = AttachThreadInput(foregroundThread, targetThread, true);
+            }
+            _ = BringWindowToTop(hwnd);
+            _ = SetForegroundWindow(hwnd);
+        }
+        finally
+        {
+            if (attached)
+            {
+                _ = AttachThreadInput(foregroundThread, targetThread, false);
+            }
+        }
+    }
+
+    public static void ApplyWin11RoundedCorners(System.Windows.Window window, uint? borderColorBgr = null)
+    {
+        ApplyWin11RoundedCorners(new WindowInteropHelper(window).Handle, borderColorBgr);
+    }
+
+    public static void SetWindowNoActivate(System.Windows.Window window)
+    {
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+        var exStyle = GetWindowExStyle(hwnd);
+        SetWindowExStyle(hwnd, exStyle | WsExNoActivate | WsExToolWindow);
+    }
+
+    public static void SetWindowLayeredAlpha(System.Windows.Window window, double opacity, bool clickThrough)
+    {
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+        var exStyle = GetWindowExStyle(hwnd) | WsExLayered | WsExToolWindow;
+        if (clickThrough)
+        {
+            exStyle |= WsExTransparent;
+        }
+        else
+        {
+            exStyle &= ~WsExTransparent;
+        }
+        SetWindowExStyle(hwnd, exStyle);
+        var alpha = (byte)Math.Clamp((int)Math.Round(opacity * 255.0), 40, 255);
+        _ = SetLayeredWindowAttributes(hwnd, 0, alpha, LwaAlpha);
+    }
+
+    public static bool TryRegisterDwmThumbnail(IntPtr destHwnd, IntPtr srcHwnd, out IntPtr thumbnailHandle)
+    {
+        thumbnailHandle = IntPtr.Zero;
+        if (destHwnd == IntPtr.Zero || srcHwnd == IntPtr.Zero)
+        {
+            return false;
+        }
+        return DwmRegisterThumbnail(destHwnd, srcHwnd, out thumbnailHandle) == 0 && thumbnailHandle != IntPtr.Zero;
+    }
+
+    public static void UnregisterDwmThumbnail(IntPtr thumbnailHandle)
+    {
+        if (thumbnailHandle != IntPtr.Zero)
+        {
+            _ = DwmUnregisterThumbnail(thumbnailHandle);
+        }
+    }
+
+    public static bool TryQueryDwmThumbnailSourceSize(IntPtr thumbnailHandle, out int width, out int height)
+    {
+        width = 0;
+        height = 0;
+        if (thumbnailHandle == IntPtr.Zero)
+        {
+            return false;
+        }
+        if (DwmQueryThumbnailSourceSize(thumbnailHandle, out var size) == 0 && size.CX > 0 && size.CY > 0)
+        {
+            width = size.CX;
+            height = size.CY;
+            return true;
+        }
+        return false;
+    }
+
+    public static bool UpdateDwmThumbnail(IntPtr thumbnailHandle, PixelRect source, PixelRect destination, byte opacity = 255)
+    {
+        if (thumbnailHandle == IntPtr.Zero || source.IsEmpty || destination.IsEmpty)
+        {
+            return false;
+        }
+        var props = new DWM_THUMBNAIL_PROPERTIES
+        {
+            dwFlags = DwmTnpRectSource | DwmTnpRectDestination | DwmTnpOpacity | DwmTnpVisible | DwmTnpSourceClientAreaOnly,
+            rcSource = new RECT { Left = source.X, Top = source.Y, Right = source.Right, Bottom = source.Bottom },
+            rcDestination = new RECT { Left = destination.X, Top = destination.Y, Right = destination.Right, Bottom = destination.Bottom },
+            opacity = opacity,
+            fVisible = true,
+            fSourceClientAreaOnly = false
+        };
+        return DwmUpdateThumbnailProperties(thumbnailHandle, ref props) == 0;
+    }
+
+    private static bool IsWindowCloaked(IntPtr hwnd)
+    {
+        try
+        {
+            return DwmGetWindowAttribute(hwnd, DwmwaCloaked, out int cloaked, Marshal.SizeOf<int>()) == 0 && cloaked != 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryGetExtendedFrameBounds(IntPtr hwnd, out PixelRect bounds)
+    {
+        bounds = new PixelRect(0, 0, 0, 0);
+        try
+        {
+            if (DwmGetWindowAttribute(hwnd, DwmwaExtendedFrameBounds, out RECT rect, Marshal.SizeOf<RECT>()) == 0)
+            {
+                bounds = new PixelRect(rect.Left, rect.Top, Math.Max(0, rect.Right - rect.Left), Math.Max(0, rect.Bottom - rect.Top));
+                return !bounds.IsEmpty;
+            }
+        }
+        catch
+        {
+            // Fall back to GetWindowRect.
+        }
+        return false;
+    }
+
+    public static string ReadWindowTitle(IntPtr hwnd)
+    {
+        var buffer = new StringBuilder(256);
+        var length = GetWindowTextW(hwnd, buffer, buffer.Capacity);
+        return length > 0 ? buffer.ToString(0, length).Trim() : "";
+    }
+
+    private static string ReadWindowClassName(IntPtr hwnd)
+    {
+        var buffer = new StringBuilder(128);
+        var length = GetClassNameW(hwnd, buffer, buffer.Capacity);
+        return length > 0 ? buffer.ToString(0, length).Trim() : "";
+    }
+
+    private static IntPtr GetWindowLongPtr(IntPtr hwnd, int index)
+    {
+        return IntPtr.Size == 8 ? GetWindowLongPtrW(hwnd, index) : new IntPtr(GetWindowLongW(hwnd, index));
+    }
+
+    private static IntPtr SetWindowLongPtr(IntPtr hwnd, int index, IntPtr value)
+    {
+        return IntPtr.Size == 8 ? SetWindowLongPtrW(hwnd, index, value) : new IntPtr(SetWindowLongW(hwnd, index, value.ToInt32()));
+    }
+
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
@@ -333,11 +772,155 @@ internal static partial class NativeMethods
     [DllImport("gdi32.dll")]
     private static extern int GetDeviceCaps(IntPtr hdc, int index);
 
+    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsZoomed(IntPtr hwnd);
+
+    public delegate IntPtr NativeWndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct WNDCLASSEX
+    {
+        public uint cbSize;
+        public uint style;
+        public NativeWndProc lpfnWndProc;
+        public int cbClsExtra;
+        public int cbWndExtra;
+        public IntPtr hInstance;
+        public IntPtr hIcon;
+        public IntPtr hCursor;
+        public IntPtr hbrBackground;
+        public string? lpszMenuName;
+        public string lpszClassName;
+        public IntPtr hIconSm;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern ushort RegisterClassExW(ref WNDCLASSEX lpwcx);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateWindowExW(
+        uint dwExStyle,
+        string lpClassName,
+        string lpWindowName,
+        uint dwStyle,
+        int x,
+        int y,
+        int nWidth,
+        int nHeight,
+        IntPtr hWndParent,
+        IntPtr hMenu,
+        IntPtr hInstance,
+        IntPtr lpParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool DestroyWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr DefWindowProcW(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr LoadCursorW(IntPtr hInstance, IntPtr lpCursorName);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateSolidBrush(uint color);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr GetModuleHandleW(string? lpModuleName);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr SetWindowLongPtrW(IntPtr hwnd, int index, IntPtr newLong);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW", SetLastError = true)]
+    private static extern int SetWindowLongW(IntPtr hwnd, int index, int newLong);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextW(IntPtr hwnd, StringBuilder text, int maxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(IntPtr hwnd, StringBuilder className, int maxCount);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetWindowLongPtrW(IntPtr hwnd, int index);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLongW(IntPtr hwnd, int index);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentProcessId();
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmRegisterThumbnail(IntPtr hwndDestination, IntPtr hwndSource, out IntPtr phThumbnailId);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmUnregisterThumbnail(IntPtr hThumbnailId);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmUpdateThumbnailProperties(IntPtr hThumbnailId, ref DWM_THUMBNAIL_PROPERTIES ptnProperties);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmQueryThumbnailSourceSize(IntPtr hThumbnailId, out PSIZE pSize);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref uint pvAttribute, int cbAttribute);
+
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT
     {
         public int X;
         public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PSIZE
+    {
+        public int CX;
+        public int CY;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DWM_THUMBNAIL_PROPERTIES
+    {
+        public uint dwFlags;
+        public RECT rcDestination;
+        public RECT rcSource;
+        public byte opacity;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fVisible;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fSourceClientAreaOnly;
     }
 
     [StructLayout(LayoutKind.Sequential)]

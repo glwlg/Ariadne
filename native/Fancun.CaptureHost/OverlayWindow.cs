@@ -341,7 +341,7 @@ internal sealed class OverlayWindow : Window
         _hint.IsHitTestVisible = false;
         _hint.Child = new TextBlock
         {
-            Text = "拖拽选择区域  Enter 复制  Shift+Enter 打码  P 贴图  Q 扫码  R/A/L 标注  B/H/M 画笔  T/N/E 文字  C 取色并退出  Shift 切换 RGB/HEX",
+            Text = "拖拽选择区域  Enter 复制  Shift+Enter 打码  P 贴图  F 实时浮窗  Q 扫码  R/A/L 标注  B/H/M 画笔  T/N/E 文字  C 取色并退出  Shift 切换 RGB/HEX",
             Foreground = NativeVisuals.Brush(63, 63, 70),
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap
@@ -459,6 +459,7 @@ internal sealed class OverlayWindow : Window
         primary.Children.Add(ActionButton("lucide:copy", "复制到剪贴板 (Enter)", () => Finish("copy"), true));
         primary.Children.Add(ActionButton("lucide:shield-check", "打码并复制 (Shift+Enter)", () => Finish("redact_copy")));
         primary.Children.Add(ActionButton("lucide:pin", "贴图 (P)", () => Finish("pin")));
+        primary.Children.Add(ActionButton("lucide:picture-in-picture-2", "实时浮窗 / 画中画 (F)", () => Finish("live_pin")));
         panel.Children.Add(primary);
 
         var secondary = _secondaryToolbarRow;
@@ -902,6 +903,12 @@ internal sealed class OverlayWindow : Window
         if (eventArgs.Key == Key.P)
         {
             Finish("pin");
+            eventArgs.Handled = true;
+            return;
+        }
+        if (eventArgs.Key == Key.F)
+        {
+            Finish("live_pin");
             eventArgs.Handled = true;
             return;
         }
@@ -1956,6 +1963,12 @@ internal sealed class OverlayWindow : Window
             return;
         }
 
+        if (action == "live_pin")
+        {
+            FinishLivePin(physical, totalStarted);
+            return;
+        }
+
         var savedPath = "";
         if (action == "save_as")
         {
@@ -2058,6 +2071,45 @@ internal sealed class OverlayWindow : Window
             ClipboardMs = clipboardMs,
             TotalMs = Environment.TickCount64 - totalStarted,
             Operations = ExportOperations(selection, physical)
+        });
+    }
+
+    private void FinishLivePin(Int32Rect physical, long totalStarted)
+    {
+        var pinX = _capture.Bounds.X + physical.X;
+        var pinY = _capture.Bounds.Y + physical.Y;
+        var selectionRect = new PixelRect(pinX, pinY, physical.Width, physical.Height);
+        var target = WindowTargetResolver.Resolve(NativeMethods.EnumerateCaptureTargetWindows(), selectionRect);
+        if (target == null)
+        {
+            ShowFeedback("未检测到可悬浮的目标窗口");
+            return;
+        }
+
+        try
+        {
+            new LivePinWindow(target, pinX, pinY, _request.CallbackPipeName).Show();
+        }
+        catch (Exception ex)
+        {
+            ShowFeedback("创建实时浮窗失败: " + ex.Message);
+            return;
+        }
+
+        Complete(new CaptureResponse
+        {
+            Ok = true,
+            Action = "live_pin",
+            Message = "已创建实时浮窗",
+            X = pinX,
+            Y = pinY,
+            Width = physical.Width,
+            Height = physical.Height,
+            Pinned = true,
+            PinPositioned = true,
+            PinX = pinX,
+            PinY = pinY,
+            TotalMs = Environment.TickCount64 - totalStarted
         });
     }
 

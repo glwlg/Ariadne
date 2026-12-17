@@ -13,5 +13,6 @@
     <Compile Include="..\Fancun.CaptureHost\OverlayFocusTargetResolver.cs" Link="OverlayFocusTargetResolver.cs" />
     <Compile Include="..\Fancun.CaptureHost\NetworkMiniModels.cs" Link="NetworkMiniModels.cs" />
     <Compile Include="..\Fancun.CaptureHost\NetworkMiniInteraction.cs" Link="NetworkMiniInteraction.cs" />
+    <Compile Include="..\Fancun.CaptureHost\LivePinPolicy.cs" Link="LivePinPolicy.cs" />
   </ItemGroup>
 </Project>
