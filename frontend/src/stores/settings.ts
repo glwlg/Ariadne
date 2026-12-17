@@ -96,6 +96,8 @@ export const useSettingsStore = defineStore('settings', () => {
   const rollbackRestoreArmed = ref(false)
   let feedbackTimer: number | undefined
   const armedTimers = new Map<string, number>()
+  const loadedSections = new Set<string>()
+  const inFlightSections = new Map<string, Promise<void>>()
 
   const hasSettings = computed(() => Boolean(settings.value))
   const visiblePluginManifests = computed(() => pluginManifests.value)
@@ -118,43 +120,76 @@ export const useSettingsStore = defineStore('settings', () => {
     }
   }
 
-  async function load() {
+  function loadResourceOnce(key: string, fetcher: () => Promise<void>) {
+    if (loadedSections.has(key)) return Promise.resolve()
+    const pending = inFlightSections.get(key)
+    if (pending) return pending
+    const task = fetcher()
+      .then(() => {
+        loadedSections.add(key)
+      })
+      .catch(() => {
+        // Non-critical diagnostic/auxiliary sections fail gracefully without blocking settings.
+      })
+      .finally(() => {
+        inFlightSections.delete(key)
+      })
+    inFlightSections.set(key, task)
+    return task
+  }
+
+  async function ensureSectionLoaded(section: string) {
+    const tasks: Array<Promise<void>> = []
+    if (section === 'general' || section === 'hotkeys' || section === 'search' || section === 'advanced' || section === 'data') {
+      tasks.push(loadResourceOnce('platform', async () => { platformStatus.value = await getPlatformStatus() }))
+    }
+    if (section === 'general' || section === 'data' || section === 'advanced') {
+      tasks.push(loadResourceOnce('appUpdate', async () => { appUpdateStatus.value = await getAppUpdateStatus() }))
+      tasks.push(loadResourceOnce('legacyConfig', async () => { legacyStatus.value = await getLegacyConfigStatus() }))
+      tasks.push(loadResourceOnce('legacyData', async () => { legacyDataStatus.value = await getLegacyDataStatus() }))
+    }
+    if (section === 'plugins') {
+      tasks.push(loadResourceOnce('plugins', async () => { pluginManifests.value = await listPlugins() }))
+    }
+    if (section === 'launchers') {
+      tasks.push(loadResourceOnce('launchers', async () => {
+        const nextLaunchers = await getLauncherStatus()
+        launcherStatus.value = nextLaunchers
+        if (!launcherDraft.value.name && nextLaunchers.items[0]) {
+          editLauncher(nextLaunchers.items[0])
+        }
+      }))
+    }
+    if (section === 'ocr') {
+      tasks.push(loadResourceOnce('secrets', async () => { secretStatus.value = await getSecretStatus() }))
+    }
+    if (section === 'search') {
+      tasks.push(loadResourceOnce('searchUsage', async () => { searchUsageStatus.value = await getSearchUsageStatus() }))
+    }
+    if (section === 'data' || section === 'advanced') {
+      tasks.push(loadResourceOnce('storage', async () => { storageStatus.value = await getSettingsStorageStatus() }))
+      tasks.push(loadResourceOnce('releaseBackup', async () => { releaseBackupStatus.value = await getReleaseBackupStatus() }))
+    }
+    if (tasks.length) {
+      await Promise.all(tasks)
+    }
+  }
+
+  async function load(activeSection = 'general') {
     isLoading.value = true
     loadError.value = ''
+    loadedSections.clear()
     try {
-      const [nextSettings, nextLegacy, nextStorage, nextPlatform, nextLaunchers, nextSearchUsage, nextLegacyData, nextReleaseBackup, nextAppUpdate, nextSecrets, nextPlugins] = await Promise.all([
-        getSettings(),
-        getLegacyConfigStatus(),
-        getSettingsStorageStatus(),
-        getPlatformStatus(),
-        getLauncherStatus(),
-        getSearchUsageStatus(),
-        getLegacyDataStatus(),
-        getReleaseBackupStatus(),
-        getAppUpdateStatus(),
-        getSecretStatus(),
-        listPlugins(),
-      ])
+      const nextSettings = await getSettings()
       settings.value = nextSettings
       applyTheme(nextSettings.general.theme)
-      legacyStatus.value = nextLegacy
-      storageStatus.value = nextStorage
-      platformStatus.value = nextPlatform
-      launcherStatus.value = nextLaunchers
-      searchUsageStatus.value = nextSearchUsage
-      legacyDataStatus.value = nextLegacyData
-      releaseBackupStatus.value = nextReleaseBackup
-      appUpdateStatus.value = nextAppUpdate
-      secretStatus.value = nextSecrets
-      pluginManifests.value = nextPlugins
       syncTextDraftsFromSettings()
-      if (!launcherDraft.value.name && nextLaunchers.items[0]) {
-        editLauncher(nextLaunchers.items[0])
-      }
+      isLoading.value = false
+      // Load auxiliary status panels asynchronously after settings render immediately.
+      void ensureSectionLoaded(activeSection)
     } catch (error) {
       loadError.value = formatError(error, '设置加载失败')
       showFeedback(`设置加载失败: ${shortError(loadError.value)}`, 'danger')
-    } finally {
       isLoading.value = false
     }
   }
@@ -778,6 +813,7 @@ export const useSettingsStore = defineStore('settings', () => {
     visiblePluginManifests,
     enabledPluginCount,
     load,
+    ensureSectionLoaded,
     save,
     saveSearchSettings,
     reset,

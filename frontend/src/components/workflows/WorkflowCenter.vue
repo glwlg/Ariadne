@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import '../../styles/views/workflows.css'
 import {
   ArrowLeft,
   Braces,

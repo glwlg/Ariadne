@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import '../../styles/views/settings.css'
 import {
   AlertTriangle,
   Camera,
@@ -18,13 +19,14 @@ import {
   Trash2,
   Upload,
 } from '@lucide/vue'
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, ref } from 'vue'
 import FancunButton from '../ui/FancunButton.vue'
-import OCRSettingsPage from './OCRSettingsPage.vue'
-import HistorySettingsPage from './HistorySettingsPage.vue'
-import SearchSettingsPage from './SearchSettingsPage.vue'
 import { useSettingsStore } from '../../stores/settings'
 import type { HotkeySettings, Launcher } from '../../types/fancun'
+
+const OCRSettingsPage = defineAsyncComponent(() => import('./OCRSettingsPage.vue'))
+const HistorySettingsPage = defineAsyncComponent(() => import('./HistorySettingsPage.vue'))
+const SearchSettingsPage = defineAsyncComponent(() => import('./SearchSettingsPage.vue'))
 
 const settings = useSettingsStore()
 const settingsContentRef = ref<HTMLElement | null>(null)
@@ -146,6 +148,7 @@ const activeSettingsPageInfo = computed(() => settingsPages.find((page) => page.
 
 function setSettingsPage(id: SettingsPageId) {
   activeSettingsPage.value = id
+  void settings.ensureSectionLoaded(id)
   void nextTick(() => {
     settingsContentRef.value?.scrollTo({ top: 0, left: 0 })
   })
@@ -232,7 +235,9 @@ function isBareFunctionHotkey(key: string) {
 
 onMounted(() => {
   if (!settings.hasSettings) {
-    void settings.load()
+    void settings.load(activeSettingsPage.value)
+  } else {
+    void settings.ensureSectionLoaded(activeSettingsPage.value)
   }
 })
 </script>

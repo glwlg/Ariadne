@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import '../../styles/views/clipboard.css'
+import '../../styles/views/media-inspect.css'
 import {
   ArrowLeft,
   Clipboard,

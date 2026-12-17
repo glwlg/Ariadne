@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs'
 const source = readFileSync(new URL('../src/components/capture/CaptureOverlayWindow.vue', import.meta.url), 'utf8')
 const styles = [
   '../src/style.css',
-  '../src/styles/surfaces-settings-api-network-overlays.css',
+  '../src/styles/shared-shell.css',
+  '../src/styles/views/capture-overlay.css',
 ].map((path) => readFileSync(new URL(path, import.meta.url), 'utf8')).join('\n')
 
 function functionBody(name) {

@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import { Clipboard } from '@wailsio/runtime'
 import {
@@ -16,10 +16,11 @@ import type { WorkflowDefinition, WorkflowExportResult, WorkflowImportResult, Wo
 const ARMED_TIMEOUT_MS = 5000
 
 export const useWorkflowsStore = defineStore('workflows', () => {
-  const workflows = ref<WorkflowDefinition[]>([])
+  const workflows = shallowRef<WorkflowDefinition[]>([])
   const status = ref<WorkflowStatus | null>(null)
   const selectedId = ref('')
   const draft = ref<WorkflowDefinition | null>(null)
+  const draftBaselineJson = ref('')
   const runInput = ref('')
   const importText = ref('')
   const lastRun = ref<WorkflowRunResult | null>(null)
@@ -39,16 +40,16 @@ export const useWorkflowsStore = defineStore('workflows', () => {
 
   const selectedWorkflow = computed(() => workflows.value.find((workflow) => workflow.id === selectedId.value) ?? workflows.value[0] ?? null)
   const draftModified = computed(() => {
-    const selected = selectedWorkflow.value
-    if (!draft.value || !selected) return false
-    return JSON.stringify(normalizeDraft(draft.value)) !== JSON.stringify(normalizeDraft(selected))
+    if (!draft.value || !selectedWorkflow.value) return false
+    return JSON.stringify(normalizeDraft(draft.value)) !== draftBaselineJson.value
   })
 
   async function load() {
     isLoading.value = true
     loadError.value = ''
     try {
-      const [nextStatus, nextWorkflows] = await Promise.all([getWorkflowStatus(), listWorkflows()])
+      const nextStatus = await getWorkflowStatus()
+      const nextWorkflows = Array.isArray(nextStatus.workflows) ? nextStatus.workflows : await listWorkflows()
       status.value = nextStatus
       workflows.value = nextWorkflows
       if (!workflows.value.some((workflow) => workflow.id === selectedId.value)) {
@@ -266,7 +267,9 @@ export const useWorkflowsStore = defineStore('workflows', () => {
 
   function syncDraft() {
     const source = selectedWorkflow.value
-    draft.value = source ? normalizeDraft(JSON.parse(JSON.stringify(source)) as WorkflowDefinition) : null
+    const normalized = source ? normalizeDraft(JSON.parse(JSON.stringify(source)) as WorkflowDefinition) : null
+    draft.value = normalized
+    draftBaselineJson.value = normalized ? JSON.stringify(normalized) : ''
     lastRun.value = null
     disarmRisk()
   }

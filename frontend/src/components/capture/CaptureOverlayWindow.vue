@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import '../../styles/views/capture-overlay.css'
 import {
   ArrowUpRight,
   Check,
@@ -101,7 +102,14 @@ const colorFormat = ref<'rgb' | 'hex'>('rgb')
 let shiftPressedSolo = false
 let sampleCanvas: HTMLCanvasElement | null = null
 let sampleContext: CanvasRenderingContext2D | null = null
+let sampleImageData: ImageData | null = null
 let sampleImageSrc = ''
+let cachedSurfaceRect: { left: number; top: number; width: number; height: number } | null = null
+let cachedImageRect: { left: number; top: number; width: number; height: number } | null = null
+let cachedImageNaturalSize: { width: number; height: number } | null = null
+let pointerMoveRaf = 0
+let pendingPointerPoint: Point | null = null
+let pendingPointerId: number | null = null
 let overlayUnmounted = false
 let redactionPrepareTimer = 0
 let redactionPrepareToken = 0
@@ -206,9 +214,12 @@ const magnifierStyle = computed(() => {
   const viewport = overlayViewport()
   const offsetX = point.x > viewport.width - size - 72 ? -size - 24 : 24
   const offsetY = point.y > viewport.height - size - 92 ? -size - 34 : 24
+  const x = Math.round(Math.max(margin, Math.min(viewport.width - size - margin, point.x + offsetX)))
+  const y = Math.round(Math.max(margin, Math.min(viewport.height - size - margin, point.y + offsetY)))
   return {
-    left: `${Math.max(margin, Math.min(viewport.width - size - margin, point.x + offsetX))}px`,
-    top: `${Math.max(margin, Math.min(viewport.height - size - margin, point.y + offsetY))}px`,
+    left: '0px',
+    top: '0px',
+    transform: `translate3d(${x}px, ${y}px, 0)`,
   }
 })
 
@@ -234,6 +245,7 @@ onMounted(async () => {
   void prepareWindow()
   window.addEventListener('keydown', handleKeyDown)
   window.addEventListener('keyup', handleKeyUp)
+  window.addEventListener('resize', invalidateOverlayRects)
   const nextSession = await getCaptureOverlaySession(props.sessionId)
   if (overlayUnmounted) return
   if (nextSession) {
@@ -253,17 +265,34 @@ onBeforeUnmount(() => {
   document.documentElement.classList.remove('capture-overlay-document')
   window.removeEventListener('keydown', handleKeyDown)
   window.removeEventListener('keyup', handleKeyUp)
+  window.removeEventListener('resize', invalidateOverlayRects)
+  if (pointerMoveRaf) {
+    window.cancelAnimationFrame(pointerMoveRaf)
+    pointerMoveRaf = 0
+  }
+  pendingPointerPoint = null
+  pendingPointerId = null
   clearRedactionPrepareTimer()
   sampleCanvas = null
   sampleContext = null
+  sampleImageData = null
   sampleImageSrc = ''
+  invalidateOverlayRects()
 })
+
+function invalidateOverlayRects() {
+  cachedSurfaceRect = null
+  cachedImageRect = null
+  cachedImageNaturalSize = null
+}
 
 async function prepareWindow() {
   try {
-    await Window.SetFrameless(true)
-    await Window.SetAlwaysOnTop(true)
-    await Window.SetBackgroundColour(244, 244, 245, 255)
+    await Promise.all([
+      Window.SetFrameless(true),
+      Window.SetAlwaysOnTop(true),
+      Window.SetBackgroundColour(244, 244, 245, 255),
+    ])
   } catch {
     // Runtime calls are unavailable in browser-only dev mode.
   }
@@ -299,7 +328,9 @@ function delay(ms: number) {
 function handleOverlayImageLoad() {
   sampleCanvas = null
   sampleContext = null
+  sampleImageData = null
   sampleImageSrc = ''
+  invalidateOverlayRects()
   void forceOverlayRepaint()
 }
 
@@ -334,19 +365,37 @@ function beginSelection(event: PointerEvent) {
 }
 
 function moveSelection(event: PointerEvent) {
-  currentMousePoint.value = boundedPoint(event)
-  if (selectionPointerId.value !== event.pointerId || !dragStart.value || editMode.value) return
-  dragEnd.value = boundedPoint(event)
+  pendingPointerPoint = boundedPoint(event)
+  pendingPointerId = event.pointerId
+  if (pointerMoveRaf) return
+  pointerMoveRaf = window.requestAnimationFrame(() => {
+    pointerMoveRaf = 0
+    const point = pendingPointerPoint
+    const pointerId = pendingPointerId
+    if (!point) return
+    currentMousePoint.value = point
+    if (selectionPointerId.value === pointerId && dragStart.value && !editMode.value) {
+      dragEnd.value = point
+    }
+  })
 }
 
 function endSelection(event: PointerEvent) {
+  if (pointerMoveRaf) {
+    window.cancelAnimationFrame(pointerMoveRaf)
+    pointerMoveRaf = 0
+  }
+  pendingPointerPoint = null
+  pendingPointerId = null
   if (selectionPointerId.value !== event.pointerId || !dragStart.value) return
   try {
     ;(event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId)
   } catch {
     // Pointer capture may already be released.
   }
-  dragEnd.value = boundedPoint(event)
+  const point = boundedPoint(event)
+  currentMousePoint.value = point
+  dragEnd.value = point
   selectionPointerId.value = null
   if (!hasSelection.value) {
     showFeedback('拖拽选择一个区域')
@@ -1618,20 +1667,20 @@ async function copyPointerColor() {
 }
 
 function samplePointerColor() {
-  const context = ensureSampleContext()
-  const canvas = sampleCanvas
+  const imageData = ensureSampleImageData()
   const current = session.value
-  if (!context || !canvas || !current) return null
-  const x = Math.max(0, Math.min(canvas.width - 1, Math.round(sourcePointerX())))
-  const y = Math.max(0, Math.min(canvas.height - 1, Math.round(sourcePointerY())))
-  const pixel = context.getImageData(x, y, 1, 1).data
-  return { red: pixel[0], green: pixel[1], blue: pixel[2] }
+  if (!imageData || !current) return null
+  const x = Math.max(0, Math.min(imageData.width - 1, Math.round(sourcePointerX())))
+  const y = Math.max(0, Math.min(imageData.height - 1, Math.round(sourcePointerY())))
+  const offset = (y * imageData.width + x) * 4
+  const data = imageData.data
+  return { red: data[offset]!, green: data[offset + 1]!, blue: data[offset + 2]! }
 }
 
-function ensureSampleContext() {
+function ensureSampleImageData() {
   const current = session.value
   if (!current?.imageUrl) return null
-  if (sampleContext && sampleCanvas && sampleImageSrc === current.imageUrl) return sampleContext
+  if (sampleImageData && sampleImageSrc === current.imageUrl) return sampleImageData
   const imageElement = document.querySelector<HTMLImageElement>('.capture-overlay-image')
   if (!imageElement?.complete || !imageElement.naturalWidth || !imageElement.naturalHeight) return null
   sampleCanvas = document.createElement('canvas')
@@ -1639,8 +1688,13 @@ function ensureSampleContext() {
   sampleCanvas.height = imageElement.naturalHeight
   sampleContext = sampleCanvas.getContext('2d', { willReadFrequently: true })
   sampleImageSrc = current.imageUrl
-  sampleContext?.drawImage(imageElement, 0, 0)
-  return sampleContext
+  if (!sampleContext) return null
+  sampleContext.drawImage(imageElement, 0, 0)
+  sampleImageData = sampleContext.getImageData(0, 0, sampleCanvas.width, sampleCanvas.height)
+  // Release temporary backing canvas now that pixels are in typed-array memory.
+  sampleCanvas = null
+  sampleContext = null
+  return sampleImageData
 }
 
 function sourcePointerX() {
@@ -1839,12 +1893,14 @@ function overlayViewport() {
 }
 
 function overlaySourceSize(current: CaptureOverlaySession) {
+  if (cachedImageNaturalSize) return cachedImageNaturalSize
   const image = document.querySelector<HTMLImageElement>('.capture-overlay-image')
   if (image?.naturalWidth && image.naturalHeight) {
-    return {
+    cachedImageNaturalSize = {
       width: image.naturalWidth,
       height: image.naturalHeight,
     }
+    return cachedImageNaturalSize
   }
   const nativeBounds = sessionNativeBounds(current)
   return {
@@ -1854,9 +1910,13 @@ function overlaySourceSize(current: CaptureOverlaySession) {
 }
 
 function overlayImageRect() {
+  if (cachedImageRect) return cachedImageRect
   const image = document.querySelector<HTMLImageElement>('.capture-overlay-image')
   const bounds = image?.getBoundingClientRect()
-  if (bounds?.width && bounds.height) return bounds
+  if (bounds?.width && bounds.height) {
+    cachedImageRect = { left: bounds.left, top: bounds.top, width: bounds.width, height: bounds.height }
+    return cachedImageRect
+  }
   return overlaySurfaceRect()
 }
 
@@ -1872,7 +1932,13 @@ function overlayImageBoundsInSurface() {
 }
 
 function overlaySurfaceRect() {
-  return document.querySelector<HTMLElement>('.capture-overlay-surface')?.getBoundingClientRect() ?? {
+  if (cachedSurfaceRect) return cachedSurfaceRect
+  const bounds = document.querySelector<HTMLElement>('.capture-overlay-surface')?.getBoundingClientRect()
+  if (bounds?.width && bounds.height) {
+    cachedSurfaceRect = { left: bounds.left, top: bounds.top, width: bounds.width, height: bounds.height }
+    return cachedSurfaceRect
+  }
+  return {
     left: 0,
     top: 0,
     width: window.innerWidth || 1,

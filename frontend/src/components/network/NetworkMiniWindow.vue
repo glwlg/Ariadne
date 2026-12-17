@@ -1,23 +1,67 @@
 <script setup lang="ts">
+import '../../styles/views/network-mini.css'
 import { ArrowDown, ArrowUp } from '@lucide/vue'
-import { computed, onMounted, onUnmounted } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import { useAppShellStore } from '../../stores/appShell'
-import { useNetworkMonitorStore } from '../../stores/networkMonitor'
+import { connectNetworkTelemetry } from '../../services/networkTelemetry'
+import type { NetworkTrafficSnapshot } from '../../types/fancun'
 
 const appShell = useAppShellStore()
-const network = useNetworkMonitorStore()
+const snapshot = shallowRef<NetworkTrafficSnapshot | null>(null)
+const connection = ref<'stopped' | 'connecting' | 'connected' | 'disconnected'>('stopped')
+const trafficError = ref('')
+let stopStream: (() => void) | null = null
 
-const primaryName = computed(() => network.primaryAdapter?.alias || network.primaryAdapter?.name || '未检测到网卡')
-const downloadRate = computed(() => network.trafficConnection === 'connected' ? formatRate(network.snapshot?.downloadBytesPerSecond ?? 0) : '—')
-const uploadRate = computed(() => network.trafficConnection === 'connected' ? formatRate(network.snapshot?.uploadBytesPerSecond ?? 0) : '—')
-const windowTitle = computed(() => network.trafficError || `${primaryName.value} 上传 ${uploadRate.value} / 下载 ${downloadRate.value}`)
+const primaryAdapter = computed(() => {
+  const adapters = snapshot.value?.adapters ?? []
+  return adapters.find((item) => item.operational) ?? adapters[0] ?? null
+})
+const primaryName = computed(() => primaryAdapter.value?.alias || primaryAdapter.value?.name || '未检测到网卡')
+const downloadRate = computed(() => connection.value === 'connected' ? formatRate(snapshot.value?.downloadBytesPerSecond ?? 0) : '—')
+const uploadRate = computed(() => connection.value === 'connected' ? formatRate(snapshot.value?.uploadBytesPerSecond ?? 0) : '—')
+const windowTitle = computed(() => trafficError.value || `${primaryName.value} 上传 ${uploadRate.value} / 下载 ${downloadRate.value}`)
+
+function startPolling() {
+  if (stopStream !== null) return
+  connection.value = 'connecting'
+  trafficError.value = ''
+  try {
+    stopStream = connectNetworkTelemetry(
+      'traffic',
+      (frame) => {
+        if (!frame.traffic) return
+        snapshot.value = frame.traffic
+      },
+      (message) => {
+        stopStream = null
+        connection.value = 'disconnected'
+        trafficError.value = message
+      },
+      undefined,
+      () => {
+        connection.value = 'connected'
+      },
+    )
+  } catch (error) {
+    stopStream = null
+    connection.value = 'disconnected'
+    trafficError.value = error instanceof Error ? error.message : String(error)
+  }
+}
+
+function stopPolling() {
+  stopStream?.()
+  stopStream = null
+  connection.value = 'stopped'
+  trafficError.value = ''
+}
 
 onMounted(() => {
-  network.startPolling()
+  startPolling()
 })
 
 onUnmounted(() => {
-  network.stopPolling()
+  stopPolling()
 })
 
 function openCenter() {
@@ -44,7 +88,7 @@ function formatBytes(value: number) {
 <template>
   <main class="network-mini-root" aria-label="任务栏网速监控" :title="windowTitle" @dblclick="openCenter">
     <section class="network-mini-shell">
-      <button v-if="network.trafficConnection === 'disconnected'" type="button" class="network-mini-reconnect" @click.stop="network.startPolling()" @dblclick.stop>
+      <button v-if="connection === 'disconnected'" type="button" class="network-mini-reconnect" @click.stop="startPolling()" @dblclick.stop>
         重新连接
       </button>
       <div v-else class="network-mini-row is-upload">

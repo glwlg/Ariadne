@@ -10,10 +10,10 @@ const themeRuntime = readFileSync(new URL('../src/lib/theme.ts', import.meta.url
 const captureOverlay = readFileSync(new URL('../src/components/capture/CaptureOverlayWindow.vue', import.meta.url), 'utf8')
 const tokens = readFileSync(new URL('../src/styles/tokens.css', import.meta.url), 'utf8')
 const themes = readFileSync(new URL('../src/styles/themes.css', import.meta.url), 'utf8')
-const surfaces = [
-  readFileSync(new URL('../src/styles/surfaces-launcher-tools.css', import.meta.url), 'utf8'),
-  readFileSync(new URL('../src/styles/surfaces-settings-api-network-overlays.css', import.meta.url), 'utf8'),
-].join('\n')
+const surfaces = sourceFiles(fileURLToPath(new URL('../src/styles/', import.meta.url)))
+  .filter((file) => file.endsWith('.css'))
+  .map((file) => readFileSync(file, 'utf8'))
+  .join('\n')
 
 assert.doesNotMatch(app, /process-network/, 'network details must reuse the existing network-monitor window')
 assert.match(network, /进程网络/, 'the existing network-monitor window must render process traffic')

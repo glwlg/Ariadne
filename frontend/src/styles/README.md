@@ -7,8 +7,8 @@ Visual constitution source: `docs/plans/2026-07-22-frontend-aesthetic-audit.md`
 - `tokens.css` — base design tokens (accent, radius, shadow, semantic colors)
 - `themes.css` — light theme remaps (`cloud-blue`, `professional-pink`, `light-graphite`)
 - `base.css` — document/window base
-- `surfaces-launcher-tools.css` — launcher + tool centers (clipboard, capture, hosts, workflows, json compare)
-- `surfaces-settings-api-network-overlays.css` — settings, API testing, network, capture overlay, pinned image
+- `shared-shell.css` — shared shell frame, headers, toolbars, status strip, feedback, and common form primitives
+- `views/*.css` — per-view stylesheets imported by their corresponding async view components (launcher, clipboard, capture-history, capture-overlay, media-inspect, ocr-overlay, hosts, workflows, json-compare, settings, api-testing, network-monitor, network-mini, pinned-image)
 
 ## Rules
 

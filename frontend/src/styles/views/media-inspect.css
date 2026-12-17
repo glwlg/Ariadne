@@ -1,0 +1,114 @@
+.capture-preview-empty {
+  display: grid;
+  place-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.qr-result-panel {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px;
+  background: var(--panel-bg);
+}
+
+.qr-result-panel.is-success {
+  border-color: color-mix(in srgb, var(--primary) 32%, transparent);
+}
+
+.qr-result-panel strong {
+  color: var(--foreground);
+  font-size: 13px;
+}
+
+.qr-result-panel p {
+  max-height: 90px;
+  overflow: auto;
+  margin: 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ocr-selection-panel {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.ocr-selection-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ocr-line-list {
+  min-width: 0;
+  max-height: 210px;
+  display: grid;
+  gap: 6px;
+  overflow: auto;
+}
+
+.ocr-line-row {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  background: var(--surface-raised);
+  color: var(--foreground);
+  text-align: left;
+}
+
+.ocr-line-row:hover,
+.ocr-line-row.is-selected {
+  border-color: color-mix(in srgb, var(--primary) 38%, transparent);
+  background: color-mix(in srgb, var(--primary) 8%, transparent);
+}
+
+.ocr-line-check {
+  min-width: 42px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 6px;
+  color: var(--muted);
+  background: var(--panel-bg);
+  font-size: 11px;
+  text-align: center;
+}
+
+.ocr-line-row.is-selected .ocr-line-check {
+  border-color: color-mix(in srgb, var(--primary) 42%, transparent);
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.ocr-line-body {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.ocr-line-text {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ocr-line-meta {
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

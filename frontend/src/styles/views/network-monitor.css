@@ -1,0 +1,773 @@
+.network-monitor-shell {
+  grid-template-rows: auto auto 1fr auto;
+}
+
+.network-toolbar {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.network-toolbar-meta {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.network-toolbar-meta span {
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+
+.network-toolbar-meta strong {
+  overflow: hidden;
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.network-workspace {
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(340px, 0.82fr) minmax(420px, 1.18fr);
+  gap: 1px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--border);
+}
+
+.network-speed-board,
+.network-adapter-panel {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  background: var(--pane-bg);
+}
+
+.network-speed-board {
+  display: grid;
+  align-content: start;
+  gap: 12px;
+  padding: 16px;
+}
+
+.network-speed-card {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 14px;
+  background: var(--panel-bg);
+}
+
+.network-speed-card.is-download {
+  border-color: rgba(8, 145, 178, 0.24);
+}
+
+.network-speed-card.is-upload {
+  border-color: rgba(37, 99, 235, 0.24);
+}
+
+.network-speed-icon {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.network-speed-card .network-speed-icon {
+  color: var(--primary);
+}
+
+.network-speed-card div {
+  min-width: 0;
+}
+
+.network-speed-card span {
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.network-speed-card strong {
+  display: block;
+  margin-top: 2px;
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 28px;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.network-meter {
+  grid-column: 1 / -1;
+  height: 7px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-hover);
+}
+
+.network-meter span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--primary), var(--info));
+  transition: width 0.18s ease;
+}
+
+.network-total-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--border);
+}
+
+.network-total-grid div {
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+  padding: 12px;
+  background: var(--panel-bg);
+}
+
+.network-total-grid span,
+.network-section-title small {
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.network-total-grid strong {
+  overflow: hidden;
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.network-adapter-panel {
+  display: grid;
+  grid-template-rows: auto 1fr;
+}
+
+.network-section-title {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--border);
+  padding: 12px 14px;
+}
+
+.network-section-title > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.network-adapter-list {
+  min-height: 0;
+  overflow: auto;
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  padding: 12px;
+}
+
+.network-adapter-row {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px;
+  background: var(--panel-bg);
+}
+
+.network-adapter-row.is-on {
+  border-color: color-mix(in srgb, var(--primary) 32%, transparent);
+}
+
+.network-adapter-icon {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  background: var(--surface-raised);
+}
+
+.network-adapter-row.is-on .network-adapter-icon {
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.network-adapter-main {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.network-adapter-name,
+.network-adapter-main small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.network-adapter-name {
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.network-adapter-main small {
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+
+.network-adapter-rate {
+  display: grid;
+  justify-items: end;
+  gap: 4px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.network-adapter-rate span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.process-network-shell {
+  grid-template-areas: "header" "toolbar" "warning" "workspace" "footer";
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+  background: var(--pane-bg);
+}
+
+.process-network-header {
+  grid-area: header;
+  min-height: 132px;
+  gap: 18px;
+  padding: 22px 30px;
+  background: var(--surface);
+}
+
+.process-network-header .brand-mark {
+  width: 66px;
+  height: 66px;
+  border-radius: 14px;
+}
+
+.process-network-header .brand-mark svg {
+  width: 34px;
+  height: 34px;
+}
+
+.process-network-header .brand-copy span {
+  font-size: 30px;
+  line-height: 1.15;
+}
+
+.process-network-header .brand-copy small {
+  margin-top: 5px;
+  font-size: 15px;
+}
+
+.process-network-toolbar {
+  grid-area: toolbar;
+}
+
+.process-network-warning {
+  grid-area: warning;
+}
+
+.process-network-workspace {
+  grid-area: workspace;
+}
+
+.process-network-shell > .status-strip {
+  grid-area: footer;
+}
+
+.process-network-metrics .is-download,
+.process-network-rate.is-download {
+  color: var(--info);
+}
+
+.process-network-metrics .is-upload,
+.process-network-rate.is-upload {
+  color: var(--primary);
+}
+
+.process-network-toolbar {
+  min-height: 68px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 10px 28px;
+  background: var(--surface);
+}
+
+.process-network-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.process-network-metrics .system-pill {
+  min-height: 46px;
+  padding: 0 14px;
+  border-radius: 9px;
+  font-size: 13px;
+}
+
+.process-network-search {
+  width: auto;
+  flex: 1 1 220px;
+  min-width: 180px;
+  height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 0 14px;
+  background: var(--panel-bg);
+  color: var(--muted-foreground);
+}
+
+.process-network-search:focus-within {
+  border-color: color-mix(in srgb, var(--primary) 55%, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 10%, transparent);
+}
+
+.process-network-search input {
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 14px;
+  outline: none;
+}
+
+.process-network-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.process-network-action {
+  min-height: 46px;
+  padding-inline: 14px;
+  font-size: 13px;
+}
+
+.process-network-warning {
+  margin: 12px 28px 0;
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border));
+  border-radius: 8px;
+  padding: 9px 12px;
+  background: color-mix(in srgb, var(--warning) 9%, var(--surface));
+  color: var(--warning);
+  font-size: 12px;
+}
+
+.process-network-workspace {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 360px);
+  gap: 18px;
+  overflow: hidden;
+  padding: 18px 28px 20px;
+  background: var(--pane-bg);
+}
+
+.process-network-list,
+.process-network-detail {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.process-network-list {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.process-network-table-head,
+.process-network-row {
+  min-width: 558px;
+  display: grid;
+  grid-template-columns: minmax(150px, 1.5fr) 60px minmax(88px, .75fr) minmax(88px, .75fr) minmax(108px, .9fr);
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+}
+
+.process-network-table-head {
+  min-height: 56px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.process-network-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.process-network-sort:hover,
+.process-network-sort:focus-visible {
+  background: var(--surface-hover);
+  color: var(--foreground);
+}
+
+.process-network-sort.is-active {
+  color: var(--primary);
+}
+
+.process-network-table-body {
+  min-height: 0;
+  overflow: auto;
+}
+
+.process-network-row {
+  width: 100%;
+  min-height: 72px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-bg);
+  color: var(--foreground);
+  text-align: left;
+}
+
+.process-network-row:hover {
+  background: var(--surface-hover);
+}
+
+.process-network-row.is-selected {
+  background: color-mix(in srgb, var(--primary) 9%, var(--panel-bg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 34%, transparent);
+}
+
+.process-network-name {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.process-network-name strong {
+  overflow: hidden;
+  font-size: 15px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.process-network-icon,
+.process-network-detail-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+  color: var(--primary);
+}
+
+.process-network-icon {
+  width: 38px; height: 38px;
+}
+
+.process-network-detail-icon {
+  width: 48px; height: 48px;
+}
+
+.process-network-icon img,
+.process-network-detail-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.process-network-pid,
+.process-network-rate,
+.process-network-share {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.process-network-pid {
+  color: var(--muted);
+}
+
+.process-network-share {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(48px, 1fr) 34px;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  text-align: right;
+}
+
+.process-network-share i {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-hover);
+}
+
+.process-network-share b {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--primary), var(--primary-hover));
+}
+
+.process-network-empty {
+  min-height: 180px;
+}
+
+.process-network-detail {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  align-content: start;
+  overflow: hidden;
+  padding: 20px;
+}
+
+.process-network-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-bottom: 18px;
+}
+
+.process-network-detail-head div {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.process-network-detail-head strong {
+  overflow: hidden;
+  font-size: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.process-network-detail-head small {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.process-network-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding-bottom: 18px;
+}
+
+.process-network-stat-grid > div {
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  min-height: 86px;
+  padding: 14px;
+  background: var(--panel-bg);
+}
+
+.process-network-stat-grid span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.process-network-stat-grid strong {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.process-network-connections {
+  min-height: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-bg);
+}
+
+.process-network-connection-list {
+  min-height: 0;
+  overflow: auto;
+}
+
+.process-network-connection-list > div {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--border);
+  min-height: 54px;
+  padding: 10px 14px;
+}
+
+.process-network-connection-list > div:last-child {
+  border-bottom: 0;
+}
+
+.process-network-connection-list span {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.process-network-connection-list span:last-child {
+  justify-items: end;
+}
+
+.process-network-connection-list strong,
+.process-network-connection-list b,
+.process-network-connection-list small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.process-network-connection-list strong {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.process-network-connection-list b {
+  color: var(--info);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.process-network-connection-list small {
+  color: var(--muted-foreground);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.process-network-shell > .status-strip {
+  min-height: 48px;
+  padding: 0 28px;
+  background: var(--surface);
+}
+
+@media (max-width: 980px) {
+  .process-network-header {
+    min-height: 0;
+    padding: 16px 20px;
+  }
+
+  .process-network-toolbar {
+    padding: 10px 20px;
+  }
+
+  .process-network-workspace {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(200px, 1fr) auto;
+    overflow-y: auto;
+    padding: 14px 20px 16px;
+  }
+
+  .process-network-detail {
+    overflow: visible;
+  }
+
+  .process-network-connection-list {
+    max-height: 220px;
+  }
+
+  .process-network-shell > .status-strip {
+    padding: 0 20px;
+  }
+}
+
+@media (max-width: 760px) {
+  .network-workspace,
+  .network-total-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .network-speed-board,
+  .network-adapter-panel {
+    min-height: 320px;
+  }
+}
+
+.network-adapter-row:hover {
+  border-color: transparent;
+  background: var(--surface-hover);
+}
+
+.network-adapter-row.is-on {
+  border-color: transparent;
+  background: var(--surface-hover);
+  box-shadow: inset 3px 0 0 var(--primary);
+}
+
+.network-adapter-row.is-on .network-adapter-icon {
+  border-color: var(--border-strong);
+  background: var(--surface-muted);
+  color: var(--foreground);
+}

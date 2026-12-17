@@ -45,14 +45,16 @@ let uninstallThemeEvents: (() => void) | null = null
 onMounted(() => {
   document.documentElement.classList.add(documentClass)
   if (isPinnedImageWindow || isCaptureOverlayWindow) {
-    void ensureUtilityWindow({
-      alwaysOnTop: true,
-      transparent: isPinnedImageWindow,
-      frameless: true,
-      resizable: false,
-    })
-    void syncThemeFromSettings()
-    uninstallThemeEvents = installSystemThemeListener()
+    if (!isPinnedImageWarmWindow) {
+      void ensureUtilityWindow({
+        alwaysOnTop: true,
+        transparent: isPinnedImageWindow,
+        frameless: true,
+        resizable: false,
+      })
+      void syncThemeFromSettings()
+      uninstallThemeEvents = installSystemThemeListener()
+    }
     return
   }
   if (standaloneToolView) {
@@ -90,11 +92,13 @@ async function ensureLauncherWindow() {
 
 async function ensureMainWindow() {
   try {
-    await Window.SetFrameless(false)
-    await Window.SetResizable(true)
-    await Window.SetMinSize(toolViews['settings'].minWidth, toolViews['settings'].minHeight)
-    await Window.SetAlwaysOnTop(false)
-    await Window.SetBackgroundColour(244, 244, 245, 255)
+    await Promise.all([
+      Window.SetFrameless(false),
+      Window.SetResizable(true),
+      Window.SetMinSize(toolViews['settings'].minWidth, toolViews['settings'].minHeight),
+      Window.SetAlwaysOnTop(false),
+      Window.SetBackgroundColour(244, 244, 245, 255),
+    ])
   } catch {
     // Runtime calls are unavailable in browser-only dev mode.
   }
@@ -136,19 +140,18 @@ async function ensureUtilityWindow(options: {
     minHeight = 560,
   } = options
   try {
+    const ops: Array<Promise<unknown>> = [
+      Window.SetResizable(resizable),
+      Window.SetAlwaysOnTop(alwaysOnTop),
+      transparent ? Window.SetBackgroundColour(0, 0, 0, 0) : Window.SetBackgroundColour(244, 244, 245, 255),
+    ]
     if (syncFrameless) {
-      await Window.SetFrameless(frameless)
+      ops.unshift(Window.SetFrameless(frameless))
     }
-    await Window.SetResizable(resizable)
     if (resizable) {
-      await Window.SetMinSize(minWidth, minHeight)
+      ops.push(Window.SetMinSize(minWidth, minHeight))
     }
-    await Window.SetAlwaysOnTop(alwaysOnTop)
-    if (transparent) {
-      await Window.SetBackgroundColour(0, 0, 0, 0)
-    } else {
-      await Window.SetBackgroundColour(244, 244, 245, 255)
-    }
+    await Promise.all(ops)
   } catch {
     // Runtime calls are unavailable in browser-only dev mode.
   }

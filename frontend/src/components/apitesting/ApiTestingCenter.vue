@@ -1,16 +1,18 @@
 <script setup lang="ts">
+import '../../styles/views/api-testing.css'
 import { Globe2, MoreHorizontal, Send, TestTube2 } from '@lucide/vue'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref } from 'vue'
 import FancunButton from '../ui/FancunButton.vue'
 import { useAPITestingStore } from '../../stores/apiTesting'
 import { useAppShellStore } from '../../stores/appShell'
-import ApiEnvironmentPanel from './ApiEnvironmentPanel.vue'
-import ApiGitPanel from './ApiGitPanel.vue'
 import ApiRequestEditor from './ApiRequestEditor.vue'
 import ApiRequestList from './ApiRequestList.vue'
 import ApiRequestTabs from './ApiRequestTabs.vue'
 import ApiResponsePanel from './ApiResponsePanel.vue'
 import ApiContextMenu from './ApiContextMenu.vue'
+
+const ApiEnvironmentPanel = defineAsyncComponent(() => import('./ApiEnvironmentPanel.vue'))
+const ApiGitPanel = defineAsyncComponent(() => import('./ApiGitPanel.vue'))
 
 const appShell = useAppShellStore()
 const apiTesting = useAPITestingStore()
@@ -128,8 +130,8 @@ function selectCommand(action: string) {
           @close="commandMenu.open = false"
           @select="selectCommand"
         />
-        <ApiEnvironmentPanel />
-        <ApiGitPanel :open="gitPanelOpen" @close="gitPanelOpen = false" />
+        <ApiEnvironmentPanel v-if="apiTesting.isEnvironmentPanelOpen" />
+        <ApiGitPanel v-if="gitPanelOpen" :open="gitPanelOpen" @close="gitPanelOpen = false" />
       </section>
     </div>
   </main>

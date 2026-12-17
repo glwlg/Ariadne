@@ -1,6 +1,5 @@
 /** Theme runtime. Visual constitution: docs/plans/2026-07-22-frontend-aesthetic-audit.md */
 import { Events, Window } from '@wailsio/runtime'
-import { getSettings } from '../services/settingsApi'
 
 export type ThemePreference = 'professional-pink' | 'light-graphite' | 'cloud-blue'
 
@@ -9,6 +8,20 @@ const THEME_EVENT = 'fancun:theme-changed'
 
 let currentTheme: ThemePreference = 'cloud-blue'
 let lastAppliedWindowBg = ''
+
+export function readCachedTheme(): ThemePreference | null {
+  try {
+    const raw = window.localStorage.getItem(THEME_STORAGE_KEY)
+    if (!raw) return null
+    const candidate = raw.startsWith('{') ? (JSON.parse(raw) as { theme?: string }).theme : raw
+    if (candidate === 'professional-pink' || candidate === 'light-graphite' || candidate === 'cloud-blue') {
+      return candidate
+    }
+  } catch {
+    // Ignore storage unavailability in isolated webviews.
+  }
+  return null
+}
 
 export function applyTheme(theme: string | undefined) {
   currentTheme = normalizeTheme(theme)
@@ -33,12 +46,25 @@ export function publishTheme(theme: string | undefined) {
   }
 }
 
-export async function syncThemeFromSettings() {
+export async function syncThemeFromSettings(options?: { forceRemote?: boolean }) {
+  const cached = readCachedTheme()
+  if (cached) {
+    applyTheme(cached)
+    if (!options?.forceRemote) {
+      return
+    }
+  }
   try {
+    const { getSettings } = await import('../services/settingsApi')
     const settings = await getSettings()
     applyTheme(settings.general.theme)
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, JSON.stringify({ theme: normalizeTheme(settings.general.theme), at: Date.now() }))
+    } catch {
+      // Ignore storage failures.
+    }
   } catch {
-    applyTheme('cloud-blue')
+    applyTheme(cached ?? 'cloud-blue')
   }
 }
 

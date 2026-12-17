@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import '../../styles/views/launcher.css'
 import {
   AppWindow,
   CalendarDays,
@@ -21,28 +22,21 @@ import {
   TerminalSquare,
   Workflow,
 } from '@lucide/vue'
-import {
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuPortal,
-  DropdownMenuRoot,
-  DropdownMenuTrigger,
-} from 'reka-ui'
 import { Window } from '@wailsio/runtime'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import FancunButton from '../ui/FancunButton.vue'
 import { applyLauncherWindowGeometry } from '../../lib/launcherGeometry'
-import { getCaptureThumbnailDataURL } from '../../services/captureApi'
-import { getClipboardThumbnailDataURL } from '../../services/clipboardApi'
 import { useLauncherStore } from '../../stores/launcher'
 import { isComposingKeyboardEvent, resolveLauncherKeyAction } from './launcherKeyGuard'
-import { qrTextToDataUrl } from './qrPreview'
 import type { CommandParam, CommandSchema, PreviewAction, SearchResult, SearchResultType } from '../../types/fancun'
 
 const launcher = useLauncherStore()
 const searchInput = ref<HTMLInputElement | null>(null)
 const resultsPaneRef = ref<HTMLElement | null>(null)
 const commandParamDrafts = ref<Record<string, string>>({})
+const extraMenuOpen = ref(false)
+const extraMenuWrapRef = ref<HTMLElement | null>(null)
+const extraMenuRef = ref<HTMLElement | null>(null)
 const failedIconAssets = ref<Set<string>>(new Set())
 const previewImageUrl = ref('')
 const previewImageLoading = ref(false)
@@ -265,6 +259,10 @@ async function loadSelectedPreviewImage(result: SearchResult | null) {
   const payload = isRecord(result.payload) ? result.payload : null
   const qrText = typeof payload?.qrText === 'string' ? payload.qrText : ''
   if (qrText) {
+    const { qrTextToDataUrl } = await import('./qrPreview')
+    if (seq !== previewImageSeq || selected.value?.id !== result.id) {
+      return
+    }
     previewImageUrl.value = qrTextToDataUrl(qrText)
     return
   }
@@ -284,8 +282,8 @@ async function loadSelectedPreviewImage(result: SearchResult | null) {
   previewImageLoading.value = true
   try {
     const dataUrl = captureId
-      ? await getCaptureThumbnailDataURL(captureId)
-      : await getClipboardThumbnailDataURL(clipboardId)
+      ? await (await import('../../services/captureApi')).getCaptureThumbnailDataURL(captureId)
+      : await (await import('../../services/clipboardApi')).getClipboardThumbnailDataURL(clipboardId)
     if (seq !== previewImageSeq || selected.value?.id !== result.id) {
       return
     }
@@ -314,14 +312,68 @@ function focusLauncher(event?: Event) {
   }
 }
 
+function closeExtraMenu(restoreFocus = false) {
+  if (!extraMenuOpen.value) return
+  extraMenuOpen.value = false
+  if (restoreFocus) {
+    extraMenuWrapRef.value?.querySelector<HTMLButtonElement>('button')?.focus()
+  }
+}
+
+function toggleExtraMenu() {
+  if (extraMenuOpen.value) {
+    closeExtraMenu(true)
+    return
+  }
+  extraMenuOpen.value = true
+  void nextTick(() => {
+    const first = extraMenuRef.value?.querySelector<HTMLElement>('[role="menuitem"]')
+    first?.focus()
+  })
+}
+
+function handleExtraMenuKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeExtraMenu(true)
+    return
+  }
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    const items = Array.from(extraMenuRef.value?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])
+    if (items.length === 0) return
+    const currentIndex = items.findIndex((el) => el === document.activeElement)
+    const delta = event.key === 'ArrowDown' ? 1 : -1
+    const nextIndex = currentIndex < 0 ? 0 : (currentIndex + delta + items.length) % items.length
+    items[nextIndex]?.focus()
+  }
+}
+
+function handleExtraMenuPointerDown(event: PointerEvent) {
+  if (!extraMenuOpen.value) return
+  const target = event.target as Node | null
+  if (target && extraMenuWrapRef.value?.contains(target)) {
+    return
+  }
+  closeExtraMenu(false)
+}
+
+function selectExtraAction(action: PreviewAction) {
+  closeExtraMenu(false)
+  void launcher.triggerAction(action)
+}
+
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
+  window.addEventListener('pointerdown', handleExtraMenuPointerDown)
   window.addEventListener('fancun:focus-launcher', focusLauncher)
   document.addEventListener('visibilitychange', onVisibilityChange)
   focusLauncher()
 })
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
+  window.removeEventListener('pointerdown', handleExtraMenuPointerDown)
   window.removeEventListener('fancun:focus-launcher', focusLauncher)
   document.removeEventListener('visibilitychange', onVisibilityChange)
 })
@@ -350,6 +402,7 @@ watch(
   () => selected.value?.id,
   () => {
     commandParamDrafts.value = {}
+    extraMenuOpen.value = false
     void loadSelectedPreviewImage(selected.value)
   },
   { immediate: true },
@@ -578,26 +631,39 @@ watch(
             >
               {{ primaryActions[0].label }}
             </FancunButton>
-            <DropdownMenuRoot v-if="extraActions.length">
-              <DropdownMenuTrigger as-child>
-                <FancunButton size="sm" variant="secondary" aria-label="更多操作" title="更多操作">
-                  <MoreHorizontal :size="15" />
-                </FancunButton>
-              </DropdownMenuTrigger>
-              <DropdownMenuPortal>
-                <DropdownMenuContent class="action-menu" :side-offset="8" align="end">
-                  <DropdownMenuItem
-                    v-for="action in extraActions"
-                    :key="action.id"
-                    class="action-menu-item"
-                    @select="launcher.triggerAction(action)"
-                  >
-                    <component :is="actionIcon(action)" :size="15" />
-                    <span>{{ action.label }}</span>
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenuPortal>
-            </DropdownMenuRoot>
+            <div v-if="extraActions.length" ref="extraMenuWrapRef" class="action-menu-anchor">
+              <FancunButton
+                size="sm"
+                variant="secondary"
+                aria-label="更多操作"
+                title="更多操作"
+                :aria-expanded="extraMenuOpen"
+                aria-haspopup="menu"
+                @click="toggleExtraMenu"
+              >
+                <MoreHorizontal :size="15" />
+              </FancunButton>
+              <div
+                v-if="extraMenuOpen"
+                ref="extraMenuRef"
+                class="action-menu action-menu-popover"
+                role="menu"
+                data-state="open"
+                @keydown="handleExtraMenuKeydown"
+              >
+                <button
+                  v-for="action in extraActions"
+                  :key="action.id"
+                  type="button"
+                  role="menuitem"
+                  class="action-menu-item"
+                  @click="selectExtraAction(action)"
+                >
+                  <component :is="actionIcon(action)" :size="15" />
+                  <span>{{ action.label }}</span>
+                </button>
+              </div>
+            </div>
           </div>
         </footer>
       </section>

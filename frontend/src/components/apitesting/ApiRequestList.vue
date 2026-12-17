@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { Box, ChevronDown, ChevronRight, Folder, MoreHorizontal } from '@lucide/vue'
-import { computed, ref } from 'vue'
+import { computed, defineAsyncComponent, ref } from 'vue'
 import FancunButton from '../ui/FancunButton.vue'
 import { useAPITestingStore } from '../../stores/apiTesting'
 import type { APICollection, APIRequest } from '../../types/fancun'
-import ApiActionDialog from './ApiActionDialog.vue'
 import ApiContextMenu from './ApiContextMenu.vue'
-import ApiNewRequestDialog from './ApiNewRequestDialog.vue'
+
+const ApiActionDialog = defineAsyncComponent(() => import('./ApiActionDialog.vue'))
+const ApiNewRequestDialog = defineAsyncComponent(() => import('./ApiNewRequestDialog.vue'))
 
 type MenuTarget =
   | { kind: 'global' }
@@ -452,6 +453,7 @@ function createRequest(payload: { folder: string } & Partial<Omit<APIRequest, 'i
 
     <ApiContextMenu :open="menu.open" :x="menu.x" :y="menu.y" :items="menuItems" @close="closeMenu" @select="selectMenuAction" />
     <ApiActionDialog
+      v-if="actionDialog.open"
       :open="actionDialog.open"
       :mode="actionDialog.mode"
       :title="actionDialog.title"
@@ -466,6 +468,7 @@ function createRequest(payload: { folder: string } & Partial<Omit<APIRequest, 'i
       @confirm="confirmActionDialog"
     />
     <ApiNewRequestDialog
+      v-if="newRequestDialog.open"
       :open="newRequestDialog.open"
       :folder="newRequestDialog.folder"
       @close="newRequestDialog.open = false"

@@ -1,13 +1,13 @@
 <script setup lang="ts">
+import '../../styles/views/pinned-image.css'
 import { Copy, FileText, Maximize2, Minus, Pin, Plus, ScanLine, X } from '@lucide/vue'
 import { Clipboard, Window } from '@wailsio/runtime'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { copyClipboardImage } from '../../services/clipboardApi'
-import { recognizePinnedCaptureOCR, recognizePinnedClipboardImageOCR } from '../../services/ocrApi'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { closePinnedImage, getPinnedImage } from '../../services/pinnedImageApi'
 import { createOCRSelection } from '../../lib/ocrSelection'
-import OCRImageOverlay from '../ocr/OCRImageOverlay.vue'
 import type { OCRResult, PinnedImage } from '../../types/fancun'
+
+const OCRImageOverlay = defineAsyncComponent(() => import('../ocr/OCRImageOverlay.vue'))
 
 const props = defineProps<{
   pinId: string
@@ -153,8 +153,8 @@ onMounted(async () => {
     return
   }
   document.addEventListener('keydown', handleKeyDown, true)
+  void prepareWindow()
   try {
-    await prepareWindow()
     await loadPinnedImage(activePinId.value)
   } finally {
     isLoading.value = false
@@ -193,9 +193,11 @@ async function loadPinnedImage(pinId: string) {
 
 async function prepareWindow() {
   try {
-    await Window.SetFrameless(true)
-    await Window.SetAlwaysOnTop(true)
-    await Window.SetBackgroundColour(0, 0, 0, 0)
+    await Promise.all([
+      Window.SetFrameless(true),
+      Window.SetAlwaysOnTop(true),
+      Window.SetBackgroundColour(0, 0, 0, 0),
+    ])
   } catch {
     // Runtime calls are unavailable in browser-only dev mode.
   }
@@ -203,11 +205,13 @@ async function prepareWindow() {
 
 async function prepareWarmWindow() {
   try {
-    await Window.SetFrameless(true)
-    await Window.SetResizable(false)
-    await Window.SetAlwaysOnTop(false)
-    await Window.SetSize(1, 1)
-    await Window.SetBackgroundColour(0, 0, 0, 0)
+    await Promise.all([
+      Window.SetFrameless(true),
+      Window.SetResizable(false),
+      Window.SetAlwaysOnTop(false),
+      Window.SetSize(1, 1),
+      Window.SetBackgroundColour(0, 0, 0, 0),
+    ])
     await Window.Hide()
   } catch {
     // Runtime calls are unavailable in browser-only dev mode.
@@ -227,6 +231,7 @@ async function copySource() {
     return
   }
   if (current.source === 'clipboard' && current.sourceId) {
+    const { copyClipboardImage } = await import('../../services/clipboardApi')
     const result = await copyClipboardImage(current.sourceId)
     showFeedback(result.ok ? '图片已复制' : result.message || '复制失败')
     return
@@ -246,6 +251,7 @@ async function recognizeOCR() {
   if (!current?.canOcr || !current.sourceId || isRecognizingOCR.value) return
   isRecognizingOCR.value = true
   try {
+    const { recognizePinnedCaptureOCR, recognizePinnedClipboardImageOCR } = await import('../../services/ocrApi')
     const result =
       current.source === 'capture'
         ? await recognizePinnedCaptureOCR(current.sourceId)

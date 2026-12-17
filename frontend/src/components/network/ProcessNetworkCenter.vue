@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import '../../styles/views/network-monitor.css'
 import { Activity, AppWindow, ArrowDown, ArrowUp, ClipboardCopy, RefreshCw, Search, Wifi } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useAppShellStore } from '../../stores/appShell'

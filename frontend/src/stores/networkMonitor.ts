@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import {
   getNetworkTrafficSnapshot,
@@ -12,8 +12,8 @@ import type { NetworkTrafficSnapshot, ProcessNetworkSnapshot } from '../types/fa
 type ConnectionState = 'stopped' | 'connecting' | 'connected' | 'disconnected'
 
 export const useNetworkMonitorStore = defineStore('network-monitor', () => {
-  const snapshot = ref<NetworkTrafficSnapshot | null>(null)
-  const processSnapshot = ref<ProcessNetworkSnapshot | null>(null)
+  const snapshot = shallowRef<NetworkTrafficSnapshot | null>(null)
+  const processSnapshot = shallowRef<ProcessNetworkSnapshot | null>(null)
   const feedback = ref('')
   const isLoading = ref(false)
   const trafficConnection = ref<ConnectionState>('stopped')

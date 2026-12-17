@@ -107,7 +107,10 @@ export function useAirPlay() {
   async function poll() {
     if (disposed) return
     if (!document.hidden && !pending.value) await refresh()
-    if (!disposed) timer = setTimeout(poll, 1500)
+    if (!disposed) {
+      const intervalMs = status.value?.running ? 1500 : 5000
+      timer = setTimeout(poll, intervalMs)
+    }
   }
 
   onMounted(() => { void poll() })

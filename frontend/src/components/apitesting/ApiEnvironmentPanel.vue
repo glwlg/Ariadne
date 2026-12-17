@@ -30,10 +30,13 @@ watch(
       previousFocus = null
     }
   },
+  { immediate: true },
 )
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onWindowKeydown, true)
+  previousFocus?.focus()
+  previousFocus = null
 })
 </script>
 

@@ -1,17 +1,6 @@
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import { Clipboard } from '@wailsio/runtime'
-import { clearUnpinnedCaptureEntries, toggleCapturePin } from '../services/captureApi'
-import { openCaptureOverlay } from '../services/captureOverlayApi'
-import {
-  addClipboardImageToCapture,
-  addClipboardText,
-  clearUnpinnedClipboardEntries,
-  copyClipboardImage,
-  decodeClipboardImageQRCode,
-  deleteClipboardEntry,
-  toggleClipboardPin,
-} from '../services/clipboardApi'
 import {
   createFancunSearchRequest,
   executeFancunAction,
@@ -20,10 +9,6 @@ import {
   setResultFavorite,
   type FancunSearchRequest,
 } from '../services/fancunApi'
-import { decodeCaptureQRCode } from '../services/qrScanApi'
-import { indexRecentImages } from '../services/imageIndexApi'
-import { openPinnedCapture, openPinnedClipboardImage, openPinnedQRText } from '../services/pinnedImageApi'
-import { runWorkflow } from '../services/workflowApi'
 import { useAppShellStore } from './appShell'
 import { toolViewForCommand } from '../lib/toolWindows'
 import type { ActionResult, PreviewAction, SearchResponse, SearchResult } from '../types/fancun'
@@ -32,7 +17,7 @@ const SEARCH_DEBOUNCE_MS = 90
 
 export const useLauncherStore = defineStore('launcher', () => {
   const query = ref('')
-  const results = ref<SearchResult[]>([])
+  const results = shallowRef<SearchResult[]>([])
   const selectedId = ref('')
   const lastAction = ref<ActionResult | null>(null)
   const elapsedMs = ref(0)
@@ -134,6 +119,7 @@ export const useLauncherStore = defineStore('launcher', () => {
         const appShell = useAppShellStore()
         let opened = false
         if (command === 'open_capture_overlay') {
+          const { openCaptureOverlay } = await import('../services/captureOverlayApi')
           const response = await openCaptureOverlay()
           setLastAction(
             { ok: response.ok, message: response.message || (response.ok ? '已打开截图覆盖层' : '打开截图覆盖层失败') },
@@ -154,6 +140,7 @@ export const useLauncherStore = defineStore('launcher', () => {
 
       if ((action.id === 'capture_pin' || action.id === 'capture_unpin') && action.payload?.captureId) {
         const captureId = String(action.payload.captureId)
+        const { toggleCapturePin } = await import('../services/captureApi')
         const nextStatus = await toggleCapturePin(captureId)
         const saveErr = nextStatus?.lastSaveError
         setLastAction(
@@ -168,6 +155,7 @@ export const useLauncherStore = defineStore('launcher', () => {
 
       if (action.id === 'pin_capture_image' && action.payload?.captureId) {
         const captureId = String(action.payload.captureId)
+        const { openPinnedCapture } = await import('../services/pinnedImageApi')
         const response = await openPinnedCapture(captureId)
         setLastAction(
           { ok: response.ok, message: response.message || (response.ok ? '已创建贴图' : '创建贴图失败') },
@@ -181,6 +169,7 @@ export const useLauncherStore = defineStore('launcher', () => {
 
       if (action.id === 'recognize_qr' && action.payload?.captureId) {
         const captureId = String(action.payload.captureId)
+        const { decodeCaptureQRCode } = await import('../services/qrScanApi')
         const result = await decodeCaptureQRCode(captureId)
         if (result.ok && result.text) {
           const copied = await writeClipboardText(result.text)
@@ -198,6 +187,7 @@ export const useLauncherStore = defineStore('launcher', () => {
       }
 
       if (action.id === 'pin_qr' && action.payload?.text) {
+        const { openPinnedQRText } = await import('../services/pinnedImageApi')
         const response = await openPinnedQRText(String(action.payload.text))
         setLastAction(
           { ok: response.ok, message: response.message || (response.ok ? '已创建贴图' : '创建贴图失败') },
@@ -211,6 +201,7 @@ export const useLauncherStore = defineStore('launcher', () => {
 
       if (action.id === 'image_index_recent') {
         const limit = Number(action.payload?.limit ?? 30)
+        const { indexRecentImages } = await import('../services/imageIndexApi')
         const response = await indexRecentImages({ limit })
         setLastAction(
           {
@@ -244,6 +235,7 @@ export const useLauncherStore = defineStore('launcher', () => {
 
       if ((action.id === 'clipboard_pin' || action.id === 'clipboard_unpin') && action.payload?.clipboardId) {
         const clipboardId = String(action.payload.clipboardId)
+        const { toggleClipboardPin } = await import('../services/clipboardApi')
         const nextStatus = await toggleClipboardPin(clipboardId)
         const saveErr = nextStatus?.lastSaveError
         setLastAction(
@@ -267,6 +259,7 @@ export const useLauncherStore = defineStore('launcher', () => {
           return
         }
         clearPendingConfirmation()
+        const { deleteClipboardEntry } = await import('../services/clipboardApi')
         const nextStatus = await deleteClipboardEntry(clipboardId)
         const saveErr = nextStatus?.lastSaveError
         setLastAction(
@@ -291,6 +284,7 @@ export const useLauncherStore = defineStore('launcher', () => {
         }
         clearPendingConfirmation()
         if (command === 'clipboard:clear_unpinned') {
+          const { clearUnpinnedClipboardEntries } = await import('../services/clipboardApi')
           const nextStatus = await clearUnpinnedClipboardEntries()
           const saveErr = nextStatus?.lastSaveError
           setLastAction(
@@ -303,6 +297,7 @@ export const useLauncherStore = defineStore('launcher', () => {
           return
         }
         if (command === 'capture:clear_unpinned') {
+          const { clearUnpinnedCaptureEntries } = await import('../services/captureApi')
           const nextStatus = await clearUnpinnedCaptureEntries()
           const saveErr = nextStatus?.lastSaveError
           setLastAction(
@@ -320,6 +315,7 @@ export const useLauncherStore = defineStore('launcher', () => {
 
       if (action.id === 'recognize_clipboard_qr' && action.payload?.clipboardId) {
         const clipboardId = String(action.payload.clipboardId)
+        const { decodeClipboardImageQRCode } = await import('../services/clipboardApi')
         const result = await decodeClipboardImageQRCode(clipboardId)
         if (result.ok && result.text) {
           const copied = await writeClipboardText(result.text)
@@ -341,6 +337,7 @@ export const useLauncherStore = defineStore('launcher', () => {
 
       if (action.id === 'clipboard_image_to_capture' && action.payload?.clipboardId) {
         const clipboardId = String(action.payload.clipboardId)
+        const { addClipboardImageToCapture } = await import('../services/clipboardApi')
         const nextStatus = await addClipboardImageToCapture(clipboardId)
         const err = nextStatus?.lastCaptureError || nextStatus?.lastSaveError
         setLastAction(
@@ -357,6 +354,7 @@ export const useLauncherStore = defineStore('launcher', () => {
 
       if (action.id === 'pin_clipboard_image' && action.payload?.clipboardId) {
         const clipboardId = String(action.payload.clipboardId)
+        const { openPinnedClipboardImage } = await import('../services/pinnedImageApi')
         const response = await openPinnedClipboardImage(clipboardId)
         setLastAction(
           { ok: response.ok, message: response.message || (response.ok ? '已创建贴图' : '创建贴图失败') },
@@ -370,6 +368,7 @@ export const useLauncherStore = defineStore('launcher', () => {
 
       if (action.id === 'copy_clipboard_image' && action.payload?.clipboardId) {
         const clipboardId = String(action.payload.clipboardId)
+        const { copyClipboardImage } = await import('../services/clipboardApi')
         const response = await copyClipboardImage(clipboardId)
         setLastAction(response, action.feedback?.durationMs ?? 1400)
         if (response.ok && activeResult?.id) {
@@ -388,6 +387,7 @@ export const useLauncherStore = defineStore('launcher', () => {
         } catch {
           clipboardText = ''
         }
+        const { runWorkflow } = await import('../services/workflowApi')
         const result = await runWorkflow({ workflowId, input, clipboardText, confirmed })
         if (result.ok && result.output) {
           const copied = await writeClipboardText(result.output)
@@ -399,7 +399,8 @@ export const useLauncherStore = defineStore('launcher', () => {
             action.feedback?.durationMs ?? 1800,
           )
           if (copied) {
-            void addClipboardText(result.output, 'workflow')
+            const outputText = result.output
+            void import('../services/clipboardApi').then(({ addClipboardText }) => addClipboardText(outputText, 'workflow'))
             if (activeResult?.id) {
               void recordResultUse(activeResult.id)
             }
@@ -433,7 +434,7 @@ export const useLauncherStore = defineStore('launcher', () => {
         )
         if (copied && activeResult?.id) {
           void recordResultUse(activeResult.id)
-          void addClipboardText(text, 'action')
+          void import('../services/clipboardApi').then(({ addClipboardText }) => addClipboardText(text, 'action'))
         }
         return
       }

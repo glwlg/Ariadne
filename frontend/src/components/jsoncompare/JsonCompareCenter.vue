@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import '../../styles/views/json-compare.css'
 import {
   ArrowLeft,
   Braces,

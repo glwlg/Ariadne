@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import { Clipboard } from '@wailsio/runtime'
 import {
@@ -23,7 +23,7 @@ const ARMED_TIMEOUT_MS = 5000
 
 export const useCaptureHistoryStore = defineStore('capture-history', () => {
   const query = ref('')
-  const entries = ref<CaptureHistoryEntry[]>([])
+  const entries = shallowRef<CaptureHistoryEntry[]>([])
   const status = ref<CaptureHistoryStatus | null>(null)
   const selectedId = ref('')
   const imageDataUrl = ref('')

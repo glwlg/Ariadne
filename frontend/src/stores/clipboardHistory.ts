@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import { Clipboard } from '@wailsio/runtime'
 import {
@@ -25,7 +25,7 @@ const ARMED_TIMEOUT_MS = 5000
 export const useClipboardHistoryStore = defineStore('clipboard-history', () => {
   const query = ref('')
   const contentTypeFilter = ref('all')
-  const entries = ref<ClipboardHistoryEntry[]>([])
+  const entries = shallowRef<ClipboardHistoryEntry[]>([])
   const status = ref<ClipboardHistoryStatus | null>(null)
   const selectedId = ref('')
   const imageDataUrl = ref('')

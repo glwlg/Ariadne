@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import { Clipboard, Dialogs } from '@wailsio/runtime'
 import {
@@ -37,8 +37,8 @@ export const useAPITestingStore = defineStore('api-testing', () => {
   const selectedEnvironmentId = ref('')
   const editorTab = ref<APIEditorTab>('params')
   const responseTab = ref<APIResponseTab>('body')
-  const lastResult = ref<APIRunResult | null>(null)
-  const responseByRequestId = ref<Record<string, APIRunResult>>({})
+  const lastResult = shallowRef<APIRunResult | null>(null)
+  const responseByRequestId = shallowRef<Record<string, APIRunResult>>({})
   const openRequestIds = ref<string[]>([])
   const feedback = ref('')
   const feedbackTone = ref<'success' | 'danger'>('success')
@@ -59,6 +59,7 @@ export const useAPITestingStore = defineStore('api-testing', () => {
   const envDeleteArmedId = ref('')
   const gitStatus = ref<APIGitStatus | null>(null)
   const snapshotTimers = new Map<string, number>()
+  const snapshotDelayTimers = new Map<string, number>()
   const lastSnapshotMetaByRunId = new Map<string, { bodySize: number; statusCode: number; running: boolean }>()
   let feedbackTimer: number | undefined
   let saveFeedbackTimer: number | undefined
@@ -130,7 +131,10 @@ export const useAPITestingStore = defineStore('api-testing', () => {
     isDirty.value = false
     lastResult.value = selectedRequestId.value ? responseByRequestId.value[selectedRequestId.value] ?? null : null
     gitStatus.value = null
-    void setActiveAPICollection(collection.id)
+    if (status.value && status.value.activeCollectionId !== collection.id) {
+      status.value.activeCollectionId = collection.id
+      void setActiveAPICollection(collection.id)
+    }
     if (draftCollection.value.git?.path) void refreshGitStatus()
   }
 
@@ -740,15 +744,25 @@ export const useAPITestingStore = defineStore('api-testing', () => {
         // Snapshot polling failures are non-fatal while main Run() is active.
       }
     }
-    void poll()
-    const timer = window.setInterval(() => {
+    const delayTimer = window.setTimeout(() => {
+      snapshotDelayTimers.delete(runId)
+      if (runIdByRequestId.value[requestId] !== runId) return
       void poll()
-    }, 300)
-    snapshotTimers.set(runId, timer)
+      const timer = window.setInterval(() => {
+        void poll()
+      }, 300)
+      snapshotTimers.set(runId, timer)
+    }, 200)
+    snapshotDelayTimers.set(runId, delayTimer)
   }
 
   function stopRunSnapshotPolling(runId?: string) {
     if (runId) {
+      const delayTimer = snapshotDelayTimers.get(runId)
+      if (delayTimer !== undefined) {
+        window.clearTimeout(delayTimer)
+        snapshotDelayTimers.delete(runId)
+      }
       const timer = snapshotTimers.get(runId)
       if (timer !== undefined) {
         window.clearInterval(timer)
@@ -757,6 +771,10 @@ export const useAPITestingStore = defineStore('api-testing', () => {
       lastSnapshotMetaByRunId.delete(runId)
       return
     }
+    for (const delayTimer of snapshotDelayTimers.values()) {
+      window.clearTimeout(delayTimer)
+    }
+    snapshotDelayTimers.clear()
     for (const timer of snapshotTimers.values()) {
       window.clearInterval(timer)
     }

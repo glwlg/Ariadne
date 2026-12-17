@@ -1,0 +1,246 @@
+.json-compare-shell {
+  min-height: 680px;
+}
+
+.json-compare-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.json-sort-toggle {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 0 10px;
+  background: var(--panel-bg);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.json-sort-toggle input {
+  accent-color: var(--primary);
+}
+
+.json-compare-workspace {
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  gap: 14px;
+  padding: 0 16px 16px;
+}
+
+.json-editor-zone,
+.json-result-panel {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel-bg);
+}
+
+.json-editor-zone {
+  display: grid;
+  grid-template-rows: minmax(250px, 1fr) minmax(180px, 0.82fr);
+  gap: 1px;
+  background: var(--border);
+}
+
+.json-editors,
+.json-formatted-grid {
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+}
+
+.json-editor-panel,
+.json-formatted-grid section {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 8px;
+  padding: 12px;
+  background: var(--panel-bg);
+}
+
+.json-editor-panel.is-drop-target {
+  background: rgba(37, 99, 235, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.34);
+}
+
+.json-editor-panel.is-drop-target textarea {
+  border-color: rgba(37, 99, 235, 0.48);
+}
+
+.json-editor-panel span,
+.json-section-title span {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0;
+  text-transform: uppercase;
+}
+
+.json-file-input {
+  display: none;
+}
+
+.json-editor-panel textarea {
+  min-width: 0;
+  min-height: 0;
+  resize: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  outline: none;
+  background: var(--code-bg);
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.json-editor-panel textarea:focus {
+  border-color: color-mix(in srgb, var(--primary) 38%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 10.00%, transparent);
+}
+
+.json-section-title {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.json-code-preview {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  background: var(--code-bg);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.json-result-panel {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  padding: 12px;
+}
+
+.json-result-summary {
+  display: grid;
+  gap: 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  background: var(--panel-bg);
+}
+
+.json-result-summary.is-same {
+  border-color: rgba(37, 99, 235, 0.28);
+  background: rgba(37, 99, 235, 0.08);
+}
+
+.json-result-summary.is-changed {
+  border-color: rgba(251, 191, 36, 0.28);
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.json-result-summary.is-error {
+  border-color: rgba(248, 113, 113, 0.3);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.json-result-summary span {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.json-result-summary strong {
+  color: var(--foreground);
+  font-size: 14px;
+  line-height: 1.35;
+}
+
+.json-result-summary small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.json-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.json-stat-grid div {
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 9px;
+  background: var(--panel-bg);
+}
+
+.json-stat-grid span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.json-stat-grid strong {
+  font-family: var(--font-mono);
+  font-size: 18px;
+}
+
+.json-report-block {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.json-code-preview.is-report {
+  max-height: 190px;
+}
+
+.json-code-preview.is-diff {
+  max-height: 220px;
+}
+
+@media (max-width: 760px) {
+  .json-compare-workspace,
+  .json-editors,
+  .json-formatted-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .json-editor-zone,
+  .json-result-panel {
+    min-height: 320px;
+  }
+}
+
+.json-sort-toggle input {
+  accent-color: var(--primary);
+}

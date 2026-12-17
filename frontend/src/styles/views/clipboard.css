@@ -1,0 +1,192 @@
+.clipboard-shell {
+  grid-template-rows: auto auto 1fr auto;
+}
+
+.clipboard-workspace {
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(340px, 0.85fr) minmax(440px, 1.15fr);
+  gap: 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 0;
+  background: var(--surface);
+}
+
+.clipboard-list,
+.clipboard-detail {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  background: var(--pane-bg);
+}
+
+.clipboard-list {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  padding: 12px;
+}
+
+.clipboard-row {
+  width: 100%;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  padding: 10px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.clipboard-row:hover,
+.clipboard-row.is-selected {
+  border-color: color-mix(in srgb, var(--primary) 32%, transparent);
+  background: color-mix(in srgb, var(--primary) 8%, transparent);
+}
+
+.clipboard-row-icon {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  background: var(--panel-bg);
+}
+
+.clipboard-row-icon.is-pinned {
+  border-color: rgba(251, 191, 36, 0.34);
+  color: var(--warning);
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.clipboard-row-main {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.clipboard-row-title,
+.clipboard-row-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clipboard-row-title {
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.clipboard-row-meta {
+  color: var(--muted-foreground);
+  font-size: 11px;
+}
+
+.clipboard-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+}
+
+.clipboard-detail-header {
+  min-width: 0;
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.clipboard-detail-header > div {
+  min-width: 0;
+}
+
+.clipboard-detail-header h1 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  color: var(--foreground);
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.clipboard-detail-header p {
+  margin: 7px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.clipboard-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.clipboard-text {
+  min-height: 180px;
+  max-height: 340px;
+  overflow: auto;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 14px;
+  background: var(--code-bg);
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.clipboard-image-preview {
+  min-height: 180px;
+  max-height: 360px;
+  margin: 0;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  background: var(--code-bg);
+}
+
+.clipboard-image-preview img {
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  max-height: 300px;
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  background:
+  linear-gradient(45deg, rgba(113, 113, 122, 0.14) 25%, transparent 25%),
+  linear-gradient(-45deg, rgba(113, 113, 122, 0.14) 25%, transparent 25%),
+  linear-gradient(45deg, transparent 75%, rgba(113, 113, 122, 0.14) 75%),
+  linear-gradient(-45deg, transparent 75%, rgba(113, 113, 122, 0.14) 75%);
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  background-size: 16px 16px;
+}
+
+.clipboard-image-preview figcaption {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+@media (max-width: 760px) {
+  .clipboard-workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .clipboard-detail {
+    min-height: 320px;
+  }
+}

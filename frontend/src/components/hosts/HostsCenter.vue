@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import '../../styles/views/hosts.css'
 import {
   AlertTriangle,
   Download,

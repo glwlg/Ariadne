@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import '../../styles/views/capture-history.css'
+import '../../styles/views/media-inspect.css'
 import {
   ArrowLeft,
   Camera,

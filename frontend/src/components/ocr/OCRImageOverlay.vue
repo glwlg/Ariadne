@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import '../../styles/views/ocr-overlay.css'
 import { computed } from 'vue'
 import type { OCRLine } from '../../types/fancun'
 

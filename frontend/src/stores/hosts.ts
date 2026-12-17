@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, ref, shallowRef } from 'vue'
 import { defineStore } from 'pinia'
 import {
   applyEnabledHostsProfiles,
@@ -17,7 +17,7 @@ import type { HostsApplyPreview, HostsProfile, HostsStatus } from '../types/fanc
 const ARMED_TIMEOUT_MS = 5000
 
 export const useHostsStore = defineStore('hosts', () => {
-  const profiles = ref<HostsProfile[]>([])
+  const profiles = shallowRef<HostsProfile[]>([])
   const status = ref<HostsStatus | null>(null)
   const selectedId = ref('')
   const draft = ref<HostsProfile | null>(null)
@@ -57,7 +57,8 @@ export const useHostsStore = defineStore('hosts', () => {
     isLoading.value = true
     loadError.value = ''
     try {
-      const [nextStatus, nextProfiles] = await Promise.all([getHostsStatus(), listHostsProfiles()])
+      const nextStatus = await getHostsStatus()
+      const nextProfiles = nextStatus.profiles?.length ? nextStatus.profiles : await listHostsProfiles()
       status.value = nextStatus
       profiles.value = nextProfiles
       if (!profiles.value.some((profile) => profile.id === selectedId.value)) {
