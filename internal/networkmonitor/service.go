@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+const snapshotCoalesceTTL = 400 * time.Millisecond
+
 type AdapterTraffic struct {
 	Name                   string  `json:"name"`
 	Alias                  string  `json:"alias"`
@@ -95,19 +97,39 @@ type processCounter struct {
 
 type processCounterReader func() ([]processCounter, error)
 
-type Service struct {
-	mu       sync.Mutex
-	reader   counterReader
-	now      func() time.Time
-	previous map[uint32]counterPoint
-	seenAt   time.Time
+type trafficFlight struct {
+	done     chan struct{}
+	snapshot TrafficSnapshot
+}
 
-	processReader        processCounterReader
-	processAdapters      map[uint32]counterPoint
-	processAdapterSeenAt time.Time
-	processPrevious      map[uint32]counterPoint
-	processSeenAt        time.Time
-	processIcon          func(string) string
+type processFlight struct {
+	done     chan struct{}
+	snapshot ProcessTrafficSnapshot
+}
+
+type Service struct {
+	reader        counterReader
+	processReader processCounterReader
+	now           func() time.Time
+
+	trafficMu       sync.Mutex
+	previous        map[uint32]counterPoint
+	seenAt          time.Time
+	cachedTraffic   TrafficSnapshot
+	cachedTrafficAt time.Time
+	trafficInflight *trafficFlight
+
+	processMu       sync.Mutex
+	processAdapters map[uint32]counterPoint
+	processAdpAt    time.Time
+	processPrevious map[uint32]counterPoint
+	processSeenAt   time.Time
+	cachedProcess   ProcessTrafficSnapshot
+	cachedProcessAt time.Time
+	processInflight *processFlight
+
+	iconMu      sync.RWMutex
+	processIcon func(string) string
 }
 
 func NewService() *Service {
@@ -129,16 +151,35 @@ func NewServiceWithReader(reader counterReader) *Service {
 }
 
 func (s *Service) SetProcessIconResolver(resolve func(string) string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.iconMu.Lock()
 	s.processIcon = resolve
+	s.iconMu.Unlock()
+}
+
+func (s *Service) getProcessIconResolver() func(string) string {
+	s.iconMu.RLock()
+	fn := s.processIcon
+	s.iconMu.RUnlock()
+	return fn
 }
 
 func (s *Service) Snapshot() TrafficSnapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	now := s.now()
+	s.trafficMu.Lock()
+	if !s.cachedTrafficAt.IsZero() && now.Sub(s.cachedTrafficAt) < snapshotCoalesceTTL {
+		cached := s.cachedTraffic
+		s.trafficMu.Unlock()
+		return cached
+	}
+	if flight := s.trafficInflight; flight != nil {
+		s.trafficMu.Unlock()
+		<-flight.done
+		return flight.snapshot
+	}
+	flight := &trafficFlight{done: make(chan struct{})}
+	s.trafficInflight = flight
+	s.trafficMu.Unlock()
+
 	counters, err := s.reader()
 	sort.SliceStable(counters, func(i, j int) bool {
 		if counters[i].operational != counters[j].operational {
@@ -147,6 +188,7 @@ func (s *Service) Snapshot() TrafficSnapshot {
 		return counters[i].name < counters[j].name
 	})
 
+	s.trafficMu.Lock()
 	elapsedSeconds := 0.0
 	if !s.seenAt.IsZero() {
 		elapsedSeconds = now.Sub(s.seenAt).Seconds()
@@ -198,15 +240,63 @@ func (s *Service) Snapshot() TrafficSnapshot {
 
 	s.previous = nextPrevious
 	s.seenAt = now
+	s.cachedTraffic = snapshot
+	s.cachedTrafficAt = now
+	s.trafficInflight = nil
+	flight.snapshot = snapshot
+	close(flight.done)
+	s.trafficMu.Unlock()
 	return snapshot
 }
 
 func (s *Service) ProcessSnapshot() ProcessTrafficSnapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	now := s.now()
-	counters, err := s.processReader()
+	s.processMu.Lock()
+	if !s.cachedProcessAt.IsZero() && now.Sub(s.cachedProcessAt) < snapshotCoalesceTTL {
+		cached := s.cachedProcess
+		s.processMu.Unlock()
+		return cached
+	}
+	if flight := s.processInflight; flight != nil {
+		s.processMu.Unlock()
+		<-flight.done
+		return flight.snapshot
+	}
+	flight := &processFlight{done: make(chan struct{})}
+	s.processInflight = flight
+	s.processMu.Unlock()
+
+	// Perform IPC / Win32 syscalls and adapter reads in parallel completely outside locks.
+	var (
+		counters        []processCounter
+		err             error
+		adapterCounters []interfaceCounter
+		adapterErr      error
+		wg              sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		counters, err = s.processReader()
+	}()
+	go func() {
+		defer wg.Done()
+		adapterCounters, adapterErr = s.reader()
+	}()
+	wg.Wait()
+
+	// Resolve process icons outside any mutex.
+	iconResolver := s.getProcessIconResolver()
+	icons := make([]string, len(counters))
+	if iconResolver != nil {
+		for i := range counters {
+			if counters[i].path != "" {
+				icons[i] = iconResolver(counters[i].path)
+			}
+		}
+	}
+
+	s.processMu.Lock()
 	elapsedSeconds := 0.0
 	if !s.processSeenAt.IsZero() {
 		elapsedSeconds = now.Sub(s.processSeenAt).Seconds()
@@ -222,24 +312,22 @@ func (s *Service) ProcessSnapshot() ProcessTrafficSnapshot {
 	}
 	s.processPrevious = nextPrevious
 	s.processSeenAt = now
+
 	snapshot := ProcessTrafficSnapshot{TimestampUnix: now.Unix()}
 	if err != nil {
 		snapshot.LastError = err.Error()
 	}
-
-	for _, counter := range counters {
+	for index, counter := range counters {
 		process := ProcessTraffic{
 			PID:                    counter.pid,
 			Name:                   counter.name,
 			Path:                   counter.path,
+			IconURL:                icons[index],
 			UploadBytesPerSecond:   counter.uploadBytesPerSecond,
 			DownloadBytesPerSecond: counter.downloadBytesPerSecond,
 			BytesSent:              counter.bytesSent,
 			BytesReceived:          counter.bytesReceived,
 			Connections:            counter.connections,
-		}
-		if s.processIcon != nil && process.Path != "" {
-			process.IconURL = s.processIcon(process.Path)
 		}
 		sort.SliceStable(process.Connections, func(i, j int) bool {
 			left := process.Connections[i].DownloadBytesPerSecond + process.Connections[i].UploadBytesPerSecond
@@ -252,7 +340,7 @@ func (s *Service) ProcessSnapshot() ProcessTrafficSnapshot {
 		snapshot.Processes = append(snapshot.Processes, process)
 	}
 
-	adapterUpload, adapterDownload, adapterErr := s.processAdapterRates(now)
+	adapterUpload, adapterDownload := s.computeProcessAdapterRatesLocked(now, adapterCounters)
 	if adapterErr == nil {
 		attributedUpload := snapshot.UploadBytesPerSecond
 		attributedDownload := snapshot.DownloadBytesPerSecond
@@ -282,6 +370,7 @@ func (s *Service) ProcessSnapshot() ProcessTrafficSnapshot {
 	} else if snapshot.LastError == "" {
 		snapshot.LastError = adapterErr.Error()
 	}
+
 	sort.SliceStable(snapshot.Processes, func(i, j int) bool {
 		left := snapshot.Processes[i].DownloadBytesPerSecond + snapshot.Processes[i].UploadBytesPerSecond
 		right := snapshot.Processes[j].DownloadBytesPerSecond + snapshot.Processes[j].UploadBytesPerSecond
@@ -291,14 +380,20 @@ func (s *Service) ProcessSnapshot() ProcessTrafficSnapshot {
 		return snapshot.Processes[i].Name < snapshot.Processes[j].Name
 	})
 	snapshot.ProcessCount = len(snapshot.Processes)
+
+	s.cachedProcess = snapshot
+	s.cachedProcessAt = now
+	s.processInflight = nil
+	flight.snapshot = snapshot
+	close(flight.done)
+	s.processMu.Unlock()
 	return snapshot
 }
 
-func (s *Service) processAdapterRates(now time.Time) (float64, float64, error) {
-	counters, err := s.reader()
+func (s *Service) computeProcessAdapterRatesLocked(now time.Time, counters []interfaceCounter) (float64, float64) {
 	elapsedSeconds := 0.0
-	if !s.processAdapterSeenAt.IsZero() {
-		elapsedSeconds = now.Sub(s.processAdapterSeenAt).Seconds()
+	if !s.processAdpAt.IsZero() {
+		elapsedSeconds = now.Sub(s.processAdpAt).Seconds()
 	}
 	next := make(map[uint32]counterPoint, len(counters))
 	upload := 0.0
@@ -311,8 +406,8 @@ func (s *Service) processAdapterRates(now time.Time) (float64, float64, error) {
 		next[counter.interfaceIndex] = counterPoint{bytesSent: counter.bytesSent, bytesReceived: counter.bytesReceived}
 	}
 	s.processAdapters = next
-	s.processAdapterSeenAt = now
-	return upload, download, err
+	s.processAdpAt = now
+	return upload, download
 }
 
 func bytesPerSecond(current uint64, previous uint64, elapsedSeconds float64) float64 {

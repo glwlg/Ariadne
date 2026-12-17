@@ -296,3 +296,39 @@ func TestAPIKeySourceFallsBackToGenericEnv(t *testing.T) {
 		t.Fatalf("generic env should be used when no Fancun env or credential exists, got %q", got)
 	}
 }
+
+func TestOpenAICompatibleImageOCRParsesPaddleSpottingCoordinates(t *testing.T) {
+	imagePath := writeTestPNG(t, 520, 200)
+	var captured visionChatCompletionRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		content := "FANCUN<|LOC_50|><|LOC_133|><|LOC_456|><|LOC_133|><|LOC_456|><|LOC_333|><|LOC_50|><|LOC_333|>\n12345<|LOC_56|><|LOC_483|><|LOC_388|><|LOC_483|><|LOC_388|><|LOC_690|><|LOC_56|><|LOC_690|>"
+		_ = json.NewEncoder(w).Encode(chatCompletionResponse{Choices: []struct {
+			Message chatMessage `json:"message"`
+		}{{Message: chatMessage{Role: "assistant", Content: content}}}})
+	}))
+	defer server.Close()
+
+	client := &OpenAICompatibleImageOCR{HTTPClient: server.Client(), APIKeyEnv: []string{"FANCUN_TEST_EMPTY_OCR_KEY"}}
+	res, err := client.RecognizeImageOCR(context.Background(), ocr.AIOCRJob{
+		Provider:    "openai-compatible",
+		BaseURL:     server.URL + "/v1",
+		Model:       "PaddleOCR",
+		ImagePath:   imagePath,
+		NeedRegions: true,
+	})
+	if err != nil {
+		t.Fatalf("RecognizeImageOCR failed: %v", err)
+	}
+	if len(captured.Messages) != 1 {
+		t.Fatalf("expected Spotting user-only message for PaddleOCR NeedRegions, got %d messages", len(captured.Messages))
+	}
+	if res.Text != "FANCUN\n12345" || len(res.Lines) != 2 {
+		t.Fatalf("unexpected spotting result: %#v", res)
+	}
+	if res.Lines[0].Rect.X != 26 || res.Lines[0].Rect.Y != 27 || res.Lines[0].Rect.Width != 211 || res.Lines[0].Rect.Height != 40 {
+		t.Fatalf("unexpected pixel rect for line 0: %+v", res.Lines[0].Rect)
+	}
+}

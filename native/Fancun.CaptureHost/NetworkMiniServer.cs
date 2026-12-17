@@ -35,30 +35,34 @@ internal sealed class NetworkMiniServer(string pipeName, Dispatcher dispatcher) 
             try
             {
                 await pipe.WaitForConnectionAsync(_stop.Token);
-                // A half-written request must not block subsequent hide frames.
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                timeout.CancelAfter(TimeSpan.FromSeconds(2));
                 using var reader = new StreamReader(pipe, Encoding.UTF8, false, 1024, leaveOpen: true);
                 await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
-                var line = await reader.ReadLineAsync(timeout.Token);
-                var state = line == null ? null : JsonSerializer.Deserialize<NetworkMiniState>(line, JsonOptions);
-                NetworkMiniReply reply;
-                if (state == null)
+                while (pipe.IsConnected && !_stop.IsCancellationRequested)
                 {
-                    reply = new NetworkMiniReply { Message = "网络小窗数据无效" };
-                }
-                else
-                {
-                    var operation = dispatcher.InvokeAsync(() =>
+                    var line = await reader.ReadLineAsync(_stop.Token);
+                    if (line == null) break;
+                    // A half-written or slow UI frame must not block subsequent hide frames.
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                    var state = JsonSerializer.Deserialize<NetworkMiniState>(line, JsonOptions);
+                    NetworkMiniReply reply;
+                    if (state == null)
                     {
-                        // Hidden updates must not allocate a window at startup.
-                        if (_window == null && !state.Visible) return new NetworkMiniReply { Ok = true };
-                        _window ??= new NetworkMiniWindow();
-                        return _window.Apply(state);
-                    }, DispatcherPriority.Normal, timeout.Token);
-                    reply = await operation.Task.WaitAsync(timeout.Token);
+                        reply = new NetworkMiniReply { Message = "网络小窗数据无效" };
+                    }
+                    else
+                    {
+                        var operation = dispatcher.InvokeAsync(() =>
+                        {
+                            // Hidden updates must not allocate a window at startup.
+                            if (_window == null && !state.Visible) return new NetworkMiniReply { Ok = true };
+                            _window ??= new NetworkMiniWindow();
+                            return _window.Apply(state);
+                        }, DispatcherPriority.Normal, timeout.Token);
+                        reply = await operation.Task.WaitAsync(timeout.Token);
+                    }
+                    await writer.WriteLineAsync(JsonSerializer.Serialize(reply, JsonOptions).AsMemory(), timeout.Token);
                 }
-                await writer.WriteLineAsync(JsonSerializer.Serialize(reply, JsonOptions).AsMemory(), timeout.Token);
             }
             catch (OperationCanceledException) when (_stop.IsCancellationRequested) { return; }
             catch (OperationCanceledException) { }

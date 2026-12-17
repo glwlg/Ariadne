@@ -13,9 +13,12 @@ import (
 )
 
 type Shortcut struct {
-	Name   string
-	Path   string
-	Source string
+	Name      string
+	Path      string
+	Source    string
+	lowerName string
+	lowerPath string
+	id        string
 }
 
 type Service struct {
@@ -58,13 +61,21 @@ func (s *Service) Search(query string) []contracts.SearchResult {
 }
 
 func (s *Service) Shortcuts() []Shortcut {
+	s.mu.RLock()
+	if s.scanned {
+		out := append([]Shortcut(nil), s.shortcuts...)
+		s.mu.RUnlock()
+		return out
+	}
+	s.mu.RUnlock()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.scanned {
 		s.shortcuts = scanShortcuts(s.roots)
 		s.scanned = true
 	}
-	return append([]Shortcut{}, s.shortcuts...)
+	return append([]Shortcut(nil), s.shortcuts...)
 }
 
 func (s *Service) Refresh() []Shortcut {
@@ -97,9 +108,12 @@ func scanShortcuts(roots []string) []Shortcut {
 			}
 			seen[key] = true
 			shortcuts = append(shortcuts, Shortcut{
-				Name:   name,
-				Path:   path,
-				Source: sourceLabel(root),
+				Name:      name,
+				Path:      path,
+				Source:    sourceLabel(root),
+				lowerName: strings.ToLower(name),
+				lowerPath: key,
+				id:        "app-" + stableID(path),
 			})
 			return nil
 		})
@@ -111,8 +125,12 @@ func scanShortcuts(roots []string) []Shortcut {
 }
 
 func shortcutToResult(shortcut Shortcut, score float64) contracts.SearchResult {
+	id := shortcut.id
+	if id == "" {
+		id = "app-" + stableID(shortcut.Path)
+	}
 	return contracts.SearchResult{
-		ID:       "app-" + stableID(shortcut.Path),
+		ID:       id,
 		Type:     contracts.ResultApp,
 		Title:    shortcut.Name,
 		Subtitle: shortcut.Source + " · Start Menu",
@@ -150,8 +168,14 @@ func shortcutToResult(shortcut Shortcut, score float64) contracts.SearchResult {
 }
 
 func appScore(shortcut Shortcut, query string) float64 {
-	name := strings.ToLower(shortcut.Name)
-	path := strings.ToLower(shortcut.Path)
+	name := shortcut.lowerName
+	if name == "" {
+		name = strings.ToLower(shortcut.Name)
+	}
+	path := shortcut.lowerPath
+	if path == "" {
+		path = strings.ToLower(shortcut.Path)
+	}
 	if name == query {
 		return 100
 	}

@@ -1,15 +1,15 @@
 package jsoncompare
 
 import (
-	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
-	"reflect"
-	"regexp"
 	"sort"
 	"strings"
+	"sync"
 )
 
 const (
@@ -18,6 +18,12 @@ const (
 	maxFormattedPreviewBytes  = 240 * 1024
 	maxUnifiedDiffLineProduct = 900000
 )
+
+var jsonDecoderPool = sync.Pool{
+	New: func() any {
+		return jsontext.NewDecoder(strings.NewReader(""))
+	},
+}
 
 type Difference struct {
 	Kind  string      `json:"kind"`
@@ -78,15 +84,29 @@ func (s *Service) Format(request FormatRequest) FormatResult {
 	if label == "" {
 		label = "JSON"
 	}
+	if !request.SortKeys {
+		raw := strings.TrimSpace(request.Text)
+		if raw == "" {
+			return FormatResult{OK: false, Error: fmt.Sprintf("%s 不能为空", label)}
+		}
+		// Validate & indent directly via jsontext without full any-tree decode.
+		val := jsontext.Value(append([]byte(nil), raw...))
+		if err := val.Indent(jsontext.WithIndent("  ")); err != nil {
+			// Fall back to parseJSONText for consistent error/trailing-token reporting.
+			if _, parseErr := parseJSONText(request.Text, label); parseErr != nil {
+				return FormatResult{OK: false, Error: parseErr.Error()}
+			}
+			return FormatResult{OK: false, Error: jsonParseError(raw, label, err).Error()}
+		}
+		return FormatResult{OK: true, Text: string(val)}
+	}
 	parsed, err := parseJSONText(request.Text, label)
 	if err != nil {
-		message := err.Error()
-		return FormatResult{OK: false, Error: message}
+		return FormatResult{OK: false, Error: err.Error()}
 	}
-	formatted, err := formatJSONText(request.Text, parsed, request.SortKeys)
+	formatted, err := formatJSONText(request.Text, parsed, true)
 	if err != nil {
-		message := err.Error()
-		return FormatResult{OK: false, Error: message}
+		return FormatResult{OK: false, Error: err.Error()}
 	}
 	return FormatResult{OK: true, Text: formatted}
 }
@@ -112,14 +132,15 @@ func CompareJSONText(request CompareRequest) CompareResult {
 	unifiedDiff, diffTruncated := buildUnifiedDiff(leftFormatted, rightFormatted)
 	formattedTruncated := leftPreviewTruncated || rightPreviewTruncated
 	added, removed, changed := countDifferences(differences)
+	summary := buildSummaryCounts(len(differences), added, removed, changed)
 	returnedDifferences, differencesTruncated := truncateDifferences(differences)
 	performanceNote := buildPerformanceNote(formattedTruncated, diffTruncated, differencesTruncated)
 
 	return CompareResult{
 		OK:                   true,
-		Summary:              buildSummary(differences),
+		Summary:              summary,
 		Differences:          returnedDifferences,
-		Report:               buildDifferenceReport(differences, maxItems),
+		Report:               buildDifferenceReport(differences, summary, maxItems),
 		UnifiedDiff:          unifiedDiff,
 		LeftFormatted:        leftFormatted,
 		RightFormatted:       rightFormatted,
@@ -150,14 +171,18 @@ func parseJSONText(text string, label string) (interface{}, error) {
 		return nil, fmt.Errorf("%s 不能为空", label)
 	}
 
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.UseNumber()
-	var value interface{}
-	if err := decoder.Decode(&value); err != nil {
+	dec := jsonDecoderPool.Get().(*jsontext.Decoder)
+	dec.Reset(strings.NewReader(raw))
+	defer func() {
+		dec.Reset(strings.NewReader(""))
+		jsonDecoderPool.Put(dec)
+	}()
+
+	value, err := decodeAnyValue(dec)
+	if err != nil {
 		return nil, jsonParseError(raw, label, err)
 	}
-	var extra interface{}
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		if err == nil {
 			return nil, fmt.Errorf("%s 解析失败: 包含多个 JSON 值", label)
 		}
@@ -166,7 +191,64 @@ func parseJSONText(text string, label string) (interface{}, error) {
 	return value, nil
 }
 
+func decodeAnyValue(dec *jsontext.Decoder) (interface{}, error) {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return nil, err
+	}
+	switch tok.Kind() {
+	case 'n':
+		return nil, nil
+	case 't':
+		return true, nil
+	case 'f':
+		return false, nil
+	case '"':
+		return tok.String(), nil
+	case '0':
+		return json.Number(tok.String()), nil
+	case '[':
+		arr := []interface{}{}
+		for dec.PeekKind() != ']' {
+			elem, err := decodeAnyValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, elem)
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		return arr, nil
+	case '{':
+		obj := map[string]interface{}{}
+		for dec.PeekKind() != '}' {
+			keyTok, err := dec.ReadToken()
+			if err != nil {
+				return nil, err
+			}
+			key := keyTok.String()
+			val, err := decodeAnyValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			obj[key] = val
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		return obj, nil
+	default:
+		return nil, fmt.Errorf("unexpected token %v", tok.Kind())
+	}
+}
+
 func jsonParseError(raw string, label string, err error) error {
+	var synErr *jsontext.SyntacticError
+	if errors.As(err, &synErr) {
+		line, column := lineColumn(raw, synErr.ByteOffset+1)
+		return fmt.Errorf("%s 解析失败: 第 %d 行，第 %d 列，%s", label, line, column, err.Error())
+	}
 	var syntaxErr *json.SyntaxError
 	if errors.As(err, &syntaxErr) {
 		line, column := lineColumn(raw, syntaxErr.Offset)
@@ -197,9 +279,10 @@ func lineColumn(raw string, offset int64) (int, int) {
 
 func formatJSONText(raw string, value interface{}, sortKeys bool) (string, error) {
 	if !sortKeys {
-		var buffer bytes.Buffer
-		if err := json.Indent(&buffer, []byte(strings.TrimSpace(raw)), "", "  "); err == nil {
-			return buffer.String(), nil
+		trimmed := strings.TrimSpace(raw)
+		val := jsontext.Value(append([]byte(nil), trimmed...))
+		if err := val.Indent(jsontext.WithIndent("  ")); err == nil {
+			return string(val), nil
 		}
 	}
 	return marshalIndented(value)
@@ -228,22 +311,18 @@ func truncatePreview(text string, maxBytes int) (string, bool) {
 }
 
 func marshalIndented(value interface{}) (string, error) {
-	var buffer bytes.Buffer
-	encoder := json.NewEncoder(&buffer)
-	encoder.SetEscapeHTML(false)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(value); err != nil {
+	raw, err := jsonv2.Marshal(value, jsonv2.Deterministic(true), jsontext.WithIndent("  "))
+	if err != nil {
 		return "", err
 	}
-	return strings.TrimSuffix(buffer.String(), "\n"), nil
+	return string(raw), nil
 }
 
-func buildSummary(differences []Difference) string {
-	if len(differences) == 0 {
+func buildSummaryCounts(total int, added int, removed int, changed int) string {
+	if total == 0 {
 		return "两个 JSON 语义一致"
 	}
-	added, removed, changed := countDifferences(differences)
-	return fmt.Sprintf("发现 %d 处差异：新增 %d，删除 %d，变更 %d", len(differences), added, removed, changed)
+	return fmt.Sprintf("发现 %d 处差异：新增 %d，删除 %d，变更 %d", total, added, removed, changed)
 }
 
 func countDifferences(differences []Difference) (int, int, int) {
@@ -270,15 +349,16 @@ func truncateDifferences(differences []Difference) ([]Difference, bool) {
 	return differences[:maxReturnedDifferences], true
 }
 
-func buildDifferenceReport(differences []Difference, maxItems int) string {
+func buildDifferenceReport(differences []Difference, summary string, maxItems int) string {
 	if len(differences) == 0 {
 		return "两个 JSON 语义一致。对象字段顺序不会被判定为差异。"
 	}
-	lines := []string{buildSummary(differences), ""}
 	limit := maxItems
 	if limit > len(differences) {
 		limit = len(differences)
 	}
+	lines := make([]string, 0, limit+4)
+	lines = append(lines, summary, "")
 	for _, difference := range differences[:limit] {
 		switch difference.Kind {
 		case "added":
@@ -297,21 +377,22 @@ func buildDifferenceReport(differences []Difference, maxItems int) string {
 
 func summarizeValue(value interface{}, limit int) string {
 	text := marshalCompact(value)
-	if len([]rune(text)) <= limit {
+	if len(text) <= limit {
 		return text
 	}
 	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
 	return string(runes[:limit-3]) + "..."
 }
 
 func marshalCompact(value interface{}) string {
-	var buffer bytes.Buffer
-	encoder := json.NewEncoder(&buffer)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(value); err != nil {
+	raw, err := jsonv2.Marshal(value, jsonv2.Deterministic(true))
+	if err != nil {
 		return fmt.Sprint(value)
 	}
-	return strings.TrimSpace(buffer.String())
+	return string(raw)
 }
 
 func buildUnifiedDiff(leftFormatted string, rightFormatted string) (string, bool) {
@@ -323,10 +404,10 @@ func buildUnifiedDiff(leftFormatted string, rightFormatted string) (string, bool
 	if shouldSkipUnifiedDiff(leftLines, rightLines) {
 		return fmt.Sprintf("行级 diff 已跳过：左侧 %d 行，右侧 %d 行，超过当前性能预算。语义差异统计和报告仍可用。", len(leftLines), len(rightLines)), true
 	}
-	lines := []string{"--- left.json", "+++ right.json", "@@"}
-	for _, op := range diffLines(leftLines, rightLines) {
-		lines = append(lines, op)
-	}
+	ops := diffLines(leftLines, rightLines)
+	lines := make([]string, 0, len(ops)+3)
+	lines = append(lines, "--- left.json", "+++ right.json", "@@")
+	lines = append(lines, ops...)
 	return strings.Join(lines, "\n"), false
 }
 
@@ -354,66 +435,157 @@ func buildPerformanceNote(formattedTruncated bool, diffTruncated bool, differenc
 	return strings.Join(notes, "；")
 }
 
+// diffLines trims common prefix/suffix and runs Myers O((N+M)*D) shortest-edit-script diff.
 func diffLines(left []string, right []string) []string {
-	table := make([][]int, len(left)+1)
-	for index := range table {
-		table[index] = make([]int, len(right)+1)
+	prefix := 0
+	for prefix < len(left) && prefix < len(right) && left[prefix] == right[prefix] {
+		prefix++
 	}
-	for i := len(left) - 1; i >= 0; i-- {
-		for j := len(right) - 1; j >= 0; j-- {
-			if left[i] == right[j] {
-				table[i][j] = table[i+1][j+1] + 1
-			} else if table[i+1][j] >= table[i][j+1] {
-				table[i][j] = table[i+1][j]
+	lEnd := len(left)
+	rEnd := len(right)
+	for lEnd > prefix && rEnd > prefix && left[lEnd-1] == right[rEnd-1] {
+		lEnd--
+		rEnd--
+	}
+
+	out := make([]string, 0, len(left)+len(right))
+	for i := 0; i < prefix; i++ {
+		out = append(out, " "+left[i])
+	}
+	if lEnd > prefix || rEnd > prefix {
+		out = append(out, myersDiff(left[prefix:lEnd], right[prefix:rEnd])...)
+	}
+	for i := lEnd; i < len(left); i++ {
+		out = append(out, " "+left[i])
+	}
+	return out
+}
+
+func myersDiff(a []string, b []string) []string {
+	n := len(a)
+	m := len(b)
+	if n == 0 {
+		out := make([]string, m)
+		for i, s := range b {
+			out[i] = "+" + s
+		}
+		return out
+	}
+	if m == 0 {
+		out := make([]string, n)
+		for i, s := range a {
+			out[i] = "-" + s
+		}
+		return out
+	}
+	maxD := n + m
+	offset := maxD
+	v := make([]int, 2*maxD+1)
+	trace := make([][]int, 0, min(maxD+1, 256))
+
+	for d := 0; d <= maxD; d++ {
+		snap := make([]int, 2*d+1)
+		copy(snap, v[offset-d:offset+d+1])
+		trace = append(trace, snap)
+		for k := -d; k <= d; k += 2 {
+			var x int
+			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
+				x = v[offset+k+1]
 			} else {
-				table[i][j] = table[i][j+1]
+				x = v[offset+k-1] + 1
+			}
+			y := x - k
+			for x < n && y < m && a[x] == b[y] {
+				x++
+				y++
+			}
+			v[offset+k] = x
+			if x >= n && y >= m {
+				return backtrackMyers(a, b, trace)
 			}
 		}
 	}
-
-	lines := []string{}
-	i := 0
-	j := 0
-	for i < len(left) && j < len(right) {
-		if left[i] == right[j] {
-			lines = append(lines, " "+left[i])
-			i++
-			j++
-		} else if table[i+1][j] >= table[i][j+1] {
-			lines = append(lines, "-"+left[i])
-			i++
-		} else {
-			lines = append(lines, "+"+right[j])
-			j++
-		}
-	}
-	for i < len(left) {
-		lines = append(lines, "-"+left[i])
-		i++
-	}
-	for j < len(right) {
-		lines = append(lines, "+"+right[j])
-		j++
-	}
-	return lines
+	return nil
 }
 
-var identifierPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+func backtrackMyers(a []string, b []string, trace [][]int) []string {
+	x := len(a)
+	y := len(b)
+	rev := make([]string, 0, x+y)
+	for d := len(trace) - 1; d > 0; d-- {
+		v := trace[d]
+		k := x - y
+		var prevK int
+		if k == -d || (k != d && v[d+k-1] < v[d+k+1]) {
+			prevK = k + 1
+		} else {
+			prevK = k - 1
+		}
+		prevX := v[d+prevK]
+		prevY := prevX - prevK
+		for x > prevX && y > prevY {
+			rev = append(rev, " "+a[x-1])
+			x--
+			y--
+		}
+		if x == prevX {
+			rev = append(rev, "+"+b[prevY])
+		} else {
+			rev = append(rev, "-"+a[prevX])
+		}
+		x, y = prevX, prevY
+	}
+	for x > 0 && y > 0 {
+		rev = append(rev, " "+a[x-1])
+		x--
+		y--
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev
+}
 
 func compareValues(left interface{}, right interface{}, path string) []Difference {
-	if reflect.TypeOf(left) != reflect.TypeOf(right) {
+	if left == nil && right == nil {
+		return nil
+	}
+	if left == nil || right == nil {
 		return []Difference{{Kind: "changed", Path: path, Left: left, Right: right}}
 	}
-
-	switch leftValue := left.(type) {
+	switch l := left.(type) {
 	case map[string]interface{}:
-		rightValue := right.(map[string]interface{})
-		return compareObjects(leftValue, rightValue, path)
+		r, ok := right.(map[string]interface{})
+		if !ok {
+			return []Difference{{Kind: "changed", Path: path, Left: left, Right: right}}
+		}
+		return compareObjects(l, r, path)
 	case []interface{}:
-		rightValue := right.([]interface{})
-		return compareArrays(leftValue, rightValue, path)
+		r, ok := right.([]interface{})
+		if !ok {
+			return []Difference{{Kind: "changed", Path: path, Left: left, Right: right}}
+		}
+		return compareArrays(l, r, path)
+	case string:
+		r, ok := right.(string)
+		if !ok || l != r {
+			return []Difference{{Kind: "changed", Path: path, Left: left, Right: right}}
+		}
+		return nil
+	case json.Number:
+		r, ok := right.(json.Number)
+		if !ok || l != r {
+			return []Difference{{Kind: "changed", Path: path, Left: left, Right: right}}
+		}
+		return nil
+	case bool:
+		r, ok := right.(bool)
+		if !ok || l != r {
+			return []Difference{{Kind: "changed", Path: path, Left: left, Right: right}}
+		}
+		return nil
 	default:
-		if !reflect.DeepEqual(left, right) {
+		if left != right {
 			return []Difference{{Kind: "changed", Path: path, Left: left, Right: right}}
 		}
 		return nil
@@ -424,25 +596,19 @@ func compareObjects(left map[string]interface{}, right map[string]interface{}, p
 	differences := []Difference{}
 	leftKeys := sortedKeys(left)
 	rightKeys := sortedKeys(right)
-	rightLookup := map[string]bool{}
-	leftLookup := map[string]bool{}
-	for _, key := range rightKeys {
-		rightLookup[key] = true
-	}
 	for _, key := range leftKeys {
-		leftLookup[key] = true
-		if !rightLookup[key] {
+		if _, exists := right[key]; !exists {
 			differences = append(differences, Difference{Kind: "removed", Path: joinObjectPath(path, key), Left: left[key]})
 		}
 	}
 	for _, key := range rightKeys {
-		if !leftLookup[key] {
+		if _, exists := left[key]; !exists {
 			differences = append(differences, Difference{Kind: "added", Path: joinObjectPath(path, key), Right: right[key]})
 		}
 	}
 	for _, key := range leftKeys {
-		if rightLookup[key] {
-			differences = append(differences, compareValues(left[key], right[key], joinObjectPath(path, key))...)
+		if rightVal, exists := right[key]; exists {
+			differences = append(differences, compareValues(left[key], rightVal, joinObjectPath(path, key))...)
 		}
 	}
 	return differences
@@ -475,8 +641,25 @@ func compareArrays(left []interface{}, right []interface{}, path string) []Diffe
 	return differences
 }
 
+func isSimpleIdentifier(key string) bool {
+	if len(key) == 0 {
+		return false
+	}
+	c0 := key[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') {
+		return false
+	}
+	for i := 1; i < len(key); i++ {
+		c := key[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 func joinObjectPath(path string, key string) string {
-	if identifierPattern.MatchString(key) {
+	if isSimpleIdentifier(key) {
 		return path + "." + key
 	}
 	return path + "[" + marshalCompact(key) + "]"

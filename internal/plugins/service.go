@@ -1,14 +1,14 @@
 package plugins
 
 import (
-	"bytes"
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"math"
 	"net/url"
@@ -52,9 +52,10 @@ type registeredPlugin struct {
 }
 
 type Service struct {
-	mu      sync.RWMutex
-	plugins []registeredPlugin
-	enabled map[string]bool
+	mu           sync.RWMutex
+	plugins      []registeredPlugin
+	keywordIndex map[string]int
+	enabled      map[string]bool
 }
 
 func NewService() *Service {
@@ -154,6 +155,17 @@ func NewService() *Service {
 			Params:   []CommandParam{{Name: "workflow_id", Label: "工作流 ID", Placeholder: "输入工作流 ID 或留空打开管理", Required: false}},
 		}, executeWorkflow),
 	}
+	s.keywordIndex = make(map[string]int, len(s.plugins)*4)
+	for i, plugin := range s.plugins {
+		for _, kw := range plugin.manifest.Keywords {
+			lower := strings.ToLower(strings.TrimSpace(kw))
+			if lower != "" {
+				if _, exists := s.keywordIndex[lower]; !exists {
+					s.keywordIndex[lower] = i
+				}
+			}
+		}
+	}
 	return s
 }
 
@@ -224,12 +236,9 @@ func (s *Service) findByKeyword(keyword string) (registeredPlugin, bool, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	lower := strings.ToLower(strings.TrimSpace(keyword))
-	for _, plugin := range s.plugins {
-		for _, item := range plugin.manifest.Keywords {
-			if strings.ToLower(item) == lower {
-				return plugin, true, s.pluginEnabledLocked(plugin.manifest.ID)
-			}
-		}
+	if idx, ok := s.keywordIndex[lower]; ok && idx >= 0 && idx < len(s.plugins) {
+		plugin := s.plugins[idx]
+		return plugin, true, s.pluginEnabledLocked(plugin.manifest.ID)
 	}
 	return registeredPlugin{}, false, false
 }
@@ -391,29 +400,24 @@ func executeJSON(query string) []contracts.SearchResult {
 	if query == "" {
 		return []contracts.SearchResult{messageResult("json-help", "输入 JSON 以格式化", "json <json-text>", "返回格式化和压缩结果。", "info")}
 	}
-	var parsed interface{}
-	if err := json.Unmarshal([]byte(query), &parsed); err != nil {
+	var parsed any
+	if err := jsonv2.Unmarshal([]byte(query), &parsed); err != nil {
 		return []contracts.SearchResult{messageResult("json-error", "JSON 解析错误", query, err.Error(), "error")}
 	}
-	formatted, _ := marshalJSON(parsed, "    ")
-	minified, _ := marshalJSON(parsed, "")
+	formatted, err := jsonv2.Marshal(parsed, jsonv2.Deterministic(true), jsontext.WithIndent("    "))
+	if err != nil {
+		return []contracts.SearchResult{messageResult("json-error", "JSON 格式化错误", query, err.Error(), "error")}
+	}
+	minified, err := jsonv2.Marshal(parsed, jsonv2.Deterministic(true))
+	if err != nil {
+		return []contracts.SearchResult{messageResult("json-error", "JSON 压缩错误", query, err.Error(), "error")}
+	}
+	formattedText := string(formatted)
+	minifiedText := string(minified)
 	return []contracts.SearchResult{
-		copyResult("json-format", "格式化结果: "+clip(string(formatted), 96), "JSON", string(formatted), "格式化 JSON", []string{"JSON"}),
-		copyResult("json-minify", "压缩结果: "+clip(string(minified), 96), "JSON", string(minified), "压缩 JSON", []string{"JSON"}),
+		copyResult("json-format", "格式化结果: "+clip(formattedText, 96), "JSON", formattedText, "格式化 JSON", []string{"JSON"}),
+		copyResult("json-minify", "压缩结果: "+clip(minifiedText, 96), "JSON", minifiedText, "压缩 JSON", []string{"JSON"}),
 	}
-}
-
-func marshalJSON(value interface{}, indent string) ([]byte, error) {
-	var buffer bytes.Buffer
-	encoder := json.NewEncoder(&buffer)
-	encoder.SetEscapeHTML(false)
-	if indent != "" {
-		encoder.SetIndent("", indent)
-	}
-	if err := encoder.Encode(value); err != nil {
-		return nil, err
-	}
-	return bytes.TrimRight(buffer.Bytes(), "\n"), nil
 }
 
 func executeJSONCompare(query string) []contracts.SearchResult {

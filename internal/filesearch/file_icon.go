@@ -1,27 +1,47 @@
 package filesearch
 
 import (
+	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"fancun/internal/contracts"
 )
 
-const fileIconPathPrefix = "/fancun-file-icons/"
+const (
+	fileIconPathPrefix      = "/fancun-file-icons/"
+	fileIconNegativeCacheTT = 60 * time.Second
+)
 
 type fileIconResolver func(path string, size int) ([]byte, error)
 
+type iconCacheEntry struct {
+	identity string
+	key      string
+	pngBytes []byte
+}
+
+type iconFlight struct {
+	done  chan struct{}
+	asset *contracts.IconAsset
+}
+
 type FileIconStore struct {
-	mu         sync.RWMutex
-	resolver   fileIconResolver
-	byIdentity map[string]string
-	assets     map[string][]byte
-	order      []string
-	maxEntries int
+	mu          sync.Mutex
+	resolver    fileIconResolver
+	byIdentity  map[string]*list.Element
+	byKey       map[string]*list.Element
+	lru         *list.List
+	failedAt    map[string]time.Time
+	inflight    map[string]*iconFlight
+	maxEntries  int
+	now         func() time.Time
+	negativeTTL time.Duration
 }
 
 func NewFileIconStore() *FileIconStore {
@@ -30,10 +50,15 @@ func NewFileIconStore() *FileIconStore {
 
 func newFileIconStoreWithResolver(resolver fileIconResolver) *FileIconStore {
 	return &FileIconStore{
-		resolver:   resolver,
-		byIdentity: make(map[string]string),
-		assets:     make(map[string][]byte),
-		maxEntries: 256,
+		resolver:    resolver,
+		byIdentity:  make(map[string]*list.Element),
+		byKey:       make(map[string]*list.Element),
+		lru:         list.New(),
+		failedAt:    make(map[string]time.Time),
+		inflight:    make(map[string]*iconFlight),
+		maxEntries:  256,
+		now:         time.Now,
+		negativeTTL: fileIconNegativeCacheTT,
 	}
 }
 
@@ -42,41 +67,82 @@ func (s *FileIconStore) Resolve(path string, isDirectory bool) *contracts.IconAs
 		return nil
 	}
 	identity := fileIconIdentity(path, isDirectory)
-	s.mu.RLock()
-	key := s.byIdentity[identity]
-	_, found := s.assets[key]
-	s.mu.RUnlock()
-	if found {
-		return fileIconAsset(key)
-	}
-
-	pngBytes, err := s.resolver(path, 48)
-	if err != nil || len(pngBytes) == 0 {
-		return nil
-	}
-	digest := sha256.Sum256(append([]byte(identity+"\x00"), pngBytes...))
-	key = hex.EncodeToString(digest[:])
 
 	s.mu.Lock()
-	if existing := s.byIdentity[identity]; existing != "" {
-		key = existing
+	if elem, ok := s.byIdentity[identity]; ok {
+		s.lru.MoveToFront(elem)
+		key := elem.Value.(*iconCacheEntry).key
+		s.mu.Unlock()
+		return fileIconAsset(key)
+	}
+	if failedAt, ok := s.failedAt[identity]; ok {
+		if s.now().Sub(failedAt) < s.negativeTTL {
+			s.mu.Unlock()
+			return nil
+		}
+		delete(s.failedAt, identity)
+	}
+	if flight, ok := s.inflight[identity]; ok {
+		s.mu.Unlock()
+		<-flight.done
+		return flight.asset
+	}
+	flight := &iconFlight{done: make(chan struct{})}
+	s.inflight[identity] = flight
+	s.mu.Unlock()
+
+	pngBytes, err := s.resolver(path, 48)
+	var resolved *contracts.IconAsset
+
+	s.mu.Lock()
+	delete(s.inflight, identity)
+	if err != nil || len(pngBytes) == 0 {
+		s.failedAt[identity] = s.now()
+		if len(s.failedAt) > s.maxEntries*2 {
+			s.pruneNegativeLocked()
+		}
 	} else {
-		s.byIdentity[identity] = key
-		s.assets[key] = append([]byte(nil), pngBytes...)
-		s.order = append(s.order, key)
-		for len(s.order) > s.maxEntries {
-			oldest := s.order[0]
-			s.order = s.order[1:]
-			delete(s.assets, oldest)
-			for cachedIdentity, cachedKey := range s.byIdentity {
-				if cachedKey == oldest {
-					delete(s.byIdentity, cachedIdentity)
-				}
+		delete(s.failedAt, identity)
+		if existing, ok := s.byIdentity[identity]; ok {
+			s.lru.MoveToFront(existing)
+			resolved = fileIconAsset(existing.Value.(*iconCacheEntry).key)
+		} else {
+			digest := sha256.Sum256(append([]byte(identity+"\x00"), pngBytes...))
+			key := hex.EncodeToString(digest[:])
+			entry := &iconCacheEntry{
+				identity: identity,
+				key:      key,
+				pngBytes: append([]byte(nil), pngBytes...),
 			}
+			elem := s.lru.PushFront(entry)
+			s.byIdentity[identity] = elem
+			s.byKey[key] = elem
+			for s.lru.Len() > s.maxEntries {
+				oldest := s.lru.Back()
+				if oldest == nil {
+					break
+				}
+				s.lru.Remove(oldest)
+				evicted := oldest.Value.(*iconCacheEntry)
+				delete(s.byIdentity, evicted.identity)
+				delete(s.byKey, evicted.key)
+			}
+			resolved = fileIconAsset(key)
 		}
 	}
+	flight.asset = resolved
+	close(flight.done)
 	s.mu.Unlock()
-	return fileIconAsset(key)
+	return resolved
+}
+
+func (s *FileIconStore) pruneNegativeLocked() {
+	now := s.now()
+	for id, ts := range s.failedAt {
+		if now.Sub(ts) >= s.negativeTTL {
+			delete(s.failedAt, id)
+		}
+	}
 }
 
 func (s *FileIconStore) AssetHandler(next http.Handler) http.Handler {
@@ -97,9 +163,13 @@ func (s *FileIconStore) AssetHandler(next http.Handler) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		s.mu.RLock()
-		asset := append([]byte(nil), s.assets[key]...)
-		s.mu.RUnlock()
+		s.mu.Lock()
+		var asset []byte
+		if elem, ok := s.byKey[key]; ok {
+			// pngBytes is immutable once inserted; no defensive copy needed.
+			asset = elem.Value.(*iconCacheEntry).pngBytes
+		}
+		s.mu.Unlock()
 		if len(asset) == 0 {
 			http.NotFound(w, r)
 			return

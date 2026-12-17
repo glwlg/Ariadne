@@ -3,6 +3,7 @@
 package nativecapture
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -124,6 +125,9 @@ type Manager struct {
 	closed             bool
 	miniRestartAttempt int
 	miniNextRestart    time.Time
+	miniPipeMu         sync.Mutex
+	miniConn           net.Conn
+	miniReader         *bufio.Reader
 	nowFn              func() time.Time
 	startFn            func() error
 }
@@ -219,6 +223,7 @@ func (m *Manager) Stop() error {
 	job := m.job
 	m.job = 0
 	m.mu.Unlock()
+	m.closeMiniPipe()
 	if actionListener != nil {
 		_ = actionListener.Close()
 	}

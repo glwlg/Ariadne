@@ -139,10 +139,11 @@ func writeLineFileIndex(path string, source *compactFileIndex, policies ...FileS
 		return nil, err
 	}
 	writer := bufio.NewWriterSize(file, 1024*1024)
+	dirCache := make(map[dirRefKey]string, len(source.nodes)/8+64)
 	count := 0
 	writeErr := error(nil)
 	for _, node := range source.nodes {
-		raw := rawResult{Name: source.nodeName(node), Path: source.resolvePath(node), IsDirectory: node.isDirectory}
+		raw := rawResult{Name: source.nodeName(node), Path: source.resolvePathWithCache(node, dirCache), IsDirectory: node.isDirectory}
 		cleaned, ok := normalizeLineFileRawResult(raw)
 		if !ok {
 			continue
@@ -353,12 +354,23 @@ func lineFileIndexLineVolume(line []byte) (string, bool) {
 		return "", false
 	}
 	secondTab += firstTab + 1
-	path := string(line[secondTab+1:])
-	volume := strings.ToUpper(filepath.VolumeName(path))
-	if volume == "" {
-		return "", true
+	pathBytes := line[secondTab+1:]
+	if len(pathBytes) >= 2 && pathBytes[1] == ':' {
+		drive := pathBytes[0]
+		if drive >= 'a' && drive <= 'z' {
+			drive -= 'a' - 'A'
+		}
+		if drive >= 'A' && drive <= 'Z' {
+			return string([]byte{drive, ':', '\\'}), true
+		}
 	}
-	return volume + `\`, true
+	if len(pathBytes) >= 4 && pathBytes[0] == '\\' && pathBytes[1] == '\\' {
+		volume := strings.ToUpper(filepath.VolumeName(string(pathBytes)))
+		if volume != "" {
+			return volume + `\`, true
+		}
+	}
+	return "", true
 }
 
 func (idx *lineFileIndex) Search(query string, limit int) []rawResult {
@@ -449,9 +461,8 @@ type lineCandidateSet struct {
 	pathLike        bool
 	maxCandidates   int
 	seen            map[string]bool
-	candidates      []scoredRawResult
-	worstIndex      int
-	worstScore      float64
+	// 4 discrete score tiers from fileScoreLowerBytes: 0=exact(95), 1=prefix(88), 2=contains(72), 3=other(30)
+	buckets [4][]scoredRawResult
 }
 
 func scanLineFileIndexContext(ctx context.Context, reader io.Reader, matchQuery []byte, normalizedBytes []byte, pathLike bool, maxCandidates int) []scoredRawResult {
@@ -472,7 +483,6 @@ func scanLineFileIndexContext(ctx context.Context, reader io.Reader, matchQuery 
 		pathLike:        pathLike,
 		maxCandidates:   maxCandidates,
 		seen:            map[string]bool{},
-		candidates:      make([]scoredRawResult, 0, maxCandidates),
 	}
 	lines := 0
 	for {
@@ -485,7 +495,9 @@ func scanLineFileIndexContext(ctx context.Context, reader io.Reader, matchQuery 
 		lines++
 		if len(line) > 0 {
 			line = bytes.TrimRight(line, "\r\n")
-			tracker.add(line)
+			if tracker.add(line) {
+				break
+			}
 		}
 		if err == nil {
 			continue
@@ -499,88 +511,89 @@ func scanLineFileIndexContext(ctx context.Context, reader io.Reader, matchQuery 
 	if ctx.Err() != nil {
 		return nil
 	}
-	return tracker.candidates
+	return tracker.collect()
 }
 
-func (s *lineCandidateSet) add(line []byte) {
+func (s *lineCandidateSet) add(line []byte) bool {
 	firstTab := bytes.IndexByte(line, '\t')
 	if firstTab <= 0 || firstTab+3 >= len(line) {
-		return
+		return false
 	}
 	secondTab := bytes.IndexByte(line[firstTab+1:], '\t')
 	if secondTab <= 0 {
-		return
+		return false
 	}
 	secondTab += firstTab + 1
 	lowerNameBytes := line[:firstTab]
 	isDirectory := len(line[firstTab+1:secondTab]) > 0 && line[firstTab+1] == '1'
 	pathBytes := line[secondTab+1:]
 	if len(pathBytes) == 0 {
-		return
+		return false
 	}
 	if s.pathLike {
 		if s.normalizedASCII {
 			if !containsASCIIFoldBytes(pathBytes, s.normalizedBytes) {
-				return
+				return false
 			}
 		} else if !bytes.Contains(bytes.ToLower(pathBytes), s.normalizedBytes) {
-			return
+			return false
 		}
 	} else if !bytes.Contains(lowerNameBytes, s.matchQuery) {
-		return
+		return false
 	}
-	score := fileScoreLowerBytes(lowerNameBytes, s.matchQuery)
-	if len(s.candidates) >= s.maxCandidates && score <= s.worstScore {
-		return
+	score, tier := fileScoreTierLowerBytes(lowerNameBytes, s.matchQuery)
+	higherCount := 0
+	for t := 0; t <= tier; t++ {
+		higherCount += len(s.buckets[t])
+	}
+	if higherCount >= s.maxCandidates {
+		return len(s.buckets[0]) >= s.maxCandidates
 	}
 	path := string(pathBytes)
 	key := strings.ToLower(path)
 	if s.seen[key] {
-		return
+		return false
 	}
 	s.seen[key] = true
 	raw := rawResult{Name: filepath.Base(path), Path: path, IsDirectory: isDirectory}
-	item := scoredRawResult{raw: raw, score: score}
-	if len(s.candidates) < s.maxCandidates {
-		s.candidates = append(s.candidates, item)
-		if len(s.candidates) == s.maxCandidates {
-			s.recomputeWorst()
-		}
-		return
-	}
-	s.candidates[s.worstIndex] = item
-	s.recomputeWorst()
+	s.buckets[tier] = append(s.buckets[tier], scoredRawResult{raw: raw, score: score})
+	return len(s.buckets[0]) >= s.maxCandidates
 }
 
-func (s *lineCandidateSet) recomputeWorst() {
-	if len(s.candidates) == 0 {
-		s.worstIndex = 0
-		s.worstScore = 0
-		return
+func (s *lineCandidateSet) collect() []scoredRawResult {
+	total := len(s.buckets[0]) + len(s.buckets[1]) + len(s.buckets[2]) + len(s.buckets[3])
+	if total == 0 {
+		return nil
 	}
-	worstIndex := 0
-	worstScore := s.candidates[0].score
-	for index := 1; index < len(s.candidates); index++ {
-		if s.candidates[index].score < worstScore {
-			worstIndex = index
-			worstScore = s.candidates[index].score
+	if total > s.maxCandidates {
+		total = s.maxCandidates
+	}
+	out := make([]scoredRawResult, 0, total)
+	for t := 0; t < len(s.buckets); t++ {
+		remaining := s.maxCandidates - len(out)
+		if remaining <= 0 {
+			break
 		}
+		b := s.buckets[t]
+		if len(b) > remaining {
+			b = b[:remaining]
+		}
+		out = append(out, b...)
 	}
-	s.worstIndex = worstIndex
-	s.worstScore = worstScore
+	return out
 }
 
-func fileScoreLowerBytes(name []byte, query []byte) float64 {
+func fileScoreTierLowerBytes(name []byte, query []byte) (float64, int) {
 	if bytes.Equal(name, query) {
-		return 95
+		return 95, 0
 	}
 	if bytes.HasPrefix(name, query) {
-		return 88
+		return 88, 1
 	}
 	if bytes.Contains(name, query) {
-		return 72
+		return 72, 2
 	}
-	return 30
+	return 30, 3
 }
 
 func isASCIIBytes(value []byte) bool {

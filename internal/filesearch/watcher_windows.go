@@ -51,7 +51,7 @@ func (b *usnIndexBuilder) WatchChangeBatches(ctx context.Context, volumes []stri
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := watchVolumeChanges(ctx, root, func(entries []rawResult) {
+			if err := watchVolumeChangesFiltered(ctx, root, b.excludesPath, func(entries []rawResult) {
 				if len(entries) == 0 {
 					return
 				}
@@ -164,6 +164,10 @@ func normalizeWatchVolumes(volumes []string) []string {
 }
 
 func watchVolumeChanges(ctx context.Context, root string, emitBatch func([]rawResult)) error {
+	return watchVolumeChangesFiltered(ctx, root, nil, emitBatch)
+}
+
+func watchVolumeChangesFiltered(ctx context.Context, root string, excludes func(string) bool, emitBatch func([]rawResult)) error {
 	handle, err := openWatchDirectory(root)
 	if err != nil {
 		return err
@@ -199,7 +203,7 @@ func watchVolumeChanges(ctx context.Context, root string, emitBatch func([]rawRe
 		if returned == 0 {
 			continue
 		}
-		if entries := parseWindowsNotifyBuffer(root, buffer[:returned]); len(entries) > 0 {
+		if entries := parseWindowsNotifyBufferFiltered(root, buffer[:returned], excludes); len(entries) > 0 {
 			emitBatch(entries)
 		}
 	}
@@ -226,6 +230,10 @@ func openWatchDirectory(root string) (windows.Handle, error) {
 }
 
 func parseWindowsNotifyBuffer(root string, buffer []byte) []rawResult {
+	return parseWindowsNotifyBufferFiltered(root, buffer, nil)
+}
+
+func parseWindowsNotifyBufferFiltered(root string, buffer []byte, excludes func(string) bool) []rawResult {
 	results := []rawResult{}
 	for offset := 0; offset+windowsFileNotifyHeaderSize <= len(buffer); {
 		nextOffset := int(uint32(buffer[offset]) | uint32(buffer[offset+1])<<8 | uint32(buffer[offset+2])<<16 | uint32(buffer[offset+3])<<24)
@@ -235,7 +243,15 @@ func parseWindowsNotifyBuffer(root string, buffer []byte) []rawResult {
 		nameEnd := nameStart + nameLength
 		if nameLength > 0 && nameEnd <= len(buffer) && shouldIndexWindowsNotifyAction(action) {
 			name := utf16BytesToString(buffer[nameStart:nameEnd])
-			if raw, ok := rawResultForChangedPath(filepath.Join(root, name)); ok {
+			fullPath := filepath.Clean(filepath.Join(root, name))
+			if excludes != nil && excludes(fullPath) {
+				if nextOffset == 0 {
+					break
+				}
+				offset += nextOffset
+				continue
+			}
+			if raw, ok := rawResultForChangedPath(fullPath); ok {
 				results = append(results, raw)
 			}
 		}

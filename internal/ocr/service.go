@@ -94,10 +94,11 @@ type AIOCRPolicy struct {
 }
 
 type AIOCRJob struct {
-	Provider  string
-	BaseURL   string
-	Model     string
-	ImagePath string
+	Provider    string
+	BaseURL     string
+	Model       string
+	ImagePath   string
+	NeedRegions bool
 }
 
 type AIResult struct {
@@ -112,16 +113,20 @@ type AIClient interface {
 }
 
 type Service struct {
-	mu        sync.RWMutex
-	captures  CaptureProvider
-	clipboard ClipboardProvider
-	runner    bridgeRunner
-	aiClient  AIClient
-	aiPolicy  AIOCRPolicy
-	last      Result
-	status    Status
-	now       func() time.Time
-	timeout   time.Duration
+	mu               sync.RWMutex
+	captures         CaptureProvider
+	clipboard        ClipboardProvider
+	runner           bridgeRunner
+	aiClient         AIClient
+	aiPolicy         AIOCRPolicy
+	last             Result
+	status           Status
+	now              func() time.Time
+	timeout          time.Duration
+	detectMu         sync.Mutex
+	detectCacheKey   string
+	detectCacheAt    time.Time
+	detectCacheValue Status
 }
 
 func NewService(captures CaptureProvider, clipboard ClipboardProvider) *Service {
@@ -151,20 +156,28 @@ func (s *Service) ApplyAIOCRPolicy(policy AIOCRPolicy) {
 }
 
 func (s *Service) Status() Status {
-	status := s.detectStatus()
 	s.mu.RLock()
-	if s.aiOCRConfiguredLocked() {
-		status.Available = true
-		status.Provider = firstNonEmpty(s.aiPolicy.Provider, "openai-compatible") + ":" + s.aiPolicy.Model
-		status.Mode = "vision_model+rapidocr_fallback"
-	}
-	if s.status.LastError != "" {
-		status.LastError = s.status.LastError
-	}
-	if s.status.LastRunAt != 0 {
-		status.LastRunAt = s.status.LastRunAt
-	}
+	aiConfigured := s.aiOCRConfiguredLocked()
+	policy := s.aiPolicy
+	lastErr := s.status.LastError
+	lastRunAt := s.status.LastRunAt
 	s.mu.RUnlock()
+	if aiConfigured {
+		return Status{
+			Available: true,
+			Provider:  firstNonEmpty(policy.Provider, "openai-compatible") + ":" + policy.Model,
+			Mode:      "vision_model+rapidocr_fallback",
+			LastError: lastErr,
+			LastRunAt: lastRunAt,
+		}
+	}
+	status := s.detectStatus()
+	if lastErr != "" {
+		status.LastError = lastErr
+	}
+	if lastRunAt != 0 {
+		status.LastRunAt = lastRunAt
+	}
 	return status
 }
 
@@ -306,15 +319,31 @@ func (s *Service) RecognizeImagePath(path string) Result {
 }
 
 func (s *Service) RecognizeImageRegions(path string) Result {
-	// Redaction needs pixel coordinates; the vision model returns plain text.
-	return s.record(s.recognizeImageWithPolicy(path, "image_regions", AIOCRPolicy{}))
+	policy := s.defaultPolicy()
+	if aiOCRPolicySupportsRegions(policy) {
+		return s.record(s.recognizeImageWithOptions(path, "image_regions", policy, true))
+	}
+	// Generic vision models return plain text; keep local OCR for coordinate redaction.
+	return s.record(s.recognizeImageWithOptions(path, "image_regions", AIOCRPolicy{}, false))
+}
+
+func aiOCRPolicySupportsRegions(policy AIOCRPolicy) bool {
+	if !aiOCRPolicyReady(policy) {
+		return false
+	}
+	model := strings.ToLower(strings.TrimSpace(policy.Model))
+	return strings.Contains(model, "paddle") || strings.Contains(model, "ppocr")
 }
 
 func (s *Service) recognizeImage(path string, source string) Result {
-	return s.recognizeImageWithPolicy(path, source, s.defaultPolicy())
+	return s.recognizeImageWithOptions(path, source, s.defaultPolicy(), false)
 }
 
 func (s *Service) recognizeImageWithPolicy(path string, source string, policy AIOCRPolicy) Result {
+	return s.recognizeImageWithOptions(path, source, policy, false)
+}
+
+func (s *Service) recognizeImageWithOptions(path string, source string, policy AIOCRPolicy, needRegions bool) Result {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return Result{OK: false, Source: source, Error: "缺少图片路径"}
@@ -328,7 +357,7 @@ func (s *Service) recognizeImageWithPolicy(path string, source string, policy AI
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	output, status := s.runConfiguredOCR(ctx, path, policy)
+	output, status := s.runConfiguredOCR(ctx, path, policy, needRegions)
 	result := Result{
 		OK:           output.OK,
 		Text:         strings.TrimSpace(output.Text),
@@ -360,7 +389,7 @@ func (s *Service) recognizeImageWithPolicy(path string, source string, policy AI
 	return result
 }
 
-func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy AIOCRPolicy) (bridgeOutput, Status) {
+func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy AIOCRPolicy, needRegions bool) (bridgeOutput, Status) {
 	s.mu.RLock()
 	client := s.aiClient
 	runner := s.runner
@@ -374,12 +403,14 @@ func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy
 
 	started := time.Now()
 	result, err := client.RecognizeImageOCR(ctx, AIOCRJob{
-		Provider:  policy.Provider,
-		BaseURL:   policy.BaseURL,
-		Model:     policy.Model,
-		ImagePath: imagePath,
+		Provider:    policy.Provider,
+		BaseURL:     policy.BaseURL,
+		Model:       policy.Model,
+		ImagePath:   imagePath,
+		NeedRegions: needRegions,
 	})
-	if err == nil && strings.TrimSpace(result.Text) != "" {
+	lines := cleanLines(result.Lines)
+	if err == nil && strings.TrimSpace(result.Text) != "" && (!needRegions || linesHaveGeometry(lines)) {
 		elapsed := result.ElapsedMs
 		if elapsed <= 0 {
 			elapsed = int(time.Since(started) / time.Millisecond)
@@ -388,7 +419,7 @@ func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy
 				OK:        true,
 				Provider:  firstNonEmpty(result.Provider, policy.Provider+":"+policy.Model),
 				Text:      strings.TrimSpace(result.Text),
-				Lines:     cleanLines(result.Lines),
+				Lines:     lines,
 				ElapsedMs: elapsed,
 			}, Status{
 				Available: true,
@@ -400,6 +431,8 @@ func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy
 	aiError := "大模型 OCR 返回空内容"
 	if err != nil {
 		aiError = err.Error()
+	} else if needRegions && !linesHaveGeometry(lines) {
+		aiError = "大模型 OCR 未返回文字坐标"
 	}
 	output, status := runner(ctx, imagePath)
 	if !output.OK {
@@ -408,6 +441,15 @@ func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy
 		status.LastError = output.Error
 	}
 	return output, status
+}
+
+func linesHaveGeometry(lines []Line) bool {
+	for _, line := range lines {
+		if line.Rect.Width > 0 && line.Rect.Height > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) defaultPolicy() AIOCRPolicy {
@@ -502,6 +544,27 @@ func aiOCRPolicyReady(policy AIOCRPolicy) bool {
 }
 
 func (s *Service) detectStatus() Status {
+	cacheKey := os.Getenv("FANCUN_OCR_PYTHON") + "|" + os.Getenv("FANCUN_OCR_ALLOW_DEV_FALLBACK") + "|" + os.Getenv("LOCALAPPDATA")
+	now := s.now()
+	s.detectMu.Lock()
+	if s.detectCacheKey == cacheKey && !s.detectCacheAt.IsZero() && now.Sub(s.detectCacheAt) < 15*time.Second {
+		cached := s.detectCacheValue
+		s.detectMu.Unlock()
+		return cached
+	}
+	s.detectMu.Unlock()
+
+	status := detectStatusUncached()
+
+	s.detectMu.Lock()
+	s.detectCacheKey = cacheKey
+	s.detectCacheAt = now
+	s.detectCacheValue = status
+	s.detectMu.Unlock()
+	return status
+}
+
+func detectStatusUncached() Status {
 	status := Status{Provider: localOCRProvider, Mode: "python"}
 	if env := strings.TrimSpace(os.Getenv("FANCUN_OCR_PYTHON")); env != "" {
 		status.PythonPath = env
@@ -557,7 +620,17 @@ func (s *Service) record(result Result) Result {
 	return result
 }
 
+var (
+	bridgeWriteMu   sync.Mutex
+	bridgeWritePath string
+)
+
 func writeBridgeFile() (string, error) {
+	bridgeWriteMu.Lock()
+	defer bridgeWriteMu.Unlock()
+	if bridgeWritePath != "" && fileExists(bridgeWritePath) {
+		return bridgeWritePath, nil
+	}
 	raw, err := bridgeFS.ReadFile("rapidocr_bridge.py")
 	if err != nil {
 		return "", err
@@ -566,11 +639,13 @@ func writeBridgeFile() (string, error) {
 	name := "fancun-rapidocr-" + hex.EncodeToString(sum[:6]) + ".py"
 	path := filepath.Join(os.TempDir(), name)
 	if existing, err := os.ReadFile(path); err == nil && string(existing) == string(raw) {
+		bridgeWritePath = path
 		return path, nil
 	}
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		return "", err
 	}
+	bridgeWritePath = path
 	return path, nil
 }
 

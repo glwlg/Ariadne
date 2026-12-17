@@ -5,10 +5,12 @@ package networkmonitor
 import (
 	"errors"
 	"fmt"
-	"net"
+	"net/netip"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -38,8 +40,23 @@ type mibTCPRowOwnerPID struct {
 }
 
 func readProcessCounters() ([]processCounter, error) {
-	traffic, trafficErr := readPrivilegedTraffic()
-	rows, rowsErr := establishedTCPRows()
+	var (
+		traffic    privilegedTrafficSnapshot
+		trafficErr error
+		rows       []mibTCPRowOwnerPID
+		rowsErr    error
+		wg         sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		traffic, trafficErr = readPrivilegedTraffic()
+	}()
+	go func() {
+		defer wg.Done()
+		rows, rowsErr = establishedTCPRows()
+	}()
+	wg.Wait()
 	byPID := make(map[uint32]*processCounter, len(traffic.Processes))
 	activePIDs := make(map[uint32]struct{}, len(traffic.Processes)+len(rows))
 	ensure := func(pid uint32) *processCounter {
@@ -60,8 +77,8 @@ func readProcessCounters() ([]processCounter, error) {
 	for _, row := range rows {
 		counter := ensure(row.PID)
 		counter.connections = append(counter.connections, ProcessConnection{
-			LocalAddress:  net.JoinHostPort(ipv4String(row.LocalAddr), fmt.Sprintf("%d", networkPort(row.LocalPort))),
-			RemoteAddress: net.JoinHostPort(ipv4String(row.RemoteAddr), fmt.Sprintf("%d", networkPort(row.RemotePort))),
+			LocalAddress:  ipv4HostPort(row.LocalAddr, networkPort(row.LocalPort)),
+			RemoteAddress: ipv4HostPort(row.RemoteAddr, networkPort(row.RemotePort)),
 		})
 	}
 	defaultProcessIdentityCache.evictExcept(activePIDs)
@@ -147,7 +164,11 @@ func processNamePath(pid uint32) [2]string {
 }
 
 func ipv4String(value uint32) string {
-	return net.IPv4(byte(value), byte(value>>8), byte(value>>16), byte(value>>24)).String()
+	return netip.AddrFrom4([4]byte{byte(value), byte(value >> 8), byte(value >> 16), byte(value >> 24)}).String()
+}
+
+func ipv4HostPort(value uint32, port uint16) string {
+	return ipv4String(value) + ":" + strconv.Itoa(int(port))
 }
 
 func networkPort(value uint32) uint16 {

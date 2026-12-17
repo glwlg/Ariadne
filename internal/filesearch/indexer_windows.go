@@ -26,6 +26,7 @@ var errFileIndexRequiresAdmin = errors.New("文件索引需要管理员权限")
 type usnIndexBuilder struct {
 	mu        sync.RWMutex
 	policy    FileSearchPolicy
+	filter    fileSearchFilter
 	indexPath string
 	readPaths []string
 }
@@ -47,8 +48,10 @@ type mftEnumDataV0 struct {
 }
 
 func newDefaultIndexBuilder() indexBuilder {
+	policy := DefaultFileSearchPolicy()
 	return &usnIndexBuilder{
-		policy:    DefaultFileSearchPolicy(),
+		policy:    policy,
+		filter:    newFileSearchFilter(policy),
 		indexPath: defaultLineIndexPath(),
 		readPaths: defaultReadLineIndexPaths(),
 	}
@@ -56,17 +59,29 @@ func newDefaultIndexBuilder() indexBuilder {
 
 func newSharedIndexBuilder() indexBuilder {
 	path := sharedLineIndexPath()
+	policy := DefaultFileSearchPolicy()
 	return &usnIndexBuilder{
-		policy:    DefaultFileSearchPolicy(),
+		policy:    policy,
+		filter:    newFileSearchFilter(policy),
 		indexPath: path,
 		readPaths: []string{path},
 	}
 }
 
 func (b *usnIndexBuilder) ApplyPolicy(policy FileSearchPolicy) {
+	normalized := NormalizeFileSearchPolicy(policy)
+	filter := newFileSearchFilter(normalized)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.policy = NormalizeFileSearchPolicy(policy)
+	b.policy = normalized
+	b.filter = filter
+}
+
+func (b *usnIndexBuilder) excludesPath(path string) bool {
+	b.mu.RLock()
+	filter := b.filter
+	b.mu.RUnlock()
+	return filter.Excludes(path)
 }
 
 func (b *usnIndexBuilder) policySnapshot() FileSearchPolicy {

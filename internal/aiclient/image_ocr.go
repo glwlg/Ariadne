@@ -16,7 +16,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fancun/internal/ocr"
@@ -27,6 +30,10 @@ type OpenAICompatibleImageOCR struct {
 	HTTPClient    *http.Client
 	APIKeyEnv     []string
 	SecretTargets []string
+
+	credMu      sync.Mutex
+	credCached  string
+	credCachedT time.Time
 }
 
 const ocrUploadMaxSide = 2600
@@ -65,10 +72,26 @@ func (o *OpenAICompatibleImageOCR) RecognizeImageOCR(ctx context.Context, job oc
 		return ocr.AIResult{}, errors.New("未检测到 FANCUN_OCR_API_KEY、FANCUN_AI_API_KEY 或 OPENAI_API_KEY")
 	}
 
-	payload := visionChatCompletionRequest{
-		Model:       model,
-		Temperature: 0,
-		Messages: []visionChatMessage{
+	imageURLPart := visionContentPart{
+		Type: "image_url",
+		ImageURL: &visionImageURL{
+			URL:    "data:" + imagePayload.MimeType + ";base64," + base64.StdEncoding.EncodeToString(imagePayload.Data),
+			Detail: "high",
+		},
+	}
+	var messages []visionChatMessage
+	if job.NeedRegions && isPaddleVLModel(model) {
+		messages = []visionChatMessage{
+			{
+				Role: "user",
+				Content: []visionContentPart{
+					{Type: "text", Text: "Spotting:"},
+					imageURLPart,
+				},
+			},
+		}
+	} else {
+		messages = []visionChatMessage{
 			{
 				Role:    "system",
 				Content: "你是 Fancun 的视觉 OCR 引擎。只识别图片中实际可见的文字，保持原文语言，按阅读顺序输出纯文本；不要解释、不要 Markdown、不要编造不可见内容，密钥和 token 只输出占位符 [REDACTED]。",
@@ -77,16 +100,15 @@ func (o *OpenAICompatibleImageOCR) RecognizeImageOCR(ctx context.Context, job oc
 				Role: "user",
 				Content: []visionContentPart{
 					{Type: "text", Text: "ocr this image"},
-					{
-						Type: "image_url",
-						ImageURL: &visionImageURL{
-							URL:    "data:" + imagePayload.MimeType + ";base64," + base64.StdEncoding.EncodeToString(imagePayload.Data),
-							Detail: "high",
-						},
-					},
+					imageURLPart,
 				},
 			},
-		},
+		}
+	}
+	payload := visionChatCompletionRequest{
+		Model:       model,
+		Temperature: 0,
+		Messages:    messages,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -126,7 +148,7 @@ func (o *OpenAICompatibleImageOCR) RecognizeImageOCR(ctx context.Context, job oc
 	if len(result.Choices) == 0 {
 		return ocr.AIResult{}, errors.New("大模型 OCR provider 未返回 choices")
 	}
-	text, lines := parseImageOCRContent(result.Choices[0].Message.Content)
+	text, lines := parseImageOCRContentWithSize(result.Choices[0].Message.Content, imagePayload.OrigWidth, imagePayload.OrigHeight)
 	if text == "" {
 		return ocr.AIResult{}, errors.New("大模型 OCR provider 返回空内容")
 	}
@@ -213,7 +235,34 @@ func (o *OpenAICompatibleImageOCR) apiKey() string {
 	if len(envs) == 0 {
 		envs = []string{"FANCUN_OCR_API_KEY", "FANCUN_AI_API_KEY", "OPENAI__API_KEY", "OPENAI_API_KEY"}
 	}
-	return apiKeyFromSources(envs, o.SecretTargets)
+	if token := apiKeyFromEnv(envs, true); token != "" {
+		return token
+	}
+	if token := o.cachedCredentialKey(o.SecretTargets); token != "" {
+		return token
+	}
+	return apiKeyFromEnv(envs, false)
+}
+
+func (o *OpenAICompatibleImageOCR) cachedCredentialKey(targets []string) string {
+	if len(targets) == 0 {
+		return ""
+	}
+	o.credMu.Lock()
+	if !o.credCachedT.IsZero() && time.Since(o.credCachedT) < 30*time.Second {
+		cached := o.credCached
+		o.credMu.Unlock()
+		return cached
+	}
+	o.credMu.Unlock()
+
+	token := apiKeyFromCredentialManagerWithReader(targets, securestore.Read)
+
+	o.credMu.Lock()
+	o.credCached = token
+	o.credCachedT = time.Now()
+	o.credMu.Unlock()
+	return token
 }
 
 type credentialReadFunc func(target string) (string, bool, error)
@@ -370,11 +419,13 @@ type ollamaGenerateResponse struct {
 }
 
 type ocrImagePayload struct {
-	Data     []byte
-	MimeType string
-	Width    int
-	Height   int
-	Resized  bool
+	Data       []byte
+	MimeType   string
+	Width      int
+	Height     int
+	OrigWidth  int
+	OrigHeight int
+	Resized    bool
 }
 
 func imageMimeType(path string) string {
@@ -402,12 +453,14 @@ func readOCRImagePayload(imagePath string) (ocrImagePayload, error) {
 		Data:     rawImage,
 		MimeType: imageMimeType(imagePath),
 	}
-	resized, width, height, ok, err := resizeOCRImageForUpload(rawImage, ocrUploadMaxSide)
+	resized, width, height, origW, origH, ok, err := resizeOCRImageForUpload(rawImage, ocrUploadMaxSide)
 	if err != nil {
 		return payload, nil
 	}
 	payload.Width = width
 	payload.Height = height
+	payload.OrigWidth = origW
+	payload.OrigHeight = origH
 	if ok {
 		payload.Data = resized
 		payload.MimeType = "image/png"
@@ -416,24 +469,27 @@ func readOCRImagePayload(imagePath string) (ocrImagePayload, error) {
 	return payload, nil
 }
 
-func resizeOCRImageForUpload(rawImage []byte, maxSide int) ([]byte, int, int, bool, error) {
+func resizeOCRImageForUpload(rawImage []byte, maxSide int) ([]byte, int, int, int, int, bool, error) {
 	if maxSide <= 0 {
 		maxSide = ocrUploadMaxSide
 	}
-	src, _, err := image.Decode(bytes.NewReader(rawImage))
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(rawImage))
 	if err != nil {
-		return nil, 0, 0, false, err
+		return nil, 0, 0, 0, 0, false, err
 	}
-	bounds := src.Bounds()
-	width := bounds.Dx()
-	height := bounds.Dy()
+	width := cfg.Width
+	height := cfg.Height
 	if width <= 0 || height <= 0 {
-		return nil, 0, 0, false, fmt.Errorf("OCR 图片尺寸无效")
+		return nil, 0, 0, 0, 0, false, fmt.Errorf("OCR 图片尺寸无效")
 	}
 	if width <= maxSide && height <= maxSide {
-		return nil, width, height, false, nil
+		return nil, width, height, width, height, false, nil
 	}
-
+	src, _, err := image.Decode(bytes.NewReader(rawImage))
+	if err != nil {
+		return nil, 0, 0, 0, 0, false, err
+	}
+	bounds := src.Bounds()
 	scale := float64(maxSide) / float64(max(width, height))
 	resizedWidth := max(1, int(math.Round(float64(width)*scale)))
 	resizedHeight := max(1, int(math.Round(float64(height)*scale)))
@@ -448,9 +504,9 @@ func resizeOCRImageForUpload(rawImage []byte, maxSide int) ([]byte, int, int, bo
 
 	var out bytes.Buffer
 	if err := png.Encode(&out, dst); err != nil {
-		return nil, width, height, false, err
+		return nil, width, height, width, height, false, err
 	}
-	return out.Bytes(), resizedWidth, resizedHeight, true, nil
+	return out.Bytes(), resizedWidth, resizedHeight, width, height, true, nil
 }
 
 func openAIChatCompletionsEndpoint(baseURL string) string {
@@ -505,10 +561,26 @@ func textToOCRLines(text string) []ocr.Line {
 	return lines
 }
 
+var paddleLocTokenPattern = regexp.MustCompile(`<\|LOC_(\d+)\|>`)
+
+func isPaddleVLModel(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return strings.Contains(lower, "paddle") || strings.Contains(lower, "ppocr")
+}
+
 func parseImageOCRContent(content string) (string, []ocr.Line) {
+	return parseImageOCRContentWithSize(content, 0, 0)
+}
+
+func parseImageOCRContentWithSize(content string, origWidth int, origHeight int) (string, []ocr.Line) {
 	content = strings.TrimSpace(content)
 	if content == "" {
 		return "", nil
+	}
+	if strings.Contains(content, "<|LOC_") {
+		if text, lines, ok := parsePaddleSpottingContent(content, origWidth, origHeight); ok {
+			return text, lines
+		}
 	}
 	var payload map[string]any
 	if err := json.Unmarshal([]byte(content), &payload); err != nil {
@@ -530,6 +602,64 @@ func parseImageOCRContent(content string) (string, []ocr.Line) {
 		lines = textToOCRLines(text)
 	}
 	return text, lines
+}
+
+func parsePaddleSpottingContent(content string, origWidth int, origHeight int) (string, []ocr.Line, bool) {
+	rawLines := strings.Split(content, "\n")
+	lines := make([]ocr.Line, 0, len(rawLines))
+	textParts := make([]string, 0, len(rawLines))
+	for _, rawLine := range rawLines {
+		rawLine = strings.TrimSpace(rawLine)
+		if rawLine == "" {
+			continue
+		}
+		matches := paddleLocTokenPattern.FindAllStringSubmatch(rawLine, -1)
+		cleaned := strings.TrimSpace(paddleLocTokenPattern.ReplaceAllString(rawLine, ""))
+		if cleaned == "" {
+			continue
+		}
+		line := ocr.Line{Text: cleaned, Confidence: 1}
+		if len(matches) >= 4 && len(matches)%2 == 0 && origWidth > 0 && origHeight > 0 {
+			minX, minY := 1000, 1000
+			maxX, maxY := 0, 0
+			valid := true
+			for i := 0; i < len(matches); i += 2 {
+				xv, err1 := strconv.Atoi(matches[i][1])
+				yv, err2 := strconv.Atoi(matches[i+1][1])
+				if err1 != nil || err2 != nil {
+					valid = false
+					break
+				}
+				if xv < minX {
+					minX = xv
+				}
+				if xv > maxX {
+					maxX = xv
+				}
+				if yv < minY {
+					minY = yv
+				}
+				if yv > maxY {
+					maxY = yv
+				}
+			}
+			if valid && maxX > minX && maxY > minY {
+				x1 := int(math.Round(float64(minX) * float64(origWidth) / 1000.0))
+				y1 := int(math.Round(float64(minY) * float64(origHeight) / 1000.0))
+				x2 := int(math.Round(float64(maxX) * float64(origWidth) / 1000.0))
+				y2 := int(math.Round(float64(maxY) * float64(origHeight) / 1000.0))
+				if x2 > x1 && y2 > y1 {
+					line.Rect = ocr.Rect{X: x1, Y: y1, Width: x2 - x1, Height: y2 - y1}
+				}
+			}
+		}
+		lines = append(lines, line)
+		textParts = append(textParts, cleaned)
+	}
+	if len(lines) == 0 {
+		return "", nil, false
+	}
+	return strings.Join(textParts, "\n"), lines, true
 }
 
 func extractStructuredOCRLines(payload map[string]any) []ocr.Line {

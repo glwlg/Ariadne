@@ -25,12 +25,15 @@ type trafficAccumulator struct {
 	mu       sync.Mutex
 	totals   map[uint32]trafficBytes
 	lastSeen map[uint32]time.Time
+	clockNow time.Time
+	tick     uint32
 }
 
 func newTrafficAccumulator() *trafficAccumulator {
 	return &trafficAccumulator{
 		totals:   make(map[uint32]trafficBytes),
 		lastSeen: make(map[uint32]time.Time),
+		clockNow: time.Now(),
 	}
 }
 
@@ -40,7 +43,6 @@ func (a *trafficAccumulator) record(eventID uint16, pid uint32, size uint64) {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	total := a.totals[pid]
 	if direction > 0 {
 		total.sent += size
@@ -48,7 +50,12 @@ func (a *trafficAccumulator) record(eventID uint16, pid uint32, size uint64) {
 		total.received += size
 	}
 	a.totals[pid] = total
-	a.lastSeen[pid] = time.Now()
+	a.tick++
+	if a.tick&63 == 0 || a.clockNow.IsZero() {
+		a.clockNow = time.Now()
+	}
+	a.lastSeen[pid] = a.clockNow
+	a.mu.Unlock()
 }
 
 func (a *trafficAccumulator) snapshot(now time.Time) privilegedTrafficSnapshot {

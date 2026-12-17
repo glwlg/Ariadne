@@ -14,11 +14,18 @@ type FileSearchPolicy struct {
 	ExcludeExtensions []string `json:"excludeExtensions"`
 }
 
+var envPercentPattern = regexp.MustCompile(`%([^%]+)%`)
+
 type fileSearchFilter struct {
 	folders           []string
+	folderPrefixes    []string
 	patterns          []*regexp.Regexp
 	includeExtensions []string
 	excludeExtensions []string
+	includeExtSet     map[string]struct{}
+	excludeExtSet     map[string]struct{}
+	includeMultiDot   []string
+	excludeMultiDot   []string
 	errors            []string
 }
 
@@ -43,9 +50,11 @@ func NormalizeFileSearchPolicy(policy FileSearchPolicy) FileSearchPolicy {
 func newFileSearchFilter(policy FileSearchPolicy) fileSearchFilter {
 	policy = NormalizeFileSearchPolicy(policy)
 	filter := fileSearchFilter{
-		folders: make([]string, 0, len(policy.ExcludeFolders)),
+		folders:        make([]string, 0, len(policy.ExcludeFolders)),
+		folderPrefixes: make([]string, 0, len(policy.ExcludeFolders)),
 	}
 	seenFolders := map[string]bool{}
+	sep := string(filepath.Separator)
 	for _, folder := range policy.ExcludeFolders {
 		cleaned := filepath.Clean(expandPathVariables(strings.TrimSpace(folder)))
 		if cleaned == "" || cleaned == "." {
@@ -57,6 +66,11 @@ func newFileSearchFilter(policy FileSearchPolicy) fileSearchFilter {
 		}
 		seenFolders[key] = true
 		filter.folders = append(filter.folders, key)
+		prefix := key
+		if !strings.HasSuffix(prefix, sep) {
+			prefix += sep
+		}
+		filter.folderPrefixes = append(filter.folderPrefixes, prefix)
 	}
 	for _, pattern := range policy.ExcludePatterns {
 		compiled, err := regexp.Compile(pattern)
@@ -68,12 +82,30 @@ func newFileSearchFilter(policy FileSearchPolicy) fileSearchFilter {
 	}
 	filter.includeExtensions = append(filter.includeExtensions, policy.IncludeExtensions...)
 	filter.excludeExtensions = append(filter.excludeExtensions, policy.ExcludeExtensions...)
+	filter.includeExtSet, filter.includeMultiDot = buildExtensionLookup(policy.IncludeExtensions)
+	filter.excludeExtSet, filter.excludeMultiDot = buildExtensionLookup(policy.ExcludeExtensions)
 	return filter
+}
+
+func buildExtensionLookup(extensions []string) (map[string]struct{}, []string) {
+	if len(extensions) == 0 {
+		return nil, nil
+	}
+	exact := make(map[string]struct{}, len(extensions))
+	var multiDot []string
+	for _, ext := range extensions {
+		if strings.Count(ext, ".") > 1 {
+			multiDot = append(multiDot, ext)
+		} else {
+			exact[ext] = struct{}{}
+		}
+	}
+	return exact, multiDot
 }
 
 func expandPathVariables(value string) string {
 	value = os.ExpandEnv(value)
-	return regexp.MustCompile(`%([^%]+)%`).ReplaceAllStringFunc(value, func(match string) string {
+	return envPercentPattern.ReplaceAllStringFunc(value, func(match string) string {
 		name := strings.Trim(match, "%")
 		if name == "" {
 			return match
@@ -90,16 +122,12 @@ func (filter fileSearchFilter) Excludes(path string) bool {
 	if path == "" || path == "." {
 		return false
 	}
-	if pathHasListedExtension(path, filter.includeExtensions) {
+	if pathMatchesExtensions(path, filter.includeExtSet, filter.includeMultiDot, filter.includeExtensions) {
 		return false
 	}
 	lowerPath := strings.ToLower(path)
-	for _, folder := range filter.folders {
-		prefix := folder
-		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
-			prefix += string(filepath.Separator)
-		}
-		if lowerPath == folder || strings.HasPrefix(lowerPath, prefix) {
+	for i, folder := range filter.folders {
+		if lowerPath == folder || strings.HasPrefix(lowerPath, filter.folderPrefixes[i]) {
 			return true
 		}
 	}
@@ -108,7 +136,7 @@ func (filter fileSearchFilter) Excludes(path string) bool {
 			return true
 		}
 	}
-	if pathHasListedExtension(path, filter.excludeExtensions) {
+	if pathMatchesExtensions(path, filter.excludeExtSet, filter.excludeMultiDot, filter.excludeExtensions) {
 		return true
 	}
 	return false
@@ -298,6 +326,26 @@ func normalizeExtension(value string) string {
 		return ""
 	}
 	return item
+}
+
+func pathMatchesExtensions(path string, extSet map[string]struct{}, multiDot []string, fallback []string) bool {
+	if len(extSet) == 0 && len(multiDot) == 0 {
+		return pathHasListedExtension(path, fallback)
+	}
+	base := strings.ToLower(filepath.Base(path))
+	if len(extSet) > 0 {
+		if ext := filepath.Ext(base); ext != "" && len(base) > len(ext) {
+			if _, ok := extSet[ext]; ok {
+				return true
+			}
+		}
+	}
+	for _, extension := range multiDot {
+		if len(base) > len(extension) && strings.HasSuffix(base, extension) {
+			return true
+		}
+	}
+	return false
 }
 
 func pathHasListedExtension(path string, extensions []string) bool {

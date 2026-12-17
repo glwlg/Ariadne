@@ -290,7 +290,8 @@ func (s *Service) SearchContext(ctx context.Context, query string) []contracts.S
 		return nil
 	}
 	s.setLastError(nil)
-	results := make([]contracts.SearchResult, 0, minInt(len(rawResults), int(defaultMaxResults)))
+	filter := s.currentFilter()
+	selected := make([]rawResult, 0, minInt(len(rawResults), int(defaultMaxResults)))
 	seen := make(map[string]bool, len(rawResults))
 	for _, raw := range rawResults {
 		if ctx.Err() != nil {
@@ -304,17 +305,55 @@ func (s *Service) SearchContext(ctx context.Context, query string) []contracts.S
 		if seen[key] {
 			continue
 		}
-		if s.excludesPath(fullPath) {
+		if filter.Excludes(fullPath) {
 			continue
 		}
 		seen[key] = true
-		result := fileToResult(raw, fileScore(raw, query))
-		if s.fileIcons != nil {
-			result.IconAsset = s.fileIcons.Resolve(fullPath, raw.IsDirectory)
-		}
-		results = append(results, result)
-		if len(results) >= int(defaultMaxResults) {
+		selected = append(selected, raw)
+		if len(selected) >= int(defaultMaxResults) {
 			break
+		}
+	}
+	results := make([]contracts.SearchResult, len(selected))
+	if len(selected) <= 4 {
+		for i, raw := range selected {
+			if ctx.Err() != nil {
+				return nil
+			}
+			result := fileToResult(raw, fileScore(raw, query))
+			if s.fileIcons != nil {
+				result.IconAsset = s.fileIcons.Resolve(strings.TrimSpace(raw.Path), raw.IsDirectory)
+			}
+			results[i] = result
+		}
+	} else {
+		workers := minInt(4, len(selected))
+		jobs := make(chan int, len(selected))
+		for i := range selected {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					raw := selected[i]
+					result := fileToResult(raw, fileScore(raw, query))
+					if s.fileIcons != nil {
+						result.IconAsset = s.fileIcons.Resolve(strings.TrimSpace(raw.Path), raw.IsDirectory)
+					}
+					results[i] = result
+				}
+			}()
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			return nil
 		}
 	}
 	sort.SliceStable(results, func(i, j int) bool {
@@ -627,13 +666,14 @@ func (s *Service) applyChangedPaths(raws []rawResult) {
 	if len(raws) == 0 {
 		return
 	}
+	filter := s.currentFilter()
 	filtered := make([]rawResult, 0, len(raws))
 	for _, raw := range raws {
 		cleaned, ok := normalizeLineFileRawResult(raw)
 		if !ok {
 			continue
 		}
-		if s.excludesPath(cleaned.Path) {
+		if filter.Excludes(cleaned.Path) {
 			continue
 		}
 		filtered = append(filtered, cleaned)
@@ -747,11 +787,15 @@ func (s *Service) statusLocked(query string) FileIndexStatus {
 	return status
 }
 
-func (s *Service) excludesPath(path string) bool {
+func (s *Service) currentFilter() fileSearchFilter {
 	s.mu.Lock()
 	filter := s.filter
 	s.mu.Unlock()
-	return filter.Excludes(path)
+	return filter
+}
+
+func (s *Service) excludesPath(path string) bool {
+	return s.currentFilter().Excludes(path)
 }
 
 func (s *Service) applyPolicyToBuilder(policy FileSearchPolicy) {

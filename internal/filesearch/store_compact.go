@@ -215,54 +215,133 @@ func (idx *compactFileIndex) searchCandidatesContext(ctx context.Context, matchQ
 	if maxCandidates <= 0 {
 		maxCandidates = int(defaultMaxResults)
 	}
-	candidates := make([]compactScoredNode, 0, maxCandidates)
-	worstIndex := 0
-	worstScore := 0.0
+	matchASCII := isASCIIString(matchQuery)
+	normASCII := isASCIIString(normalized)
+	// Buckets ordered best -> worst matching score tiers:
+	// 0: exact+file (102), 1: exact+dir (101) / exact matchQuery (96, 95),
+	// 2: prefix (89, 88), 3: contains (73, 72)
+	var bExact, bPrefix, bContains []compactScoredNode
 	for nodeIndex, node := range idx.nodes {
 		if nodeIndex&4095 == 0 && ctx.Err() != nil {
 			return nil
 		}
 		name := idx.nodeName(node)
-		if !fileNameContains(name, matchQuery) {
+		var matched bool
+		if matchASCII {
+			matched = containsASCIIFold(name, matchQuery)
+		} else {
+			matched = strings.Contains(name, matchQuery)
+		}
+		if !matched {
 			continue
 		}
-		score := fileNameScore(name, matchQuery)
-		if fileNameEqual(name, normalized) {
+		var score float64
+		var tier int
+		if (matchASCII && equalASCIIFold(name, matchQuery)) || (!matchASCII && name == matchQuery) {
+			score = 95
+			tier = 0
+		} else if (matchASCII && hasPrefixASCIIFold(name, matchQuery)) || (!matchASCII && strings.HasPrefix(name, matchQuery)) {
+			score = 88
+			tier = 1
+		} else {
+			score = 72
+			tier = 2
+		}
+		if (normASCII && equalASCIIFold(name, normalized)) || (!normASCII && name == normalized) {
 			score += 6
+			tier = 0
 		}
 		if !node.isDirectory {
 			score += 1
 		}
-		if len(candidates) >= maxCandidates && score <= worstScore {
-			continue
-		}
-		candidate := compactScoredNode{index: nodeIndex, score: score}
-		if len(candidates) < maxCandidates {
-			candidates = append(candidates, candidate)
-			if len(candidates) == maxCandidates {
-				worstIndex, worstScore = findCompactWorst(candidates)
+		cand := compactScoredNode{index: nodeIndex, score: score}
+		switch tier {
+		case 0:
+			if len(bExact) < maxCandidates {
+				bExact = append(bExact, cand)
+				if len(bExact) >= maxCandidates {
+					return bExact
+				}
 			}
-			continue
+		case 1:
+			if len(bExact)+len(bPrefix) < maxCandidates {
+				bPrefix = append(bPrefix, cand)
+			}
+		default:
+			if len(bExact)+len(bPrefix)+len(bContains) < maxCandidates {
+				bContains = append(bContains, cand)
+			}
 		}
-		candidates[worstIndex] = candidate
-		worstIndex, worstScore = findCompactWorst(candidates)
+	}
+	candidates := make([]compactScoredNode, 0, min(maxCandidates, len(bExact)+len(bPrefix)+len(bContains)))
+	for _, bucket := range [][]compactScoredNode{bExact, bPrefix, bContains} {
+		remaining := maxCandidates - len(candidates)
+		if remaining <= 0 {
+			break
+		}
+		if len(bucket) > remaining {
+			bucket = bucket[:remaining]
+		}
+		candidates = append(candidates, bucket...)
 	}
 	return candidates
 }
 
-func findCompactWorst(candidates []compactScoredNode) (int, float64) {
-	if len(candidates) == 0 {
-		return 0, 0
+type dirRefKey struct {
+	volume uint16
+	ref    uint64
+}
+
+func (idx *compactFileIndex) resolvePathWithCache(node compactFileNode, dirCache map[dirRefKey]string) string {
+	if idx == nil || int(node.volume) >= len(idx.volumes) || node.nameLength == 0 {
+		return ""
 	}
-	worstIndex := 0
-	worstScore := candidates[0].score
-	for index := 1; index < len(candidates); index++ {
-		if candidates[index].score < worstScore {
-			worstIndex = index
-			worstScore = candidates[index].score
+	name := idx.nodeName(node)
+	if node.parent == 0 || node.parent == node.ref {
+		p := filepath.Join(idx.volumes[node.volume], name)
+		if node.isDirectory && dirCache != nil {
+			dirCache[dirRefKey{volume: node.volume, ref: node.ref}] = p
+		}
+		return p
+	}
+	parentDir := idx.resolveDirRef(node.volume, node.parent, dirCache, 0)
+	full := filepath.Join(parentDir, name)
+	if node.isDirectory && dirCache != nil {
+		dirCache[dirRefKey{volume: node.volume, ref: node.ref}] = full
+	}
+	return full
+}
+
+func (idx *compactFileIndex) resolveDirRef(volume uint16, ref uint64, dirCache map[dirRefKey]string, depth int) string {
+	if depth >= 256 || ref == 0 {
+		return idx.volumes[volume]
+	}
+	key := dirRefKey{volume: volume, ref: ref}
+	if dirCache != nil {
+		if cached, ok := dirCache[key]; ok {
+			return cached
 		}
 	}
-	return worstIndex, worstScore
+	parentIndex, ok := idx.nodeIndexByRef(volume, ref)
+	if !ok {
+		return idx.volumes[volume]
+	}
+	parentNode := idx.nodes[parentIndex]
+	parentName := idx.nodeName(parentNode)
+	var base string
+	if parentNode.parent == ref || parentNode.parent == 0 {
+		base = idx.volumes[volume]
+	} else {
+		base = idx.resolveDirRef(volume, parentNode.parent, dirCache, depth+1)
+	}
+	resolved := base
+	if parentName != "" && parentName != "." {
+		resolved = filepath.Join(base, parentName)
+	}
+	if dirCache != nil {
+		dirCache[key] = resolved
+	}
+	return resolved
 }
 
 func (idx *compactFileIndex) resolvePath(node compactFileNode) string {

@@ -46,6 +46,7 @@ func (s *Service) ConfigureGit(collectionID string, repoPath string, remote stri
 	if err := ensureGitRepository(absolutePath, strings.TrimSpace(remote)); err != nil {
 		return GitStatus{OK: false, Message: "Git 仓库初始化失败", Path: absolutePath, Error: err.Error()}
 	}
+	branch := currentGitBranch(absolutePath)
 
 	s.mu.Lock()
 	s.ensureActiveLocked()
@@ -57,7 +58,7 @@ func (s *Service) ConfigureGit(collectionID string, repoPath string, remote stri
 	s.collections[index].Git = GitConfig{
 		Path:   absolutePath,
 		Remote: strings.TrimSpace(remote),
-		Branch: currentGitBranch(absolutePath),
+		Branch: branch,
 	}
 	s.collections[index].UpdatedAt = time.Now().Unix()
 	collection := cloneCollection(s.collections[index])
@@ -138,7 +139,11 @@ func (s *Service) GitCommitPush(collectionID string, message string) GitStatus {
 	if strings.TrimSpace(collection.Git.Remote) == "" {
 		return gitStatusForCollection(collection, "提交完成")
 	}
-	if _, err := runGit(collection.Git.Path, "push", "-u", "origin", currentGitBranch(collection.Git.Path)); err != nil {
+	branch := status.Branch
+	if branch == "" {
+		branch = currentGitBranch(collection.Git.Path)
+	}
+	if _, err := runGit(collection.Git.Path, "push", "-u", "origin", branch); err != nil {
 		return gitStatusWithError(collection, "提交完成，推送失败", err)
 	}
 	return gitStatusForCollection(collection, "提交并推送完成")
@@ -353,18 +358,40 @@ func gitStatusForCollection(collection Collection, message string) GitStatus {
 		CollectionID: collection.ID,
 		Path:         collection.Git.Path,
 		Remote:       collection.Git.Remote,
-		Branch:       currentGitBranch(collection.Git.Path),
 		Files:        []string{},
 	}
 	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "## ") {
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "## ") {
+			if status.Branch == "" {
+				status.Branch = parsePorcelainBranch(line)
+			}
 			continue
 		}
 		status.Dirty = true
 		status.Files = append(status.Files, line)
 	}
+	if status.Branch == "" {
+		status.Branch = currentGitBranch(collection.Git.Path)
+	}
 	return status
+}
+
+func parsePorcelainBranch(headerLine string) string {
+	branch := strings.TrimSpace(strings.TrimPrefix(headerLine, "## "))
+	branch = strings.TrimPrefix(branch, "No commits yet on ")
+	branch = strings.TrimPrefix(branch, "Initial commit on ")
+	if idx := strings.Index(branch, "..."); idx >= 0 {
+		branch = branch[:idx]
+	}
+	branch = strings.TrimSpace(branch)
+	if branch == "HEAD (no branch)" || strings.HasPrefix(branch, "HEAD ") {
+		return ""
+	}
+	return branch
 }
 
 func gitStatusWithError(collection Collection, message string, err error) GitStatus {
@@ -389,6 +416,7 @@ func currentGitBranch(path string) string {
 
 func runGit(path string, args ...string) (string, error) {
 	command := exec.Command("git", append([]string{"-C", path}, args...)...)
+	configureGitCommand(command)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	command.Stdout = &stdout
@@ -404,9 +432,5 @@ func runGit(path string, args ...string) (string, error) {
 }
 
 func cloneCollection(collection Collection) Collection {
-	cloned := cloneCollections([]Collection{collection})
-	if len(cloned) == 0 {
-		return Collection{}
-	}
-	return cloned[0]
+	return cloneCollectionValue(collection)
 }

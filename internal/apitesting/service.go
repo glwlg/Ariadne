@@ -322,6 +322,7 @@ func (s *Service) SetActiveCollection(id string) Status {
 	id = strings.TrimSpace(id)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.activeID
 	for _, collection := range s.collections {
 		if collection.ID == id {
 			s.activeID = id
@@ -329,7 +330,12 @@ func (s *Service) SetActiveCollection(id string) Status {
 		}
 	}
 	s.ensureActiveLocked()
-	s.saveLockedWithStatus()
+	if s.activeID != prev {
+		s.lastSaveError = ""
+		if err := saveActiveCollectionIDToSQLite(s.path, s.activeID); err != nil {
+			s.lastSaveError = err.Error()
+		}
+	}
 	return s.statusLocked()
 }
 
@@ -1400,20 +1406,32 @@ func responseHeaders(headers http.Header) []Header {
 	return result
 }
 
+type assertionEvalCache struct {
+	parsedJSONReady bool
+	parsedJSON      interface{}
+	parsedJSONErr   error
+}
+
 func evaluateAssertions(assertions []Assertion, result RunResult) []AssertionResult {
 	results := []AssertionResult{}
+	var cache assertionEvalCache
 	for _, assertion := range assertions {
 		if !assertion.Enabled {
 			continue
 		}
-		results = append(results, evaluateAssertion(assertion, result))
+		results = append(results, evaluateAssertionWithCache(assertion, result, &cache))
 	}
 	return results
 }
 
 func evaluateAssertion(assertion Assertion, result RunResult) AssertionResult {
+	var cache assertionEvalCache
+	return evaluateAssertionWithCache(assertion, result, &cache)
+}
+
+func evaluateAssertionWithCache(assertion Assertion, result RunResult, cache *assertionEvalCache) AssertionResult {
 	assertion = normalizeAssertions([]Assertion{assertion})[0]
-	actual, exists, err := assertionActual(assertion, result)
+	actual, exists, err := assertionActualWithCache(assertion, result, cache)
 	passed := false
 	message := ""
 	if err != nil {
@@ -1434,6 +1452,11 @@ func evaluateAssertion(assertion Assertion, result RunResult) AssertionResult {
 }
 
 func assertionActual(assertion Assertion, result RunResult) (string, bool, error) {
+	var cache assertionEvalCache
+	return assertionActualWithCache(assertion, result, &cache)
+}
+
+func assertionActualWithCache(assertion Assertion, result RunResult, cache *assertionEvalCache) (string, bool, error) {
 	switch assertion.Kind {
 	case "status":
 		return strconv.Itoa(result.StatusCode), true, nil
@@ -1453,16 +1476,36 @@ func assertionActual(assertion Assertion, result RunResult) (string, bool, error
 	case "body":
 		return result.Body, result.Body != "", nil
 	case "json":
-		if strings.TrimSpace(result.Body) == "" {
-			return "", false, errors.New("响应体不是 JSON")
+		if cache == nil || !cache.parsedJSONReady {
+			var parsed interface{}
+			var parseErr error
+			if strings.TrimSpace(result.Body) == "" {
+				parseErr = errors.New("响应体不是 JSON")
+			} else {
+				decoder := json.NewDecoder(strings.NewReader(result.Body))
+				decoder.UseNumber()
+				if err := decoder.Decode(&parsed); err != nil {
+					parseErr = fmt.Errorf("响应体不是有效 JSON: %w", err)
+				}
+			}
+			if cache != nil {
+				cache.parsedJSONReady = true
+				cache.parsedJSON = parsed
+				cache.parsedJSONErr = parseErr
+			}
+			if parseErr != nil {
+				return "", false, parseErr
+			}
+			value, ok := jsonPathValue(parsed, assertion.Target)
+			if !ok {
+				return "", false, nil
+			}
+			return stringifyValue(value), true, nil
 		}
-		var parsed interface{}
-		decoder := json.NewDecoder(strings.NewReader(result.Body))
-		decoder.UseNumber()
-		if err := decoder.Decode(&parsed); err != nil {
-			return "", false, fmt.Errorf("响应体不是有效 JSON: %w", err)
+		if cache.parsedJSONErr != nil {
+			return "", false, cache.parsedJSONErr
 		}
-		value, ok := jsonPathValue(parsed, assertion.Target)
+		value, ok := jsonPathValue(cache.parsedJSON, assertion.Target)
 		if !ok {
 			return "", false, nil
 		}
@@ -1629,15 +1672,46 @@ func countAssertionResults(results []AssertionResult) (int, int) {
 }
 
 func cloneCollections(collections []Collection) []Collection {
-	raw, err := json.Marshal(collections)
-	if err != nil {
+	if len(collections) == 0 {
 		return []Collection{}
 	}
-	var cloned []Collection
-	if err := json.Unmarshal(raw, &cloned); err != nil {
-		return []Collection{}
+	cloned := make([]Collection, len(collections))
+	for i, col := range collections {
+		cloned[i] = cloneCollectionValue(col)
 	}
 	return cloned
+}
+
+func cloneCollectionValue(col Collection) Collection {
+	out := col
+	if col.Variables != nil {
+		out.Variables = append([]Variable(nil), col.Variables...)
+	}
+	if col.Environments != nil {
+		out.Environments = make([]Environment, len(col.Environments))
+		for i, env := range col.Environments {
+			out.Environments[i] = env
+			if env.Variables != nil {
+				out.Environments[i].Variables = append([]Variable(nil), env.Variables...)
+			}
+		}
+	}
+	if col.Requests != nil {
+		out.Requests = make([]Request, len(col.Requests))
+		for i, req := range col.Requests {
+			out.Requests[i] = req
+			if req.Params != nil {
+				out.Requests[i].Params = append([]Param(nil), req.Params...)
+			}
+			if req.Headers != nil {
+				out.Requests[i].Headers = append([]Header(nil), req.Headers...)
+			}
+			if req.Assertions != nil {
+				out.Requests[i].Assertions = append([]Assertion(nil), req.Assertions...)
+			}
+		}
+	}
+	return out
 }
 
 func collectionExists(collections []Collection, id string) bool {

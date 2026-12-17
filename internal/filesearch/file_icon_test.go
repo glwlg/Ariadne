@@ -4,8 +4,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestFileIconStoreUsesOpaqueControlledAssetURLAndCache(t *testing.T) {
@@ -62,3 +64,48 @@ func TestUnresolvableFileIconDoesNotBlockSearchResult(t *testing.T) {
 type assertIconError struct{}
 
 func (assertIconError) Error() string { return "icon unavailable" }
+
+func TestFileIconStoreNegativeCacheAndSingleflight(t *testing.T) {
+	var failCalls atomic.Int32
+	now := time.Unix(1000, 0)
+	store := newFileIconStoreWithResolver(func(_ string, _ int) ([]byte, error) {
+		failCalls.Add(1)
+		return nil, assertIconError{}
+	})
+	store.now = func() time.Time { return now }
+
+	if got := store.Resolve(`C:\missing\app.exe`, false); got != nil {
+		t.Fatalf("expected nil on error, got %#v", got)
+	}
+	if got := store.Resolve(`C:\missing\app.exe`, false); got != nil {
+		t.Fatalf("expected nil from negative cache, got %#v", got)
+	}
+	if failCalls.Load() != 1 {
+		t.Fatalf("expected negative cache to suppress repeated resolver calls, got %d", failCalls.Load())
+	}
+
+	// Singleflight coalescing for concurrent cache misses.
+	var okCalls atomic.Int32
+	gate := make(chan struct{})
+	sfStore := newFileIconStoreWithResolver(func(_ string, _ int) ([]byte, error) {
+		okCalls.Add(1)
+		<-gate
+		return []byte("png-ok"), nil
+	})
+	var wg sync.WaitGroup
+	wg.Add(4)
+	for i := 0; i < 4; i++ {
+		go func() {
+			defer wg.Done()
+			if asset := sfStore.Resolve(`C:\same\file.pdf`, false); asset == nil {
+				t.Errorf("expected coalesced icon asset")
+			}
+		}()
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	if okCalls.Load() != 1 {
+		t.Fatalf("expected singleflight to invoke resolver once, got %d", okCalls.Load())
+	}
+}
