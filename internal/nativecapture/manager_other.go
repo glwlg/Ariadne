@@ -71,12 +71,19 @@ type Response struct {
 type PinActionRequest struct {
 	Action      string `json:"action"`
 	NativePinID string `json:"nativePinId"`
+	CaptureID   string `json:"captureId,omitempty"`
 	ImagePath   string `json:"imagePath"`
+	X           int    `json:"x,omitempty"`
+	Y           int    `json:"y,omitempty"`
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
+	Title       string `json:"title,omitempty"`
 }
 
 type PinActionResponse struct {
 	OK               bool   `json:"ok"`
 	Message          string `json:"message"`
+	CaptureID        string `json:"captureId,omitempty"`
 	Text             string `json:"text,omitempty"`
 	PNGBase64        string `json:"pngBase64,omitempty"`
 	Width            int    `json:"width,omitempty"`

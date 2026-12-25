@@ -40,13 +40,20 @@ internal sealed class PinActionRequest
 {
     public string Action { get; set; } = "";
     public string NativePinId { get; set; } = "";
+    public string CaptureId { get; set; } = "";
     public string ImagePath { get; set; } = "";
+    public int X { get; set; }
+    public int Y { get; set; }
+    public int Width { get; set; }
+    public int Height { get; set; }
+    public string Title { get; set; } = "";
 }
 
 internal sealed class PinActionResponse
 {
     public bool Ok { get; set; }
     public string Message { get; set; } = "";
+    public string CaptureId { get; set; } = "";
     public string Text { get; set; } = "";
     public string PngBase64 { get; set; } = "";
     public int Width { get; set; }

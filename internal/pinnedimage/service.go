@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"html"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -41,12 +40,15 @@ type PinnedImage struct {
 	Height     int    `json:"height"`
 	Bytes      int64  `json:"bytes"`
 	CreatedAt  int64  `json:"createdAt"`
-	WindowW    int    `json:"windowWidth"`
-	WindowH    int    `json:"windowHeight"`
-	WindowX    int    `json:"windowX,omitempty"`
-	WindowY    int    `json:"windowY,omitempty"`
-	Positioned bool   `json:"positioned,omitempty"`
-	CanCopy    bool   `json:"canCopy"`
+	WindowW            int    `json:"windowWidth"`
+	WindowH            int    `json:"windowHeight"`
+	WindowX            int    `json:"windowX,omitempty"`
+	WindowY            int    `json:"windowY,omitempty"`
+	Positioned         bool   `json:"positioned,omitempty"`
+	PhysicalX          int    `json:"physicalX,omitempty"`
+	PhysicalY          int    `json:"physicalY,omitempty"`
+	PhysicalPositioned bool   `json:"physicalPositioned,omitempty"`
+	CanCopy            bool   `json:"canCopy"`
 	CopyAction string `json:"copyAction,omitempty"`
 	CanOCR     bool   `json:"canOcr"`
 }
@@ -61,17 +63,24 @@ type OpenResult struct {
 }
 
 type Service struct {
-	mu         sync.RWMutex
-	app        *application.App
-	captures   CaptureSource
-	clipboards ClipboardSource
-	items      map[string]PinnedImage
-	openWindow func(PinnedImage) error
-	warmWindow application.Window
-	warming    bool
-	warmStop   chan struct{}
-	warmDone   chan struct{}
-	closed     bool
+	mu           sync.RWMutex
+	app          *application.App
+	captures     CaptureSource
+	clipboards   ClipboardSource
+	items        map[string]PinnedImage
+	openWindow   func(PinnedImage) error
+	windowOpener func(*application.App, PinnedImage) error
+	warmWindow   application.Window
+	warming      bool
+	warmStop     chan struct{}
+	warmDone     chan struct{}
+	closed       bool
+}
+
+func (s *Service) SetWindowOpener(opener func(*application.App, PinnedImage) error) {
+	s.mu.Lock()
+	s.windowOpener = opener
+	s.mu.Unlock()
 }
 
 func NewService(captures CaptureSource, clipboards ClipboardSource) *Service {
@@ -97,30 +106,6 @@ func (s *Service) Attach(app *application.App) {
 	if prevDone != nil {
 		<-prevDone
 	}
-
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		close(done)
-		return
-	}
-	s.warmStop = stop
-	s.warmDone = done
-	s.mu.Unlock()
-
-	go func() {
-		defer close(done)
-		timer := time.NewTimer(1200 * time.Millisecond)
-		defer timer.Stop()
-		select {
-		case <-stop:
-			return
-		case <-timer.C:
-		}
-		s.ensureWarmWindow(stop)
-	}()
 }
 
 func (s *Service) Stop() {
@@ -145,14 +130,18 @@ func (s *Service) Close() {
 }
 
 func (s *Service) OpenCapture(id string) OpenResult {
-	return s.openCaptureAt(id, 0, 0, false)
+	return s.openCaptureAt(id, 0, 0, false, 0, 0, false)
 }
 
 func (s *Service) OpenCaptureAt(id string, x int, y int) OpenResult {
-	return s.openCaptureAt(id, x, y, true)
+	return s.openCaptureAt(id, x, y, true, 0, 0, false)
 }
 
-func (s *Service) openCaptureAt(id string, x int, y int, positioned bool) OpenResult {
+func (s *Service) OpenCaptureAtPhysical(id string, x int, y int, physX int, physY int) OpenResult {
+	return s.openCaptureAt(id, x, y, true, physX, physY, true)
+}
+
+func (s *Service) openCaptureAt(id string, x int, y int, positioned bool, physX int, physY int, physicalPositioned bool) OpenResult {
 	if s.captures == nil {
 		return OpenResult{OK: false, Message: "截图历史服务不可用"}
 	}
@@ -169,6 +158,11 @@ func (s *Service) openCaptureAt(id string, x int, y int, positioned bool) OpenRe
 		pin.WindowX = x
 		pin.WindowY = y
 		pin.Positioned = true
+	}
+	if physicalPositioned {
+		pin.PhysicalX = physX
+		pin.PhysicalY = physY
+		pin.PhysicalPositioned = true
 	}
 	return s.openPinned(pin)
 }
@@ -352,100 +346,20 @@ func (s *Service) openWindowWithApp(app *application.App, pin PinnedImage) error
 		return errors.New("贴图窗口服务尚未就绪")
 	}
 	name := "pinned-image-" + pin.ID
-	if existing, ok := app.Window.Get(name); ok {
-		existing.Show().SetAlwaysOnTop(true)
-		existing.Focus()
-		return nil
+	if app.Window != nil {
+		if existing, ok := app.Window.Get(name); ok {
+			existing.Show().SetAlwaysOnTop(true)
+			existing.Focus()
+			return nil
+		}
 	}
-	app.Window.NewWithOptions(pinnedWindowOptions(name, pin, false))
-	return nil
-}
-
-func (s *Service) ensureWarmWindow(stop <-chan struct{}) {
-	select {
-	case <-stop:
-		return
-	default:
+	s.mu.RLock()
+	opener := s.windowOpener
+	s.mu.RUnlock()
+	if opener == nil {
+		return errors.New("贴图原生窗口宿主尚未就绪")
 	}
-	s.mu.Lock()
-	if s.closed || s.app == nil || s.openWindow != nil || s.warmWindow != nil || s.warming {
-		s.mu.Unlock()
-		return
-	}
-	s.warming = true
-	app := s.app
-	s.mu.Unlock()
-
-	name := "pinned-image-warm"
-	if existing, ok := app.Window.Get(name); ok {
-		existing.Hide()
-		s.mu.Lock()
-		s.warmWindow = existing
-		s.warming = false
-		s.mu.Unlock()
-		return
-	}
-	window := app.Window.NewWithOptions(pinnedWindowOptions(name, PinnedImage{
-		ID:      "",
-		Title:   "Fancun - 贴图",
-		WindowW: 1,
-		WindowH: 1,
-	}, true))
-	window.Hide()
-	timer := time.NewTimer(800 * time.Millisecond)
-	defer timer.Stop()
-	select {
-	case <-stop:
-		s.mu.Lock()
-		s.warming = false
-		s.mu.Unlock()
-		return
-	case <-timer.C:
-	}
-	window.Hide()
-	s.mu.Lock()
-	if s.warmWindow == nil {
-		s.warmWindow = window
-	}
-	s.warming = false
-	s.mu.Unlock()
-}
-
-func pinnedWindowOptions(name string, pin PinnedImage, hidden bool) application.WebviewWindowOptions {
-	options := application.WebviewWindowOptions{
-		Name:             name,
-		Title:            pin.Title,
-		URL:              pinnedWindowURL(pin.ID, hidden),
-		Width:            pin.WindowW,
-		Height:           pin.WindowH,
-		MinWidth:         1,
-		MinHeight:        1,
-		AlwaysOnTop:      true,
-		Frameless:        true,
-		DisableResize:    true,
-		BackgroundType:   application.BackgroundTypeTransparent,
-		BackgroundColour: application.NewRGBA(0, 0, 0, 0),
-		InitialPosition:  application.WindowCentered,
-		Windows: application.WindowsWindow{
-			Theme:                             application.Light,
-			DisableIcon:                       true,
-			DisableFramelessWindowDecorations: true,
-		},
-		Hidden: hidden,
-	}
-	if pin.Positioned {
-		options.X = pin.WindowX
-		options.Y = pin.WindowY
-		options.InitialPosition = application.WindowXY
-	}
-	return options
-}
-
-func pinnedWindowURL(id string, warm bool) string {
-	if warm {
-		return "/?view=pinned-image&warm=1"
-	}
-	return "/?view=pinned-image&pinId=" + url.QueryEscape(id)
+	return opener(app, pin)
 }
 
 func newPinnedImage(source string, sourceID string, title string, imagePath string, dataURL string, width int, height int, bytes int64, canCopy bool, copyAction string) PinnedImage {

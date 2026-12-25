@@ -2057,23 +2057,6 @@ internal sealed class OverlayWindow : Window
         var pinX = _capture.Bounds.X + physical.X;
         var pinY = _capture.Bounds.Y + physical.Y;
 
-        var pinned = false;
-        var nativePinId = "";
-        if (action == "pin" || (action != "qr" && _request.AutoPin))
-        {
-            try
-            {
-                nativePinId = Guid.NewGuid().ToString("N");
-                new PinWindow(png, pinX, pinY, physical.Width, physical.Height, nativePinId, _request.CallbackPipeName).Show();
-                pinned = true;
-            }
-            catch (Exception ex)
-            {
-                Complete(new CaptureResponse { Ok = false, Message = "贴图失败: " + ex.Message });
-                return;
-            }
-        }
-
         Complete(new CaptureResponse
         {
             Ok = true,
@@ -2086,11 +2069,11 @@ internal sealed class OverlayWindow : Window
             Height = encodedHeight,
             SavedPath = savedPath,
             ClipboardWritten = clipboardWritten,
-            Pinned = pinned,
-            PinPositioned = pinned,
+            Pinned = false,
+            PinPositioned = false,
             PinX = pinX,
             PinY = pinY,
-            NativePinId = nativePinId,
+            NativePinId = "",
             RenderMs = renderMs,
             ClipboardMs = clipboardMs,
             TotalMs = Environment.TickCount64 - totalStarted,
@@ -2254,22 +2237,6 @@ internal sealed class OverlayWindow : Window
 
             var pinX = _capture.Bounds.X + physical.X;
             var pinY = _capture.Bounds.Y + physical.Y;
-            var pinned = false;
-            var nativePinId = "";
-            if (requestedAction == "pin" || _request.AutoPin)
-            {
-                try
-                {
-                    nativePinId = Guid.NewGuid().ToString("N");
-                    new PinWindow(redactedPng, pinX, pinY, physical.Width, physical.Height, nativePinId, _request.CallbackPipeName).Show();
-                    pinned = true;
-                }
-                catch (Exception ex)
-                {
-                    ShowFeedback("贴图失败: " + ex.Message);
-                    return;
-                }
-            }
 
             Complete(new CaptureResponse
             {
@@ -2284,11 +2251,11 @@ internal sealed class OverlayWindow : Window
                 SavedPath = savedPath,
                 ClipboardWritten = true,
                 Redacted = true,
-                Pinned = pinned,
-                PinPositioned = pinned,
+                Pinned = false,
+                PinPositioned = false,
                 PinX = pinX,
                 PinY = pinY,
-                NativePinId = nativePinId,
+                NativePinId = "",
                 RenderMs = renderMs,
                 ClipboardMs = clipboardMs,
                 TotalMs = Environment.TickCount64 - totalStarted,

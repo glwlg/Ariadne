@@ -1872,10 +1872,95 @@ func TestNativeScrollCaptureAndHistorySave(t *testing.T) {
 		Action:    "scroll_save",
 		ImagePath: tempPath,
 	})
-	if !resp.OK || resp.Width != 120 || resp.Height != 2600 {
+	if !resp.OK || resp.Width != 120 || resp.Height != 2600 || resp.CaptureID == "" {
 		t.Fatalf("unexpected scroll_save response: %+v", resp)
 	}
 	waitCaptureHistoryCount(t, captures, 1)
+}
+
+func TestCaptureNativeSelectionCopyWithAutoPinOpensUnifiedFluidPin(t *testing.T) {
+	dir := t.TempDir()
+	captures := capturehistory.NewServiceWithPaths(filepath.Join(dir, "capture_history.json"), filepath.Join(dir, "capture_images"))
+	pins := &positionedPinRecorder{}
+	service := NewService(captures, pins)
+
+	result := service.captureNativeSelection(nativecapture.Response{
+		OK:               true,
+		Action:           "copy",
+		PNGBase64:        base64.StdEncoding.EncodeToString(testOverlayPNG(t, 40, 24)),
+		X:                120,
+		Y:                180,
+		Width:            40,
+		Height:           24,
+		ClipboardWritten: true,
+		Pinned:           false,
+	}, ScreenshotPolicy{AutoCopy: true, AutoPin: true})
+
+	if !result.OK || result.Pin == nil || !result.Pin.OK {
+		t.Fatalf("expected unified pin to open when AutoPin=true, got %+v", result)
+	}
+	if pins.calls != 1 || pins.x != 120 || pins.y != 180 || pins.id == "" {
+		t.Fatalf("expected positioned pin call at (120,180), got %+v", pins)
+	}
+}
+
+func TestNativePinImageActionReusesCaptureIDAndOpensFromFile(t *testing.T) {
+	dir := t.TempDir()
+	captures := capturehistory.NewServiceWithPaths(filepath.Join(dir, "capture_history.json"), filepath.Join(dir, "capture_images"))
+	pins := &positionedPinRecorder{}
+	service := NewService(captures, pins)
+
+	tempPath := filepath.Join(t.TempDir(), "scroll.png")
+	if err := os.WriteFile(tempPath, testOverlayPNG(t, 64, 96), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. scroll_save persists once and returns CaptureID; pin_image reuses it without duplicating history.
+	saved := service.handleNativePinAction(nativecapture.PinActionRequest{
+		Action:    "scroll_save",
+		ImagePath: tempPath,
+	})
+	if !saved.OK || saved.CaptureID == "" {
+		t.Fatalf("expected scroll_save to return CaptureID, got %+v", saved)
+	}
+	pinned := service.handleNativePinAction(nativecapture.PinActionRequest{
+		Action:    "pin_image",
+		CaptureID: saved.CaptureID,
+		X:         80,
+		Y:         90,
+		Width:     64,
+		Height:    96,
+	})
+	if !pinned.OK || pinned.CaptureID != saved.CaptureID {
+		t.Fatalf("expected pin_image with CaptureID to succeed, got %+v", pinned)
+	}
+	if captures.Status().Count != 1 {
+		t.Fatalf("expected capture history count to remain 1, got %d", captures.Status().Count)
+	}
+	if pins.calls != 1 || pins.id != saved.CaptureID || pins.x != 80 || pins.y != 90 {
+		t.Fatalf("unexpected positioned pin call: %+v", pins)
+	}
+
+	// 2. pin_image with ImagePath (LivePin snapshot) persists and opens unified FluidUI pin.
+	snapPath := filepath.Join(t.TempDir(), "snap.png")
+	if err := os.WriteFile(snapPath, testOverlayPNG(t, 32, 32), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snapResp := service.handleNativePinAction(nativecapture.PinActionRequest{
+		Action:    "pin_image",
+		ImagePath: snapPath,
+		X:         200,
+		Y:         240,
+	})
+	if !snapResp.OK || snapResp.CaptureID == "" || snapResp.CaptureID == saved.CaptureID {
+		t.Fatalf("expected pin_image from file to persist and open pin, got %+v", snapResp)
+	}
+	if captures.Status().Count != 2 {
+		t.Fatalf("expected capture history count 2 after livepin snapshot, got %d", captures.Status().Count)
+	}
+	if pins.calls != 2 || pins.id != snapResp.CaptureID || pins.x != 200 || pins.y != 240 {
+		t.Fatalf("unexpected livepin snapshot pin call: %+v", pins)
+	}
 }
 
 var _ PinService = failingPinService{}

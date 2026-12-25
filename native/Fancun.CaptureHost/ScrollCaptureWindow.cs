@@ -45,6 +45,7 @@ internal sealed class ScrollCaptureSession
     private byte[]? _finalPng;
     private int _finalWidth;
     private int _finalHeight;
+    private string _savedCaptureId = "";
     private DispatcherTimer? _autoCloseTimer;
 
     private enum ScrollMethod
@@ -564,12 +565,16 @@ internal sealed class ScrollCaptureSession
         try
         {
             await File.WriteAllBytesAsync(tempPath, pngBytes);
-            await PinActionClient.SendAsync(_request.CallbackPipeName, new PinActionRequest
+            var resp = await PinActionClient.SendAsync(_request.CallbackPipeName, new PinActionRequest
             {
                 Action = "scroll_save",
                 NativePinId = Guid.NewGuid().ToString("N"),
                 ImagePath = tempPath
             });
+            if (resp.Ok && !string.IsNullOrWhiteSpace(resp.CaptureId))
+            {
+                _savedCaptureId = resp.CaptureId.Trim();
+            }
         }
         catch
         {
@@ -613,20 +618,56 @@ internal sealed class ScrollCaptureSession
     {
         StopAutoCloseTimer();
         var png = _finalPng;
-        if (png == null || png.Length == 0)
+        var captureId = _savedCaptureId;
+        var pipeName = _request.CallbackPipeName;
+        var regionX = _region.X;
+        var regionY = _region.Y;
+        var width = _finalWidth;
+        var height = _finalHeight;
+        CloseSession();
+
+        if (string.IsNullOrWhiteSpace(pipeName))
         {
-            CloseSession();
             return;
         }
-        try
+        if (string.IsNullOrWhiteSpace(captureId) && (png == null || png.Length == 0))
         {
-            // Pass true full pixel dimensions so PinWindow renders crisp 1:1 scrollable long images without squashing.
-            new PinWindow(png, _region.X, _region.Y, _finalWidth, _finalHeight, Guid.NewGuid().ToString("N"), _request.CallbackPipeName).Show();
+            return;
         }
-        finally
+        _ = Task.Run(async () =>
         {
-            CloseSession();
-        }
+            var tempPath = "";
+            try
+            {
+                if (string.IsNullOrWhiteSpace(captureId) && png != null)
+                {
+                    tempPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "fancun-scroll-pin-" + Guid.NewGuid().ToString("N") + ".png");
+                    await File.WriteAllBytesAsync(tempPath, png);
+                }
+                await PinActionClient.SendAsync(pipeName, new PinActionRequest
+                {
+                    Action = "pin_image",
+                    CaptureId = captureId,
+                    ImagePath = tempPath,
+                    X = regionX,
+                    Y = regionY,
+                    Width = width,
+                    Height = height,
+                    Title = "滚动长截图"
+                });
+            }
+            catch
+            {
+                // Ignore transient IPC errors after session close.
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(tempPath))
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                }
+            }
+        });
     }
 
     private void SaveFinalImageAs()

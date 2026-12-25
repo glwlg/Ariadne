@@ -10,6 +10,8 @@ import (
 
 	"fancun/internal/capturehistory"
 	"fancun/internal/clipboardhistory"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 const testOnePixelPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lkD1JwAAAABJRU5ErkJggg=="
@@ -62,6 +64,26 @@ func TestOpenCaptureAtStagesPinnedImagePosition(t *testing.T) {
 	}
 }
 
+func TestOpenCaptureAtPhysicalPreservesExactPhysicalCoordinates(t *testing.T) {
+	dir := t.TempDir()
+	captures := capturehistory.NewServiceWithPaths(filepath.Join(dir, "capture_history.json"), filepath.Join(dir, "capture_images"))
+	entry := captures.AddPNG(testPNG(t), 64, 32, "test-screen", "", nil).Entries[0]
+	service := NewService(captures, nil)
+	var opened PinnedImage
+	service.openWindow = func(pin PinnedImage) error {
+		opened = pin
+		return nil
+	}
+
+	result := service.OpenCaptureAtPhysical(entry.ID, 200, 100, 300, 150)
+	if !result.OK || result.PinID == "" {
+		t.Fatalf("expected physical positioned capture pin to open, got %#v", result)
+	}
+	if !opened.Positioned || opened.WindowX != 200 || opened.WindowY != 100 || !opened.PhysicalPositioned || opened.PhysicalX != 300 || opened.PhysicalY != 150 {
+		t.Fatalf("expected DIP (200,100) and physical (300,150), got %#v", opened)
+	}
+}
+
 func TestPinnedImageWindowUsesExactImageSize(t *testing.T) {
 	pin := newPinnedImage("capture", "capture-id", "截图贴图 64x32", "capture.png", "data:image/png;base64,test", 64, 32, 128, false, "")
 	if pin.WindowW != 64 || pin.WindowH != 32 {
@@ -69,14 +91,18 @@ func TestPinnedImageWindowUsesExactImageSize(t *testing.T) {
 	}
 }
 
-func TestPinnedWindowOptionsCanCreateHiddenWarmWindow(t *testing.T) {
-	options := pinnedWindowOptions("pinned-image-warm", PinnedImage{
-		Title:   "Fancun - 贴图",
-		WindowW: 1,
-		WindowH: 1,
-	}, true)
-	if !options.Hidden || options.URL != "/?view=pinned-image&warm=1" || options.Width != 1 || options.Height != 1 {
-		t.Fatalf("unexpected warm window options: %#v", options)
+func TestSetWindowOpenerInvokesCustomNativeOpener(t *testing.T) {
+	service := NewService(nil, nil)
+	called := ""
+	service.SetWindowOpener(func(_ *application.App, pin PinnedImage) error {
+		called = pin.ID
+		return nil
+	})
+	if err := service.openWindowWithApp(&application.App{}, PinnedImage{ID: "pin-1"}); err != nil {
+		t.Fatalf("expected custom native opener to succeed: %v", err)
+	}
+	if called != "pin-1" {
+		t.Fatalf("expected pin-1 to be opened natively, got %q", called)
 	}
 }
 

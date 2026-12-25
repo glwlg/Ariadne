@@ -645,9 +645,51 @@ internal sealed class LivePinWindow
                 _hud.ShowToast("抓拍失败");
                 return;
             }
-            var nativePinId = Guid.NewGuid().ToString("N");
-            new PinWindow(png, rect.X + 20, rect.Y + 20, rect.Width, rect.Height, nativePinId, _callbackPipeName).Show();
-            _hud.ShowToast("已转为静态贴图");
+            var pipeName = _callbackPipeName;
+            if (string.IsNullOrWhiteSpace(pipeName))
+            {
+                _hud.ShowToast("贴图服务不可用");
+                return;
+            }
+            _ = Task.Run(async () =>
+            {
+                var tempPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "fancun-livepin-snap-" + Guid.NewGuid().ToString("N") + ".png");
+                try
+                {
+                    await File.WriteAllBytesAsync(tempPath, png);
+                    var resp = await PinActionClient.SendAsync(pipeName, new PinActionRequest
+                    {
+                        Action = "pin_image",
+                        ImagePath = tempPath,
+                        X = rect.X + 20,
+                        Y = rect.Y + 20,
+                        Width = rect.Width,
+                        Height = rect.Height,
+                        Title = "浮窗抓拍"
+                    });
+                    _ = _hud.Dispatcher.BeginInvoke(() =>
+                    {
+                        if (!_closed)
+                        {
+                            _hud.ShowToast(resp.Ok ? "已转为静态贴图" : (string.IsNullOrWhiteSpace(resp.Message) ? "贴图失败" : resp.Message));
+                        }
+                    });
+                }
+                catch
+                {
+                    _ = _hud.Dispatcher.BeginInvoke(() =>
+                    {
+                        if (!_closed)
+                        {
+                            _hud.ShowToast("贴图失败");
+                        }
+                    });
+                }
+                finally
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                }
+            });
         }
         catch
         {

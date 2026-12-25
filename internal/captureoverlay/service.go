@@ -51,6 +51,10 @@ type PositionedPinService interface {
 	OpenCaptureAt(id string, x int, y int) pinnedimage.OpenResult
 }
 
+type PhysicalPositionedPinService interface {
+	OpenCaptureAtPhysical(id string, x int, y int, physX int, physY int) pinnedimage.OpenResult
+}
+
 type ScreenshotPolicy struct {
 	AutoCopy         bool
 	AutoPin          bool
@@ -580,9 +584,10 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 		}
 	}
 
+	shouldPin := action != "qr" && (action == "pin" || policy.AutoPin || response.Pinned)
 	pngBytes, err := base64.StdEncoding.DecodeString(response.PNGBase64)
 	if err != nil || len(pngBytes) == 0 {
-		if nativeClipboardSatisfied(response, action, policy) {
+		if !shouldPin && nativeClipboardSatisfied(response, action, policy) {
 			return CaptureResult{OK: true, Message: firstNonEmpty(response.Message, "已复制截图"), Width: response.Width, Height: response.Height}
 		}
 		return CaptureResult{OK: false, Message: "原生截图结果无效"}
@@ -591,7 +596,7 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 	if width <= 0 || height <= 0 {
 		config, decodeErr := png.DecodeConfig(bytes.NewReader(pngBytes))
 		if decodeErr != nil {
-			if nativeClipboardSatisfied(response, action, policy) {
+			if !shouldPin && nativeClipboardSatisfied(response, action, policy) {
 				return CaptureResult{OK: true, Message: firstNonEmpty(response.Message, "已复制截图"), Width: response.Width, Height: response.Height}
 			}
 			return CaptureResult{OK: false, Message: "原生截图尺寸无效"}
@@ -601,14 +606,13 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 
 	operations := nativeAnnotationOperations(response.Operations)
 	shouldCopy := action != "qr" && (action == "copy" || action == "redact_copy" || policy.AutoCopy)
-	shouldPin := action != "qr" && (action == "pin" || policy.AutoPin || response.Pinned)
 	if action == "qr" && response.ClipboardWritten {
 		if s.captures != nil {
 			go s.captures.AddPNG(append([]byte(nil), pngBytes...), width, height, "native_overlay_selection", "", actionTags(action, operations, []string{"qr"}))
 		}
 		return CaptureResult{OK: true, Message: firstNonEmpty(response.Message, "二维码已复制"), Width: width, Height: height}
 	}
-	if nativeClipboardSatisfied(response, action, policy) {
+	if !shouldPin && nativeClipboardSatisfied(response, action, policy) {
 		go s.persistNativeCopiedSelection(response, policy, append([]byte(nil), pngBytes...), width, height, operations)
 		message := firstNonEmpty(response.Message, selectionResultMessage(action, len(operations), ""))
 		if action == "copy" && !strings.Contains(message, "复制") {
@@ -648,7 +652,7 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 
 	jpegSaveAs := action == "save_as" && isJPEGPath(response.SavedPath)
 	if action != "qr" && !jpegSaveAs {
-		pngBytes, width, height = optimizeNativePNG(pngBytes, width, height, policy.Quality, true)
+		pngBytes, width, height = optimizeNativePNG(pngBytes, width, height, policy.Quality, !shouldPin)
 	}
 
 	sideEffects := []string{}
@@ -883,8 +887,58 @@ func (s *Service) handleNativePinAction(request nativecapture.PinActionRequest) 
 		return s.handleNativeQRCopyAction(request)
 	case "scroll_save":
 		return s.handleNativeScrollSaveAction(request)
+	case "pin_image":
+		return s.handleNativePinImageAction(request)
 	default:
 		return nativecapture.PinActionResponse{OK: false, Message: "不支持的贴图动作"}
+	}
+}
+
+func (s *Service) handleNativePinImageAction(request nativecapture.PinActionRequest) nativecapture.PinActionResponse {
+	if s.pins == nil {
+		return nativecapture.PinActionResponse{OK: false, Message: "贴图服务不可用"}
+	}
+	captureID := strings.TrimSpace(request.CaptureID)
+	width, height := request.Width, request.Height
+	if captureID == "" {
+		imagePath := strings.TrimSpace(request.ImagePath)
+		if imagePath == "" {
+			return nativecapture.PinActionResponse{OK: false, Message: "缺少贴图图片数据"}
+		}
+		if s.captures == nil {
+			return nativecapture.PinActionResponse{OK: false, Message: "截图历史服务不可用"}
+		}
+		pngBytes, err := os.ReadFile(imagePath)
+		if err != nil || len(pngBytes) == 0 {
+			if err == nil {
+				err = errors.New("贴图图片数据为空")
+			}
+			return nativecapture.PinActionResponse{OK: false, Message: "读取贴图图片失败: " + err.Error()}
+		}
+		config, err := png.DecodeConfig(bytes.NewReader(pngBytes))
+		if err != nil || config.Width <= 0 || config.Height <= 0 {
+			return nativecapture.PinActionResponse{OK: false, Message: "贴图图片尺寸无效"}
+		}
+		width, height = config.Width, config.Height
+		policy := s.screenshotPolicy()
+		pngBytes, width, height = optimizeNativePNG(pngBytes, width, height, policy.Quality, false)
+		status := s.captures.AddPNG(pngBytes, width, height, "native_pin_action", "", []string{"overlay", "pin"})
+		if status.LastCaptureError != "" || status.LastSaveError != "" || len(status.Entries) == 0 {
+			return nativecapture.PinActionResponse{OK: false, Message: firstNonEmpty(status.LastCaptureError, status.LastSaveError, "保存贴图图片失败")}
+		}
+		captureID = status.Entries[0].ID
+	}
+	selection := image.Rect(request.X, request.Y, request.X+max(1, width), request.Y+max(1, height))
+	pin := s.openPinnedSelection(captureID, selection, SelectionRequest{Action: "pin"})
+	if !pin.OK {
+		return nativecapture.PinActionResponse{OK: false, Message: firstNonEmpty(pin.Message, "创建贴图失败"), CaptureID: captureID}
+	}
+	return nativecapture.PinActionResponse{
+		OK:        true,
+		Message:   "已创建贴图",
+		CaptureID: captureID,
+		Width:     width,
+		Height:    height,
 	}
 }
 
@@ -918,12 +972,17 @@ func (s *Service) handleNativeScrollSaveAction(request nativecapture.PinActionRe
 			}
 		}
 	}
+	captureID := ""
 	if s.captures != nil {
-		s.captures.AddPNG(append([]byte(nil), pngBytes...), config.Width, config.Height, "native_scroll_capture", savedPath, tags)
+		status := s.captures.AddPNG(append([]byte(nil), pngBytes...), config.Width, config.Height, "native_scroll_capture", savedPath, tags)
+		if len(status.Entries) > 0 {
+			captureID = status.Entries[0].ID
+		}
 	}
 	return nativecapture.PinActionResponse{
 		OK:               true,
 		Message:          "已保存滚动截图",
+		CaptureID:        captureID,
 		Width:            config.Width,
 		Height:           config.Height,
 		ClipboardWritten: true,
@@ -1044,19 +1103,26 @@ func nativeAnnotationOperations(operations []nativecapture.AnnotationOperation) 
 }
 
 func (s *Service) openPinnedSelection(captureID string, selection image.Rectangle, request SelectionRequest) pinnedimage.OpenResult {
-	if positioned, ok := s.pins.(PositionedPinService); ok {
-		if request.PinPositioned {
+	if request.PinPositioned {
+		if positioned, ok := s.pins.(PositionedPinService); ok {
 			return positioned.OpenCaptureAt(captureID, request.PinX, request.PinY)
 		}
-		x, y := selection.Min.X, selection.Min.Y
-		s.mu.RLock()
-		app := s.app
-		s.mu.RUnlock()
-		if app != nil {
-			point := displayPointForNative(app, application.Point{X: x, Y: y})
-			x, y = point.X, point.Y
-		}
-		return positioned.OpenCaptureAt(captureID, x, y)
+		return s.pins.OpenCapture(captureID)
+	}
+	physX, physY := selection.Min.X, selection.Min.Y
+	dipX, dipY := physX, physY
+	s.mu.RLock()
+	app := s.app
+	s.mu.RUnlock()
+	if app != nil {
+		point := displayPointForNative(app, application.Point{X: physX, Y: physY})
+		dipX, dipY = point.X, point.Y
+	}
+	if physical, ok := s.pins.(PhysicalPositionedPinService); ok {
+		return physical.OpenCaptureAtPhysical(captureID, dipX, dipY, physX, physY)
+	}
+	if positioned, ok := s.pins.(PositionedPinService); ok {
+		return positioned.OpenCaptureAt(captureID, dipX, dipY)
 	}
 	return s.pins.OpenCapture(captureID)
 }
@@ -1581,34 +1647,7 @@ func (s *Service) finishSession(id string) {
 }
 
 func (s *Service) openOverlayWindow(app *application.App, session Session) error {
-	if app == nil {
-		return errors.New("截图覆盖层服务尚未就绪")
-	}
-	name := "capture-overlay-" + session.ID
-	bounds := screenBoundsToApplicationRect(session.Bounds)
-	window := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name:             name,
-		Title:            "Fancun - 截图覆盖层",
-		URL:              "/?view=capture-overlay&sessionId=" + url.QueryEscape(session.ID),
-		Width:            bounds.Width,
-		Height:           bounds.Height,
-		X:                bounds.X,
-		Y:                bounds.Y,
-		AlwaysOnTop:      true,
-		Frameless:        true,
-		DisableResize:    true,
-		BackgroundColour: application.NewRGB(244, 244, 245),
-		InitialPosition:  application.WindowXY,
-		Windows: application.WindowsWindow{
-			Theme:                             application.Light,
-			DisableIcon:                       true,
-			DisableFramelessWindowDecorations: true,
-		},
-	})
-	if window != nil {
-		window.SetBounds(bounds)
-	}
-	return nil
+	return errors.New("原生截图宿主未就绪，请检查 Fancun.CaptureHost.exe")
 }
 
 func (s *Service) overlaySessionsForDisplays(app *application.App, data []byte, bounds capturehistory.ScreenBounds, restoreMain bool) ([]overlaySession, error) {
