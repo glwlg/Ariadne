@@ -14,5 +14,8 @@
     <Compile Include="..\Fancun.CaptureHost\NetworkMiniModels.cs" Link="NetworkMiniModels.cs" />
     <Compile Include="..\Fancun.CaptureHost\NetworkMiniInteraction.cs" Link="NetworkMiniInteraction.cs" />
     <Compile Include="..\Fancun.CaptureHost\LivePinPolicy.cs" Link="LivePinPolicy.cs" />
+    <Compile Include="..\Fancun.CaptureHost\RegionRecordPolicy.cs" Link="RegionRecordPolicy.cs" />
+    <Compile Include="..\Fancun.CaptureHost\ScrollCaptureStitcher.cs" Link="ScrollCaptureStitcher.cs" />
+    <Compile Include="..\Fancun.CaptureHost\AnimatedGifWriter.cs" Link="AnimatedGifWriter.cs" />
   </ItemGroup>
 </Project>

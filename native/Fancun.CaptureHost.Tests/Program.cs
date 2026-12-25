@@ -236,7 +236,9 @@ internal static class Program
 
             NetworkMiniTests.Run();
             LivePinTests.Run();
-            Console.WriteLine("Capture, live PiP, and native network mini tests passed.");
+            RegionRecordTests.Run();
+            ScrollCaptureTests.Run();
+            Console.WriteLine("Capture, live PiP, region record, scroll capture, and native network mini tests passed.");
         }
         finally
         {

@@ -33,6 +33,7 @@ internal static partial class NativeMethods
     public const long WsExLayered = 0x00080000L;
     public const long WsExNoActivate = 0x08000000L;
     private const uint LwaAlpha = 0x00000002;
+    private const uint WdaExcludeFromCapture = 0x00000011;
     private const int DwmwaExtendedFrameBounds = 9;
     private const int DwmwaCloaked = 14;
     private const int DwmwaWindowCornerPreference = 33;
@@ -46,6 +47,20 @@ internal static partial class NativeMethods
     public static readonly IntPtr HwndTopMost = new(-1);
     public static readonly IntPtr HwndBottom = new(1);
     public const int WmNcLButtonDown = 0x00A1;
+    public const int WmHotkey = 0x0312;
+    public const uint VkF9 = 0x78;
+    public const uint VkF10 = 0x79;
+    public const int VkEscape = 0x1B;
+    public const int VkReturn = 0x0D;
+    public const int VkSpace = 0x20;
+    public const int VkRightButton = 0x02;
+    public const ushort VkPageDown = 0x22;
+    public const ushort VkDown = 0x28;
+    private const uint InputMouse = 0;
+    private const uint InputKeyboard = 1;
+    private const uint MouseEventfWheel = 0x0800;
+    private const uint KeyEventfKeyUp = 0x0002;
+    private const uint GaRoot = 2;
     private const int LogPixelsX = 88;
     private const int LogPixelsY = 90;
     private const uint Srccopy = 0x00CC0020;
@@ -72,6 +87,63 @@ internal static partial class NativeMethods
             return point;
         }
         return new POINT { X = 80, Y = 80 };
+    }
+
+    public static bool MoveCursor(int x, int y)
+    {
+        return SetCursorPos(x, y);
+    }
+
+    public static IntPtr RootWindowAtPoint(int x, int y)
+    {
+        var child = WindowFromPoint(new POINT { X = x, Y = y });
+        if (child == IntPtr.Zero)
+        {
+            return IntPtr.Zero;
+        }
+        var root = GetAncestor(child, GaRoot);
+        return root != IntPtr.Zero ? root : child;
+    }
+
+    public static bool SendMouseWheel(int wheelDelta)
+    {
+        var input = new INPUT
+        {
+            type = InputMouse,
+            u = new INPUTUNION
+            {
+                mi = new MOUSEINPUT
+                {
+                    dwFlags = MouseEventfWheel,
+                    mouseData = unchecked((uint)wheelDelta)
+                }
+            }
+        };
+        return SendInput(1, [input], Marshal.SizeOf<INPUT>()) == 1;
+    }
+
+    public static bool SendKeyTap(ushort virtualKey)
+    {
+        INPUT[] inputs =
+        [
+            new INPUT
+            {
+                type = InputKeyboard,
+                u = new INPUTUNION
+                {
+                    ki = new KEYBDINPUT { wVk = virtualKey }
+                }
+            },
+            new INPUT
+            {
+                type = InputKeyboard,
+                u = new INPUTUNION
+                {
+                    ki = new KEYBDINPUT { wVk = virtualKey, dwFlags = KeyEventfKeyUp }
+                }
+            }
+        ];
+        return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>()) == inputs.Length;
     }
 
     public static void PlaceWindowInPhysicalPixels(System.Windows.Window window, int x, int y, int width, int height)
@@ -551,6 +623,63 @@ internal static partial class NativeMethods
         SetWindowExStyle(hwnd, exStyle | WsExNoActivate | WsExToolWindow);
     }
 
+    public static void SetWindowClickThroughOverlay(System.Windows.Window window)
+    {
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+        var exStyle = GetWindowExStyle(hwnd);
+        SetWindowExStyle(hwnd, exStyle | WsExTransparent | WsExNoActivate | WsExToolWindow);
+    }
+
+    public static void SetWindowInteractiveOverlay(System.Windows.Window window)
+    {
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+        var exStyle = GetWindowExStyle(hwnd);
+        SetWindowExStyle(hwnd, (exStyle & ~WsExTransparent) | WsExNoActivate | WsExToolWindow);
+    }
+
+    public static bool IsVirtualKeyDown(int virtualKey)
+    {
+        return (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
+    }
+
+    public static bool TryRegisterGlobalHotKey(IntPtr hwnd, int id, uint modifiers, uint virtualKey)
+    {
+        return hwnd != IntPtr.Zero && RegisterHotKey(hwnd, id, modifiers, virtualKey);
+    }
+
+    public static void TryUnregisterGlobalHotKey(IntPtr hwnd, int id)
+    {
+        if (hwnd != IntPtr.Zero)
+        {
+            _ = UnregisterHotKey(hwnd, id);
+        }
+    }
+
+    public static void SetWindowExcludeFromCapture(System.Windows.Window window)
+    {
+        var hwnd = new WindowInteropHelper(window).Handle;
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+        try
+        {
+            _ = SetWindowDisplayAffinity(hwnd, WdaExcludeFromCapture);
+        }
+        catch
+        {
+            // Older Windows 10 builds may not support WDA_EXCLUDEFROMCAPTURE.
+        }
+    }
+
     public static void SetWindowLayeredAlpha(System.Windows.Window window, double opacity, bool clickThrough)
     {
         var hwnd = new WindowInteropHelper(window).Handle;
@@ -869,6 +998,34 @@ internal static partial class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint dwAffinity);
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetCursorPos(int x, int y);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(POINT point);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint cInputs, [In] INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentProcessId();
 
@@ -930,5 +1087,49 @@ internal static partial class NativeMethods
         public int Top;
         public int Right;
         public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT
+    {
+        public uint type;
+        public INPUTUNION u;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct INPUTUNION
+    {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+        [FieldOffset(0)] public HARDWAREINPUT hi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT
+    {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public UIntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KEYBDINPUT
+    {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public UIntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HARDWAREINPUT
+    {
+        public uint uMsg;
+        public ushort wParamL;
+        public ushort wParamH;
     }
 }

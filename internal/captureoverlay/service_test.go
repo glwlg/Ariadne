@@ -1684,6 +1684,23 @@ func TestCaptureNativeLivePinActionSucceedsWithoutPNG(t *testing.T) {
 	}
 }
 
+func TestCaptureNativeRecordActionSucceedsWithoutPNG(t *testing.T) {
+	service := NewService(nil, nil, nil)
+	result := service.captureNativeSelection(nativecapture.Response{
+		OK:      true,
+		Action:  "record",
+		Message: "已进入区域录屏",
+		Width:   800,
+		Height:  600,
+	}, ScreenshotPolicy{})
+	if !result.OK {
+		t.Fatalf("expected record action to succeed without PNG payload, got %#v", result)
+	}
+	if result.Message != "已进入区域录屏" || result.Width != 800 || result.Height != 600 {
+		t.Fatalf("unexpected record result: %#v", result)
+	}
+}
+
 func (s *Service) stageTestSession(t *testing.T, bounds capturehistory.ScreenBounds) Session {
 	return s.stageTestSessionWithNative(t, bounds, bounds)
 }
@@ -1823,6 +1840,42 @@ func waitForCondition(t *testing.T, timeout time.Duration, condition func() bool
 func sameRGBA(a color.Color, b color.RGBA) bool {
 	r, g, bl, alpha := a.RGBA()
 	return uint8(r>>8) == b.R && uint8(g>>8) == b.G && uint8(bl>>8) == b.B && uint8(alpha>>8) == b.A
+}
+
+func TestNativeScrollCaptureAndHistorySave(t *testing.T) {
+	dir := t.TempDir()
+	captures := capturehistory.NewServiceWithPaths(filepath.Join(dir, "capture_history.json"), filepath.Join(dir, "capture_images"))
+	service := NewService(captures, nil)
+
+	start := service.captureNativeSelection(nativecapture.Response{
+		OK:      true,
+		Action:  "scroll",
+		Message: "已开始滚动截图",
+		Width:   640,
+		Height:  800,
+	}, ScreenshotPolicy{})
+	if !start.OK || start.Width != 640 || start.Height != 800 {
+		t.Fatalf("unexpected scroll start result: %+v", start)
+	}
+
+	var buf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 120, 2600))
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode synthetic long png: %v", err)
+	}
+	tempPath := filepath.Join(t.TempDir(), "scroll.png")
+	if err := os.WriteFile(tempPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatalf("write temp png: %v", err)
+	}
+
+	resp := service.handleNativePinAction(nativecapture.PinActionRequest{
+		Action:    "scroll_save",
+		ImagePath: tempPath,
+	})
+	if !resp.OK || resp.Width != 120 || resp.Height != 2600 {
+		t.Fatalf("unexpected scroll_save response: %+v", resp)
+	}
+	waitCaptureHistoryCount(t, captures, 1)
 }
 
 var _ PinService = failingPinService{}

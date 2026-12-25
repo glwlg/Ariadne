@@ -39,6 +39,7 @@ type Request struct {
 	AutoPin             bool   `json:"autoPin"`
 	DirectClipboardCopy bool   `json:"directClipboardCopy"`
 	Quality             int    `json:"quality,omitempty"`
+	SaveDir             string `json:"saveDir,omitempty"`
 	CallbackPipeName    string `json:"callbackPipeName,omitempty"`
 }
 

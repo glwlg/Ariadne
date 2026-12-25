@@ -30,6 +30,8 @@ internal static class Program
         };
         app.Exit += (_, _) =>
         {
+            ScrollCaptureSession.StopAll();
+            RegionRecordSession.StopAll();
             LivePinWindow.CloseAll();
             LivePinKeepAliveManager.RestoreAllActive();
         };

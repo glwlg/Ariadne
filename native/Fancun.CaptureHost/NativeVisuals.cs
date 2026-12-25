@@ -143,6 +143,13 @@ internal static class NativeVisuals
                 AddPath(canvas, "M21 9 V6 A2 2 0 0 0 19 4 H4 A2 2 0 0 0 2 6 V16 A2 2 0 0 0 4 18 H8");
                 AddRectangle(canvas, 12, 13, 10, 7);
                 break;
+            case "video":
+                AddPath(canvas, "M22 8 L16 12 L22 16 V8 Z");
+                AddRectangle(canvas, 2, 6, 14, 12);
+                break;
+            case "chevrons-down":
+                AddPath(canvas, "M7 6 L12 11 L17 6 M7 13 L12 18 L17 13");
+                break;
             case "qr-code":
                 AddRectangle(canvas, 3, 3, 6, 6);
                 AddRectangle(canvas, 15, 3, 6, 6);

@@ -341,7 +341,7 @@ internal sealed class OverlayWindow : Window
         _hint.IsHitTestVisible = false;
         _hint.Child = new TextBlock
         {
-            Text = "拖拽选择区域  Enter 复制  Shift+Enter 打码  P 贴图  F 实时浮窗  Q 扫码  R/A/L 标注  B/H/M 画笔  T/N/E 文字  C 取色并退出  Shift 切换 RGB/HEX",
+            Text = "拖拽选择区域  Enter 复制  Shift+Enter 打码  P 贴图  F 实时浮窗  G 区域录屏  Q 扫码  R/A/L 标注  B/H/M 画笔  T/N/E 文字  C 取色并退出  Shift 切换 RGB/HEX",
             Foreground = NativeVisuals.Brush(63, 63, 70),
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap
@@ -460,6 +460,8 @@ internal sealed class OverlayWindow : Window
         primary.Children.Add(ActionButton("lucide:shield-check", "打码并复制 (Shift+Enter)", () => Finish("redact_copy")));
         primary.Children.Add(ActionButton("lucide:pin", "贴图 (P)", () => Finish("pin")));
         primary.Children.Add(ActionButton("lucide:picture-in-picture-2", "实时浮窗 / 画中画 (F)", () => Finish("live_pin")));
+        primary.Children.Add(ActionButton("lucide:chevrons-down", "滚动截图 (S)", () => Finish("scroll")));
+        primary.Children.Add(ActionButton("lucide:video", "区域录屏 (G)", () => Finish("record")));
         panel.Children.Add(primary);
 
         var secondary = _secondaryToolbarRow;
@@ -909,6 +911,18 @@ internal sealed class OverlayWindow : Window
         if (eventArgs.Key == Key.F)
         {
             Finish("live_pin");
+            eventArgs.Handled = true;
+            return;
+        }
+        if (eventArgs.Key == Key.G)
+        {
+            Finish("record");
+            eventArgs.Handled = true;
+            return;
+        }
+        if (eventArgs.Key == Key.S)
+        {
+            Finish("scroll");
             eventArgs.Handled = true;
             return;
         }
@@ -1968,6 +1982,16 @@ internal sealed class OverlayWindow : Window
             FinishLivePin(physical, totalStarted);
             return;
         }
+        if (action == "record")
+        {
+            FinishRegionRecord(physical, totalStarted);
+            return;
+        }
+        if (action == "scroll")
+        {
+            FinishScrollCapture(physical, totalStarted);
+            return;
+        }
 
         var savedPath = "";
         if (action == "save_as")
@@ -2109,6 +2133,54 @@ internal sealed class OverlayWindow : Window
             PinPositioned = true,
             PinX = pinX,
             PinY = pinY,
+            TotalMs = Environment.TickCount64 - totalStarted
+        });
+    }
+
+    private void FinishRegionRecord(Int32Rect physical, long totalStarted)
+    {
+        var recX = _capture.Bounds.X + physical.X;
+        var recY = _capture.Bounds.Y + physical.Y;
+        var selectionRect = new PixelRect(recX, recY, physical.Width, physical.Height);
+        if (!RegionRecordSession.TryStart(selectionRect, _request.SaveDir, out var error))
+        {
+            ShowFeedback(string.IsNullOrWhiteSpace(error) ? "无法启动区域录屏" : error);
+            return;
+        }
+
+        Complete(new CaptureResponse
+        {
+            Ok = true,
+            Action = "record",
+            Message = "已进入区域录屏",
+            X = recX,
+            Y = recY,
+            Width = physical.Width,
+            Height = physical.Height,
+            TotalMs = Environment.TickCount64 - totalStarted
+        });
+    }
+
+    private void FinishScrollCapture(Int32Rect physical, long totalStarted)
+    {
+        var scrollX = _capture.Bounds.X + physical.X;
+        var scrollY = _capture.Bounds.Y + physical.Y;
+        var selectionRect = new PixelRect(scrollX, scrollY, physical.Width, physical.Height);
+        if (!ScrollCaptureSession.TryStart(selectionRect, _request, out var error))
+        {
+            ShowFeedback(string.IsNullOrWhiteSpace(error) ? "无法启动滚动截图" : error);
+            return;
+        }
+
+        Complete(new CaptureResponse
+        {
+            Ok = true,
+            Action = "scroll",
+            Message = "已开始滚动截图",
+            X = scrollX,
+            Y = scrollY,
+            Width = physical.Width,
+            Height = physical.Height,
             TotalMs = Environment.TickCount64 - totalStarted
         });
     }

@@ -295,6 +295,7 @@ func nativeCaptureRequest(policy ScreenshotPolicy) nativecapture.Request {
 		AutoPin:             policy.AutoPin,
 		DirectClipboardCopy: !redactionPolicyEnabled(policy),
 		Quality:             policy.Quality,
+		SaveDir:             policy.SaveDir,
 	}
 }
 
@@ -558,6 +559,22 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 		return CaptureResult{
 			OK:      true,
 			Message: firstNonEmpty(response.Message, "已创建实时浮窗"),
+			Width:   response.Width,
+			Height:  response.Height,
+		}
+	}
+	if action == "record" {
+		return CaptureResult{
+			OK:      true,
+			Message: firstNonEmpty(response.Message, "已进入区域录屏"),
+			Width:   response.Width,
+			Height:  response.Height,
+		}
+	}
+	if action == "scroll" {
+		return CaptureResult{
+			OK:      true,
+			Message: firstNonEmpty(response.Message, "已开始滚动截图"),
 			Width:   response.Width,
 			Height:  response.Height,
 		}
@@ -864,8 +881,52 @@ func (s *Service) handleNativePinAction(request nativecapture.PinActionRequest) 
 		return s.handleNativeRedactCopyAction(request)
 	case "qr_copy":
 		return s.handleNativeQRCopyAction(request)
+	case "scroll_save":
+		return s.handleNativeScrollSaveAction(request)
 	default:
 		return nativecapture.PinActionResponse{OK: false, Message: "不支持的贴图动作"}
+	}
+}
+
+func (s *Service) handleNativeScrollSaveAction(request nativecapture.PinActionRequest) nativecapture.PinActionResponse {
+	imagePath := strings.TrimSpace(request.ImagePath)
+	if imagePath == "" {
+		return nativecapture.PinActionResponse{OK: false, Message: "缺少滚动截图数据"}
+	}
+	pngBytes, err := os.ReadFile(imagePath)
+	if err != nil || len(pngBytes) == 0 {
+		if err == nil {
+			err = errors.New("滚动截图数据为空")
+		}
+		return nativecapture.PinActionResponse{OK: false, Message: "读取滚动截图失败: " + err.Error()}
+	}
+	config, err := png.DecodeConfig(bytes.NewReader(pngBytes))
+	if err != nil || config.Width <= 0 || config.Height <= 0 {
+		return nativecapture.PinActionResponse{OK: false, Message: "滚动截图尺寸无效"}
+	}
+
+	policy := s.screenshotPolicy()
+	savedPath := ""
+	tags := []string{"overlay", "scroll", "copy"}
+	if policy.AutoSave {
+		if targetPath, err := autoSavePath(policy, time.Now()); err == nil {
+			if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err == nil {
+				if err := os.WriteFile(targetPath, pngBytes, 0o644); err == nil {
+					savedPath = targetPath
+					tags = appendUnique(tags, "save")
+				}
+			}
+		}
+	}
+	if s.captures != nil {
+		s.captures.AddPNG(append([]byte(nil), pngBytes...), config.Width, config.Height, "native_scroll_capture", savedPath, tags)
+	}
+	return nativecapture.PinActionResponse{
+		OK:               true,
+		Message:          "已保存滚动截图",
+		Width:            config.Width,
+		Height:           config.Height,
+		ClipboardWritten: true,
 	}
 }
 
@@ -1941,6 +2002,10 @@ func normalizeAction(action string) string {
 		return "pin"
 	case "live_pin", "pip":
 		return "live_pin"
+	case "record", "region_record":
+		return "record"
+	case "scroll", "scroll_capture":
+		return "scroll"
 	case "qr":
 		return "qr"
 	case "ocr":
