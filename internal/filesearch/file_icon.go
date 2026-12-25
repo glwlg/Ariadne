@@ -183,6 +183,21 @@ func (s *FileIconStore) AssetHandler(next http.Handler) http.Handler {
 	})
 }
 
+func (s *FileIconStore) PNGByKey(key string) ([]byte, bool) {
+	if s == nil || !validFileIconKey(key) {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if elem, ok := s.byKey[key]; ok {
+		asset := elem.Value.(*iconCacheEntry).pngBytes
+		if len(asset) > 0 {
+			return asset, true
+		}
+	}
+	return nil, false
+}
+
 func fileIconIdentity(path string, isDirectory bool) string {
 	if isDirectory {
 		return "directory"

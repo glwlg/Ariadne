@@ -2,13 +2,14 @@ package main
 
 import (
 	"context"
-	"embed"
+	_ "embed"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -24,8 +25,20 @@ import (
 	"fancun/internal/captureoverlay"
 
 	"fancun/internal/clipboardhistory"
+	"fancun/internal/contracts"
 
 	"fancun/internal/filesearch"
+	"fancun/internal/fluidlauncher"
+	airplayui "fancun/internal/fluidtools/airplay"
+	apitestingui "fancun/internal/fluidtools/apitesting"
+	captureui "fancun/internal/fluidtools/capture"
+	clipboardui "fancun/internal/fluidtools/clipboard"
+	hostsui "fancun/internal/fluidtools/hosts"
+	"fancun/internal/fluidtools/jsoncmp"
+	"fancun/internal/fluidtools/netmon"
+	pinnedui "fancun/internal/fluidtools/pinned"
+	settingsui "fancun/internal/fluidtools/settings"
+	workflowui "fancun/internal/fluidtools/workflow"
 
 	"fancun/internal/hosts"
 	"fancun/internal/imageindex"
@@ -51,9 +64,6 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
-//go:embed all:frontend/dist
-var assets embed.FS
-
 //go:embed assets/logo.png
 var appIcon []byte
 
@@ -63,6 +73,9 @@ var trayIcon []byte
 var appVersion = "dev"
 
 func main() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
 	if _, err := handleRestartReplacementArgs(os.Args[1:], os.Getpid(), waitForRestartReplacementProcess); err != nil {
 		fmt.Fprintf(os.Stderr, "Fancun restart replacement: %v\n", err)
 	}
@@ -105,6 +118,12 @@ func main() {
 		log.Printf("start app log: %v", err)
 	} else {
 		log.SetOutput(io.MultiWriter(os.Stderr, logService))
+		if logDir := strings.TrimSpace(logService.Status().Directory); logDir != "" {
+			if crashFile, err := os.OpenFile(filepath.Join(logDir, "crash.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+				_ = debug.SetCrashOutput(crashFile, debug.CrashOptions{})
+				_ = crashFile.Close()
+			}
+		}
 		log.Println("Fancun starting")
 	}
 	appService := apps.NewService()
@@ -252,33 +271,6 @@ func main() {
 				log.Printf("stop app log: %v", err)
 			}
 		},
-		Services: []application.Service{
-			application.NewService(searchService),
-			application.NewService(pluginService),
-			application.NewService(launcherService),
-			application.NewService(clipboardService),
-			application.NewService(captureService),
-			application.NewService(captureOverlayService),
-			application.NewService(pinnedImageService),
-			application.NewService(hostsService),
-			application.NewService(jsonCompareService),
-			application.NewService(apiTestingService),
-			application.NewService(airplayService),
-			application.NewService(networkMonitorService),
-			application.NewService(qrScanService),
-			application.NewService(ocrService),
-			application.NewService(imageIndexService),
-			application.NewService(workflowService),
-			application.NewService(secretsService),
-			application.NewService(migrationService),
-			application.NewService(releaseService),
-			application.NewService(toolWindowService),
-			application.NewService(settingsService),
-			application.NewService(platformService),
-		},
-		Assets: application.AssetOptions{
-			Handler: captureoverlay.CaptureOverlayAssetHandler(captureOverlayService, fileSearchService.FileIconAssetHandler(application.AssetFileServerFS(assets))),
-		},
 	})
 	appUpdateService, err := appupdate.Configure(app.Updater, appVersion, func() error {
 		checkpoint := releaseService.CreateRollbackCheckpoint(release.BackupRequest{Reason: "pre_app_update:" + appVersion})
@@ -290,11 +282,20 @@ func main() {
 	if err != nil {
 		log.Printf("configure updater: %v", err)
 	}
-	app.RegisterService(application.NewService(appUpdateService))
-	app.HandleStream(networkmonitor.TelemetryStreamName, func(connection *application.StreamConn) {
-		networkmonitor.HandleTelemetryStream(networkMonitorService, connection)
-	})
 	captureOverlayService.Attach(app)
+	readClipboardText := func() string {
+		if app.Clipboard == nil {
+			return ""
+		}
+		text, _ := app.Clipboard.Text()
+		return text
+	}
+	writeClipboardText := func(text string) bool {
+		if app.Clipboard == nil {
+			return false
+		}
+		return app.Clipboard.SetText(text)
+	}
 	search.RegisterProgressHandler(searchService, func(progress search.Progress) {
 		app.Event.Emit("fancun:search-progress", progress)
 	})
@@ -311,7 +312,150 @@ func main() {
 			imageIndexService.RemoveBySource(imageindex.SourceClipboardHistory, id)
 		}
 	})
+	pinnedImageService.SetWindowOpener(func(app *application.App, pin pinnedimage.PinnedImage) error {
+		pinnedui.OpenWindow(app, pinnedui.Deps{
+			Pinned:   pinnedImageService,
+			OCR:      ocrService,
+			CopyText: writeClipboardText,
+		}, pin)
+		return nil
+	})
 	pinnedImageService.Attach(app)
+	launcherController := fluidlauncher.NewController(fluidlauncher.Deps{
+		Search:     searchService,
+		FileSearch: fileSearchService,
+		ActionDeps: fluidlauncher.ActionDeps{
+			Platform:       platformService,
+			Capture:        captureService,
+			Clipboard:      clipboardService,
+			Pinned:         pinnedImageService,
+			QRScan:         qrScanService,
+			ImageIndex:     imageIndexService,
+			Workflow:       workflowService,
+			CaptureOverlay: captureOverlayService,
+			OpenToolView: func(view string) bool {
+				return toolWindowService.Open(view).OK
+			},
+			RecordResultUse: func(resultID string) {
+				_, _ = searchService.RecordUse(resultID)
+			},
+			SetResultFavorite: func(resultID string, favorite bool) bool {
+				_, err := searchService.SetFavorite(resultID, favorite)
+				return err == nil
+			},
+			ReadClipboardText:  readClipboardText,
+			WriteClipboardText: writeClipboardText,
+		},
+		ToggleHotkey: func() string {
+			return settingsService.GetSettings().Hotkeys.ToggleWindow
+		},
+		OnRequestHide: func() {
+			toolWindowService.HideLauncher(true)
+		},
+		OnDidResize: func() {
+			toolWindowService.NoteLauncherResize()
+		},
+	})
+	toolWindowService.SetLauncherHost(toolwindows.LauncherHost{
+		CreateWindow: launcherController.CreateWindow,
+		OnShow:       launcherController.OnShow,
+		OnHide:       launcherController.OnHide,
+	})
+	toolWindowService.SetToolWindowContentFactory(func(view string) (application.Content, func(), bool) {
+		switch view {
+		case "network-monitor":
+			content, refresh := netmon.NewContent(netmon.Deps{
+				Monitor:    networkMonitorService,
+				FileSearch: fileSearchService,
+				OpenMini:   func() bool { return toolWindowService.Open("network-mini").OK },
+				CloseMini:  func() bool { return toolWindowService.CloseNetworkMini().OK },
+				MiniVisible: func() bool {
+					return toolWindowService.NetworkMiniStatus().Visible
+				},
+			})
+			return content, refresh, true
+		case "network-mini":
+			content, refresh := netmon.NewMiniContent(netmon.Deps{
+				Monitor:    networkMonitorService,
+				FileSearch: fileSearchService,
+			})
+			return content, refresh, true
+		case "airplay":
+			content, refresh := airplayui.NewContent(airplayui.Deps{
+				AirPlay:  airplayService,
+				CopyText: writeClipboardText,
+			})
+			return content, refresh, true
+		case "json-compare":
+			content, refresh := jsoncmp.NewContent(jsoncmp.Deps{
+				Compare:  jsonCompareService,
+				CopyText: writeClipboardText,
+			})
+			return content, refresh, true
+		case "capture":
+			content, refresh := captureui.NewContent(captureui.Deps{
+				Capture:            captureService,
+				Pinned:             pinnedImageService,
+				OCR:                ocrService,
+				QRScan:             qrScanService,
+				ImageIndex:         imageIndexService,
+				OpenCaptureOverlay: func() bool { return captureOverlayService.Open().OK },
+				CopyText:           writeClipboardText,
+				OpenPath: func(path string) {
+					_ = platformService.ExecuteAction(contracts.PreviewAction{
+						ID:      "open",
+						Kind:    contracts.ActionOpen,
+						Payload: map[string]interface{}{"path": path},
+					})
+				},
+			})
+			return content, refresh, true
+		case "clipboard":
+			content, refresh := clipboardui.NewContent(clipboardui.Deps{
+				Clipboard: clipboardService,
+				Pinned:    pinnedImageService,
+				OCR:       ocrService,
+				CopyText:  writeClipboardText,
+			})
+			return content, refresh, true
+		case "hosts":
+			content, refresh := hostsui.NewContent(hostsui.Deps{
+				Hosts:    hostsService,
+				CopyText: writeClipboardText,
+			})
+			return content, refresh, true
+		case "workflow":
+			content, refresh := workflowui.NewContent(workflowui.Deps{
+				Workflows:     workflowService,
+				ReadClipboard: readClipboardText,
+				CopyText:      writeClipboardText,
+			})
+			return content, refresh, true
+		case "settings":
+			content, refresh := settingsui.NewContent(settingsui.Deps{
+				Settings:    settingsService,
+				Secrets:     secretsService,
+				Plugins:     pluginService,
+				FileSearch:  fileSearchService,
+				ToolWindows: toolWindowService,
+				Platform:    platformService,
+				Migration:   migrationService,
+				Release:     releaseService,
+				AppUpdate:   appUpdateService,
+				OCR:         ocrService,
+				CopyText:    writeClipboardText,
+			})
+			return content, refresh, true
+		case "api-testing":
+			content, refresh := apitestingui.NewContent(apitestingui.Deps{
+				API:      apiTestingService,
+				CopyText: writeClipboardText,
+			})
+			return content, refresh, true
+		default:
+			return nil, nil, false
+		}
+	})
 	toolWindowService.Attach(app)
 
 	settings.RegisterChangeHandler(settingsService, func(next settings.AppSettings) {

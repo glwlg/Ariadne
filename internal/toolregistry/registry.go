@@ -29,3 +29,12 @@ func Lookup(view string) (Definition, bool) {
 	definition, ok := definitions[view]
 	return definition, ok
 }
+
+func ViewForCommand(command string) (string, bool) {
+	for view, definition := range definitions {
+		if definition.Command == command {
+			return view, true
+		}
+	}
+	return "", false
+}

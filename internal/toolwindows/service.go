@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,9 +88,22 @@ type networkMiniConfig struct {
 
 type FullscreenDetector func() (bool, error)
 
+type LauncherHost struct {
+	CreateWindow func(app *application.App, name string, hidden bool) application.Window
+	OnShow       func(reset bool)
+	OnHide       func()
+}
+
+type ToolWindowContentFactory func(view string) (application.Content, func(), bool)
+
 type Service struct {
 	mu                   sync.RWMutex
 	app                  *application.App
+	launcherHost         LauncherHost
+	toolContentFactory   ToolWindowContentFactory
+	toolRefreshers       map[string]func()
+	toolWindows          map[string]application.Window
+	memoryReclaimTimer   *time.Timer
 	windowIcon           []byte
 	networkMiniPath      string
 	networkMiniConfig    networkMiniConfig
@@ -243,6 +255,37 @@ func (s *Service) SetWindowIcon(icon []byte) {
 	s.mu.Unlock()
 }
 
+func (s *Service) SetLauncherHost(host LauncherHost) {
+	s.mu.Lock()
+	s.launcherHost = host
+	s.mu.Unlock()
+}
+
+func (s *Service) SetToolWindowContentFactory(factory ToolWindowContentFactory) {
+	s.mu.Lock()
+	s.toolContentFactory = factory
+	if s.toolRefreshers == nil {
+		s.toolRefreshers = make(map[string]func())
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) NoteLauncherResize() {
+	s.noteLauncherResize()
+}
+
+func (s *Service) HideLauncher(restoreFocus bool) {
+	s.mu.RLock()
+	app := s.app
+	s.mu.RUnlock()
+	if app == nil {
+		return
+	}
+	if existing, ok := app.Window.Get(launcherWindowName); ok {
+		s.hideLauncherWindow(existing, restoreFocus)
+	}
+}
+
 func (s *Service) Open(view string) OpenResult {
 	view = normalizeView(view)
 	if view == "" {
@@ -298,47 +341,40 @@ func (s *Service) ShowLauncher() OpenResult {
 		s.captureAndNoteLauncherShown(existing)
 		existing.Restore()
 		existing.SetAlwaysOnTop(false)
-		launcherwindow.ApplyPlacement(existing, app.Screen.GetPrimary())
+		launcherwindow.ApplyPlacement(existing, primaryScreenFor(app))
 		existing.Show().Focus()
-		focusLauncher(existing)
+		s.notifyLauncherShown(existing, false)
 		return OpenResult{OK: true, Message: "启动器已打开", View: "launcher"}
 	}
 
 	s.captureAndNoteLauncherShown(nil)
 	window := s.createLauncherWindow(app, false)
-	launcherwindow.ApplyCollapsed(window, app.Screen.GetPrimary())
+	if window == nil {
+		return OpenResult{OK: false, Message: "启动器窗口宿主尚未就绪", View: "launcher"}
+	}
+	launcherwindow.ApplyCollapsed(window, primaryScreenFor(app))
 	window.Show().Focus()
-	focusLauncher(window)
+	s.notifyLauncherShown(window, false)
 	return OpenResult{OK: true, Message: "启动器已打开", View: "launcher"}
 }
 
 func (s *Service) createLauncherWindow(app *application.App, hidden bool) application.Window {
-	launcherPosition, launcherX, launcherY, launcherScreen := launcherwindow.InitialPlacement(app.Screen.GetPrimary())
-	window := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name:             launcherWindowName,
-		Title:            "Fancun",
-		URL:              "/?view=launcher",
-		Width:            launcherwindow.Width,
-		Height:           launcherwindow.CollapsedHeight,
-		X:                launcherX,
-		Y:                launcherY,
-		AlwaysOnTop:      false,
-		Frameless:        true,
-		DisableResize:    false,
-		BackgroundType:   application.BackgroundTypeTransparent,
-		BackgroundColour: application.NewRGBA(0, 0, 0, 0),
-		InitialPosition:  launcherPosition,
-		Screen:           launcherScreen,
-		Hidden:           hidden,
-		Windows: application.WindowsWindow{
-			Theme:                             application.Light,
-			DisableIcon:                       true,
-			DisableFramelessWindowDecorations: true,
-			HiddenOnTaskbar:                   true,
-		},
-	})
+	s.mu.RLock()
+	customCreate := s.launcherHost.CreateWindow
+	s.mu.RUnlock()
+	if customCreate == nil {
+		return nil
+	}
+	window := customCreate(app, launcherWindowName, hidden)
 	s.bindLauncherHooks(window)
 	return window
+}
+
+func primaryScreenFor(app *application.App) *application.Screen {
+	if app == nil || app.Screen == nil {
+		return nil
+	}
+	return app.Screen.GetPrimary()
 }
 
 func (s *Service) bindLauncherHooks(window application.Window) {
@@ -548,8 +584,33 @@ func (s *Service) hideLauncherWindow(window application.Window, restoreFocus boo
 		window.SetAlwaysOnTop(false)
 		window.Hide()
 	}
+	s.notifyLauncherHidden()
 	if restoreFocus && prev != 0 {
 		s.restoreForeground(prev)
+	}
+}
+
+func (s *Service) notifyLauncherShown(window application.Window, reset bool) {
+	s.mu.RLock()
+	onShow := s.launcherHost.OnShow
+	s.mu.RUnlock()
+	if onShow != nil {
+		onShow(reset)
+	}
+	s.mu.Lock()
+	if s.memoryReclaimTimer != nil {
+		s.memoryReclaimTimer.Stop()
+		s.memoryReclaimTimer = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) notifyLauncherHidden() {
+	s.mu.RLock()
+	onHide := s.launcherHost.OnHide
+	s.mu.RUnlock()
+	if onHide != nil {
+		onHide()
 	}
 }
 
@@ -559,10 +620,28 @@ func (s *Service) handleLauncherHidden() {
 	prev := s.launcherPrevHWND
 	s.launcherPrevHWND = 0
 	stopping := s.launcherStopping
+	onHide := s.launcherHost.OnHide
 	s.mu.Unlock()
+	if onHide != nil {
+		onHide()
+	}
 	if !stopping && prev != 0 {
 		s.restoreForeground(prev)
 	}
+	if !stopping {
+		s.scheduleMemoryReclaim(3 * time.Second)
+	}
+}
+
+func (s *Service) scheduleMemoryReclaim(delay time.Duration) {
+	s.mu.Lock()
+	if s.memoryReclaimTimer != nil {
+		s.memoryReclaimTimer.Stop()
+	}
+	s.memoryReclaimTimer = time.AfterFunc(delay, func() {
+		reclaimProcessMemory()
+	})
+	s.mu.Unlock()
 }
 
 func (s *Service) OpenFromShell(view string) bool {
@@ -744,6 +823,12 @@ func (s *Service) open(view string) error {
 
 	name := "tool-" + view
 	if existing, ok := app.Window.Get(name); ok {
+		s.mu.RLock()
+		refresh := s.toolRefreshers[name]
+		s.mu.RUnlock()
+		if refresh != nil {
+			go refresh()
+		}
 		if view == networkMiniView {
 			s.applyNetworkMiniPlacement(existing, app)
 			existing.SetAlwaysOnTop(true).Show()
@@ -753,6 +838,17 @@ func (s *Service) open(view string) error {
 			s.applyOrdinaryWindowPolicy(existing)
 		}
 		return nil
+	}
+
+	s.mu.RLock()
+	factory := s.toolContentFactory
+	s.mu.RUnlock()
+	if factory == nil {
+		return errors.New("Fancun 原生窗口工厂尚未就绪")
+	}
+	content, refresh, ok := factory(view)
+	if !ok || content == nil {
+		return fmt.Errorf("未注册原生窗口视图：%s", view)
 	}
 
 	width, height := toolSize(view)
@@ -769,14 +865,16 @@ func (s *Service) open(view string) error {
 		x = frame.X
 		y = frame.Y
 	}
-	background := application.NewRGB(244, 244, 245)
+	bgType := application.BackgroundTypeSolid
+	background := application.NewRGB(248, 250, 252)
 	if view == networkMiniView {
+		bgType = application.BackgroundTypeTransparent
 		background = application.NewRGBA(0, 0, 0, 0)
 	}
-	window := app.Window.NewWithOptions(application.WebviewWindowOptions{
+	window := app.Window.NewFluidUIWindow(application.FluidUIWindowOptions{
 		Name:             name,
 		Title:            toolTitle(view),
-		URL:              "/?view=" + url.QueryEscape(view),
+		Content:          content,
 		Width:            width,
 		Height:           height,
 		MinWidth:         minWidth(view),
@@ -786,6 +884,7 @@ func (s *Service) open(view string) error {
 		AlwaysOnTop:      alwaysOnTop(view),
 		Frameless:        frameless(view),
 		DisableResize:    disableResize(view),
+		BackgroundType:   bgType,
 		BackgroundColour: background,
 		InitialPosition:  position,
 		X:                x,
@@ -798,6 +897,28 @@ func (s *Service) open(view string) error {
 			HiddenOnTaskbar:                   hiddenOnTaskbar(view),
 		},
 	})
+	s.mu.Lock()
+	if s.toolWindows == nil {
+		s.toolWindows = make(map[string]application.Window)
+	}
+	s.toolWindows[name] = window
+	if refresh != nil {
+		if s.toolRefreshers == nil {
+			s.toolRefreshers = make(map[string]func())
+		}
+		s.toolRefreshers[name] = refresh
+	}
+	s.mu.Unlock()
+
+	window.RegisterHook(events.Common.WindowClosing, func(*application.WindowEvent) {
+		s.mu.Lock()
+		if s.toolWindows[name] == window {
+			delete(s.toolWindows, name)
+			delete(s.toolRefreshers, name)
+		}
+		s.mu.Unlock()
+		s.scheduleMemoryReclaim(700 * time.Millisecond)
+	})
 
 	if view == networkMiniView {
 		s.applyNetworkMiniPlacement(window, app)
@@ -807,13 +928,6 @@ func (s *Service) open(view string) error {
 		s.applyOrdinaryWindowPolicy(window)
 	}
 	return nil
-}
-
-func focusLauncher(window application.Window) {
-	if window == nil {
-		return
-	}
-	window.ExecJS(`window.dispatchEvent(new CustomEvent("fancun:focus-launcher", { detail: { selectAll: true } }));`)
 }
 
 func normalizeView(view string) string {
@@ -1442,7 +1556,7 @@ func networkMiniWindow(app *application.App) (application.Window, bool) {
 }
 
 func (s *Service) shouldReapplyNetworkMiniPlacement(app *application.App) bool {
-	if app == nil {
+	if app == nil || app.Screen == nil {
 		return false
 	}
 	return s.shouldReapplyNetworkMiniPlacementForLayout(networkMiniScreenLayoutSignature(app.Screen.GetAll(), app.Screen.GetPrimary()))
@@ -1459,7 +1573,7 @@ func (s *Service) shouldReapplyNetworkMiniPlacementForLayout(layout string) bool
 }
 
 func (s *Service) markNetworkMiniLayoutRefreshed(app *application.App) {
-	if app == nil {
+	if app == nil || app.Screen == nil {
 		return
 	}
 	layout := networkMiniScreenLayoutSignature(app.Screen.GetAll(), app.Screen.GetPrimary())
@@ -1577,7 +1691,7 @@ func (s *Service) markNetworkMiniVisible() {
 }
 
 func screenForNetworkMini(app *application.App, config networkMiniConfig) *application.Screen {
-	if app == nil {
+	if app == nil || app.Screen == nil {
 		return nil
 	}
 	cursor, cursorOK := networkMiniCursorPoint()
@@ -1695,7 +1809,7 @@ func pointDistanceToRectSquared(point application.Point, rect application.Rect) 
 }
 
 func enrichNetworkMiniStatus(status *NetworkMiniStatus, app *application.App, config networkMiniConfig) {
-	if status == nil || app == nil {
+	if status == nil || app == nil || app.Screen == nil {
 		return
 	}
 	screens := app.Screen.GetAll()

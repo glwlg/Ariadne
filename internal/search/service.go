@@ -92,6 +92,10 @@ func (s *Service) SearchProgressively(ctx context.Context, query, requestID stri
 	})
 }
 
+func (s *Service) SearchWithProgress(ctx context.Context, query string, onProgress func(contracts.SearchResponse)) contracts.SearchResponse {
+	return s.search(ctx, query, onProgress)
+}
+
 func (s *Service) search(ctx context.Context, query string, progress func(contracts.SearchResponse)) contracts.SearchResponse {
 	if ctx == nil {
 		ctx = context.Background()

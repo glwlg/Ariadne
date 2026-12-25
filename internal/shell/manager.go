@@ -504,10 +504,8 @@ func (m *Manager) openView(view string) {
 	}
 	window.Show().Focus()
 	window.EmitEvent(navigateEvent, view)
-	window.ExecJS(fmt.Sprintf("window.dispatchEvent(new CustomEvent(%q, { detail: %q }));", navigateEvent, view))
 	if view == "launcher" {
 		window.EmitEvent("fancun:focus-launcher", map[string]any{"selectAll": true})
-		window.ExecJS(`window.dispatchEvent(new CustomEvent("fancun:focus-launcher", { detail: { selectAll: true } }));`)
 	}
 }
 
@@ -541,7 +539,7 @@ func viewSize(view string) (int, int) {
 }
 
 func primaryScreen(app *application.App) *application.Screen {
-	if app == nil {
+	if app == nil || app.Screen == nil {
 		return nil
 	}
 	return app.Screen.GetPrimary()

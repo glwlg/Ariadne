@@ -238,6 +238,13 @@ func (s *Service) ResolveFileIcon(path string) *contracts.IconAsset {
 	return s.fileIcons.Resolve(path, false)
 }
 
+func (s *Service) ResolveFileIconPNG(cacheKey string) ([]byte, bool) {
+	if s == nil || s.fileIcons == nil {
+		return nil, false
+	}
+	return s.fileIcons.PNGByKey(cacheKey)
+}
+
 func (s *Service) StartIndexing() FileIndexStatus {
 	s.startIndexing(true)
 	return s.Status()
