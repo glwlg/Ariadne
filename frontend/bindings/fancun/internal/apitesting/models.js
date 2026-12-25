@@ -146,6 +146,76 @@ export class AssertionResult {
     }
 }
 
+export class AuthConfig {
+    /**
+     * Creates a new AuthConfig instance.
+     * @param {Partial<AuthConfig>} [$$source = {}] - The source object to create the AuthConfig.
+     */
+    constructor($$source = {}) {
+        if (!("type" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["type"] = "";
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["token"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["username"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["password"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["key"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["value"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["in"] = undefined;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new AuthConfig instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {AuthConfig}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new AuthConfig(/** @type {Partial<AuthConfig>} */($$parsedSource));
+    }
+}
+
 export class Collection {
     /**
      * Creates a new Collection instance.
@@ -165,6 +235,20 @@ export class Collection {
              * @type {string}
              */
             this["name"] = "";
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {AuthConfig | null | undefined}
+             */
+            this["auth"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {Header[] | undefined}
+             */
+            this["headers"] = undefined;
         }
         if (!("variables" in $$source)) {
             /**
@@ -228,21 +312,322 @@ export class Collection {
         const $$createField2_0 = $$createType1;
         const $$createField3_0 = $$createType3;
         const $$createField4_0 = $$createType5;
-        const $$createField5_0 = $$createType6;
+        const $$createField5_0 = $$createType7;
+        const $$createField6_0 = $$createType9;
+        const $$createField7_0 = $$createType10;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("auth" in $$parsedSource) {
+            $$parsedSource["auth"] = $$createField2_0($$parsedSource["auth"]);
+        }
+        if ("headers" in $$parsedSource) {
+            $$parsedSource["headers"] = $$createField3_0($$parsedSource["headers"]);
+        }
         if ("variables" in $$parsedSource) {
-            $$parsedSource["variables"] = $$createField2_0($$parsedSource["variables"]);
+            $$parsedSource["variables"] = $$createField4_0($$parsedSource["variables"]);
         }
         if ("environments" in $$parsedSource) {
-            $$parsedSource["environments"] = $$createField3_0($$parsedSource["environments"]);
+            $$parsedSource["environments"] = $$createField5_0($$parsedSource["environments"]);
         }
         if ("requests" in $$parsedSource) {
-            $$parsedSource["requests"] = $$createField4_0($$parsedSource["requests"]);
+            $$parsedSource["requests"] = $$createField6_0($$parsedSource["requests"]);
         }
         if ("git" in $$parsedSource) {
-            $$parsedSource["git"] = $$createField5_0($$parsedSource["git"]);
+            $$parsedSource["git"] = $$createField7_0($$parsedSource["git"]);
         }
         return new Collection(/** @type {Partial<Collection>} */($$parsedSource));
+    }
+}
+
+export class CollectionRunItem {
+    /**
+     * Creates a new CollectionRunItem instance.
+     * @param {Partial<CollectionRunItem>} [$$source = {}] - The source object to create the CollectionRunItem.
+     */
+    constructor($$source = {}) {
+        if (!("requestId" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["requestId"] = "";
+        }
+        if (!("name" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["name"] = "";
+        }
+        if (!("folder" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["folder"] = "";
+        }
+        if (!("method" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["method"] = "";
+        }
+        if (!("requestUrl" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["requestUrl"] = "";
+        }
+        if (!("ok" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["ok"] = false;
+        }
+        if (!("statusCode" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["statusCode"] = 0;
+        }
+        if (!("statusText" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["statusText"] = "";
+        }
+        if (!("durationMs" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["durationMs"] = 0;
+        }
+        if (!("passed" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["passed"] = 0;
+        }
+        if (!("failed" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["failed"] = 0;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["error"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {ExtractedVariable[] | undefined}
+             */
+            this["extractedVariables"] = undefined;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new CollectionRunItem instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {CollectionRunItem}
+     */
+    static createFrom($$source = {}) {
+        const $$createField12_0 = $$createType12;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("extractedVariables" in $$parsedSource) {
+            $$parsedSource["extractedVariables"] = $$createField12_0($$parsedSource["extractedVariables"]);
+        }
+        return new CollectionRunItem(/** @type {Partial<CollectionRunItem>} */($$parsedSource));
+    }
+}
+
+export class CollectionRunRequest {
+    /**
+     * Creates a new CollectionRunRequest instance.
+     * @param {Partial<CollectionRunRequest>} [$$source = {}] - The source object to create the CollectionRunRequest.
+     */
+    constructor($$source = {}) {
+        if (!("collectionId" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["collectionId"] = "";
+        }
+        if (!("environmentId" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["environmentId"] = "";
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["folder"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {number | undefined}
+             */
+            this["timeoutSeconds"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {boolean | undefined}
+             */
+            this["stopOnFailure"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {{ [_ in string]?: string } | undefined}
+             */
+            this["variables"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {AuthConfig | null | undefined}
+             */
+            this["collectionAuth"] = undefined;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new CollectionRunRequest instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {CollectionRunRequest}
+     */
+    static createFrom($$source = {}) {
+        const $$createField5_0 = $$createType13;
+        const $$createField6_0 = $$createType1;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("variables" in $$parsedSource) {
+            $$parsedSource["variables"] = $$createField5_0($$parsedSource["variables"]);
+        }
+        if ("collectionAuth" in $$parsedSource) {
+            $$parsedSource["collectionAuth"] = $$createField6_0($$parsedSource["collectionAuth"]);
+        }
+        return new CollectionRunRequest(/** @type {Partial<CollectionRunRequest>} */($$parsedSource));
+    }
+}
+
+export class CollectionRunResult {
+    /**
+     * Creates a new CollectionRunResult instance.
+     * @param {Partial<CollectionRunResult>} [$$source = {}] - The source object to create the CollectionRunResult.
+     */
+    constructor($$source = {}) {
+        if (!("ok" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["ok"] = false;
+        }
+        if (!("message" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["message"] = "";
+        }
+        if (!("collectionId" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["collectionId"] = "";
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["folder"] = undefined;
+        }
+        if (!("total" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["total"] = 0;
+        }
+        if (!("passed" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["passed"] = 0;
+        }
+        if (!("failed" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["failed"] = 0;
+        }
+        if (!("durationMs" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["durationMs"] = 0;
+        }
+        if (!("items" in $$source)) {
+            /**
+             * @member
+             * @type {CollectionRunItem[]}
+             */
+            this["items"] = [];
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {ExtractedVariable[] | undefined}
+             */
+            this["extractedVariables"] = undefined;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new CollectionRunResult instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {CollectionRunResult}
+     */
+    static createFrom($$source = {}) {
+        const $$createField8_0 = $$createType15;
+        const $$createField9_0 = $$createType12;
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("items" in $$parsedSource) {
+            $$parsedSource["items"] = $$createField8_0($$parsedSource["items"]);
+        }
+        if ("extractedVariables" in $$parsedSource) {
+            $$parsedSource["extractedVariables"] = $$createField9_0($$parsedSource["extractedVariables"]);
+        }
+        return new CollectionRunResult(/** @type {Partial<CollectionRunResult>} */($$parsedSource));
     }
 }
 
@@ -290,12 +675,173 @@ export class Environment {
      * @returns {Environment}
      */
     static createFrom($$source = {}) {
-        const $$createField2_0 = $$createType1;
+        const $$createField2_0 = $$createType5;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("variables" in $$parsedSource) {
             $$parsedSource["variables"] = $$createField2_0($$parsedSource["variables"]);
         }
         return new Environment(/** @type {Partial<Environment>} */($$parsedSource));
+    }
+}
+
+export class ExportResult {
+    /**
+     * Creates a new ExportResult instance.
+     * @param {Partial<ExportResult>} [$$source = {}] - The source object to create the ExportResult.
+     */
+    constructor($$source = {}) {
+        if (!("ok" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["ok"] = false;
+        }
+        if (!("message" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["message"] = "";
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["path"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["error"] = undefined;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new ExportResult instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {ExportResult}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new ExportResult(/** @type {Partial<ExportResult>} */($$parsedSource));
+    }
+}
+
+export class ExtractedVariable {
+    /**
+     * Creates a new ExtractedVariable instance.
+     * @param {Partial<ExtractedVariable>} [$$source = {}] - The source object to create the ExtractedVariable.
+     */
+    constructor($$source = {}) {
+        if (!("name" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["name"] = "";
+        }
+        if (!("value" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["value"] = "";
+        }
+        if (!("scope" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["scope"] = "";
+        }
+        if (!("ok" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["ok"] = false;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["message"] = undefined;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new ExtractedVariable instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {ExtractedVariable}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new ExtractedVariable(/** @type {Partial<ExtractedVariable>} */($$parsedSource));
+    }
+}
+
+export class FormField {
+    /**
+     * Creates a new FormField instance.
+     * @param {Partial<FormField>} [$$source = {}] - The source object to create the FormField.
+     */
+    constructor($$source = {}) {
+        if (!("id" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["id"] = "";
+        }
+        if (!("name" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["name"] = "";
+        }
+        if (!("value" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["value"] = "";
+        }
+        if (!("type" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["type"] = "";
+        }
+        if (!("enabled" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["enabled"] = false;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new FormField instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {FormField}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new FormField(/** @type {Partial<FormField>} */($$parsedSource));
     }
 }
 
@@ -420,7 +966,7 @@ export class GitStatus {
      * @returns {GitStatus}
      */
     static createFrom($$source = {}) {
-        const $$createField7_0 = $$createType7;
+        const $$createField7_0 = $$createType16;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("files" in $$parsedSource) {
             $$parsedSource["files"] = $$createField7_0($$parsedSource["files"]);
@@ -529,7 +1075,7 @@ export class ImportResult {
      * @returns {ImportResult}
      */
     static createFrom($$source = {}) {
-        const $$createField4_0 = $$createType8;
+        const $$createField4_0 = $$createType17;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("status" in $$parsedSource) {
             $$parsedSource["status"] = $$createField4_0($$parsedSource["status"]);
@@ -635,6 +1181,13 @@ export class Request {
              */
             this["url"] = "";
         }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {AuthConfig | null | undefined}
+             */
+            this["auth"] = undefined;
+        }
         if (!("bodyType" in $$source)) {
             /**
              * @member
@@ -648,6 +1201,20 @@ export class Request {
              * @type {string}
              */
             this["body"] = "";
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {FormField[] | undefined}
+             */
+            this["formFields"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["graphqlVariables"] = undefined;
         }
         if (!("params" in $$source)) {
             /**
@@ -663,12 +1230,33 @@ export class Request {
              */
             this["headers"] = [];
         }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {VarExtract[] | undefined}
+             */
+            this["vars"] = undefined;
+        }
         if (!("assertions" in $$source)) {
             /**
              * @member
              * @type {Assertion[]}
              */
             this["assertions"] = [];
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {RequestSettings | null | undefined}
+             */
+            this["settings"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["notes"] = undefined;
         }
         if (!("updatedAt" in $$source)) {
             /**
@@ -687,20 +1275,134 @@ export class Request {
      * @returns {Request}
      */
     static createFrom($$source = {}) {
-        const $$createField7_0 = $$createType10;
-        const $$createField8_0 = $$createType12;
-        const $$createField9_0 = $$createType14;
+        const $$createField5_0 = $$createType1;
+        const $$createField8_0 = $$createType19;
+        const $$createField10_0 = $$createType21;
+        const $$createField11_0 = $$createType3;
+        const $$createField12_0 = $$createType23;
+        const $$createField13_0 = $$createType25;
+        const $$createField14_0 = $$createType27;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        if ("auth" in $$parsedSource) {
+            $$parsedSource["auth"] = $$createField5_0($$parsedSource["auth"]);
+        }
+        if ("formFields" in $$parsedSource) {
+            $$parsedSource["formFields"] = $$createField8_0($$parsedSource["formFields"]);
+        }
         if ("params" in $$parsedSource) {
-            $$parsedSource["params"] = $$createField7_0($$parsedSource["params"]);
+            $$parsedSource["params"] = $$createField10_0($$parsedSource["params"]);
         }
         if ("headers" in $$parsedSource) {
-            $$parsedSource["headers"] = $$createField8_0($$parsedSource["headers"]);
+            $$parsedSource["headers"] = $$createField11_0($$parsedSource["headers"]);
+        }
+        if ("vars" in $$parsedSource) {
+            $$parsedSource["vars"] = $$createField12_0($$parsedSource["vars"]);
         }
         if ("assertions" in $$parsedSource) {
-            $$parsedSource["assertions"] = $$createField9_0($$parsedSource["assertions"]);
+            $$parsedSource["assertions"] = $$createField13_0($$parsedSource["assertions"]);
+        }
+        if ("settings" in $$parsedSource) {
+            $$parsedSource["settings"] = $$createField14_0($$parsedSource["settings"]);
         }
         return new Request(/** @type {Partial<Request>} */($$parsedSource));
+    }
+}
+
+export class RequestSettings {
+    /**
+     * Creates a new RequestSettings instance.
+     * @param {Partial<RequestSettings>} [$$source = {}] - The source object to create the RequestSettings.
+     */
+    constructor($$source = {}) {
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {boolean | null | undefined}
+             */
+            this["followRedirects"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {boolean | undefined}
+             */
+            this["insecureSkipVerify"] = undefined;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new RequestSettings instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {RequestSettings}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new RequestSettings(/** @type {Partial<RequestSettings>} */($$parsedSource));
+    }
+}
+
+export class ResponseTiming {
+    /**
+     * Creates a new ResponseTiming instance.
+     * @param {Partial<ResponseTiming>} [$$source = {}] - The source object to create the ResponseTiming.
+     */
+    constructor($$source = {}) {
+        if (!("dnsMs" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["dnsMs"] = 0;
+        }
+        if (!("connectMs" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["connectMs"] = 0;
+        }
+        if (!("tlsMs" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["tlsMs"] = 0;
+        }
+        if (!("ttfbMs" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["ttfbMs"] = 0;
+        }
+        if (!("downloadMs" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["downloadMs"] = 0;
+        }
+        if (!("totalMs" in $$source)) {
+            /**
+             * @member
+             * @type {number}
+             */
+            this["totalMs"] = 0;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new ResponseTiming instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {ResponseTiming}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new ResponseTiming(/** @type {Partial<ResponseTiming>} */($$parsedSource));
     }
 }
 
@@ -752,6 +1454,27 @@ export class RunRequest {
              */
             this["stream"] = undefined;
         }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {{ [_ in string]?: string } | undefined}
+             */
+            this["variables"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {AuthConfig | null | undefined}
+             */
+            this["collectionAuth"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {Header[] | undefined}
+             */
+            this["collectionHeaders"] = undefined;
+        }
 
         Object.assign(this, $$source);
     }
@@ -762,10 +1485,22 @@ export class RunRequest {
      * @returns {RunRequest}
      */
     static createFrom($$source = {}) {
-        const $$createField2_0 = $$createType4;
+        const $$createField2_0 = $$createType8;
+        const $$createField6_0 = $$createType13;
+        const $$createField7_0 = $$createType1;
+        const $$createField8_0 = $$createType3;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("request" in $$parsedSource) {
             $$parsedSource["request"] = $$createField2_0($$parsedSource["request"]);
+        }
+        if ("variables" in $$parsedSource) {
+            $$parsedSource["variables"] = $$createField6_0($$parsedSource["variables"]);
+        }
+        if ("collectionAuth" in $$parsedSource) {
+            $$parsedSource["collectionAuth"] = $$createField7_0($$parsedSource["collectionAuth"]);
+        }
+        if ("collectionHeaders" in $$parsedSource) {
+            $$parsedSource["collectionHeaders"] = $$createField8_0($$parsedSource["collectionHeaders"]);
         }
         return new RunRequest(/** @type {Partial<RunRequest>} */($$parsedSource));
     }
@@ -833,12 +1568,33 @@ export class RunResult {
              */
             this["headers"] = [];
         }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {Header[] | undefined}
+             */
+            this["sentHeaders"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["sentBody"] = undefined;
+        }
         if (!("body" in $$source)) {
             /**
              * @member
              * @type {string}
              */
             this["body"] = "";
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {string | undefined}
+             */
+            this["bodyBase64"] = undefined;
         }
         if (!("bodySize" in $$source)) {
             /**
@@ -860,6 +1616,13 @@ export class RunResult {
              * @type {string}
              */
             this["contentType"] = "";
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
+             * @type {ResponseTiming | null | undefined}
+             */
+            this["timing"] = undefined;
         }
         if (/** @type {any} */(false)) {
             /**
@@ -892,6 +1655,13 @@ export class RunResult {
         if (/** @type {any} */(false)) {
             /**
              * @member
+             * @type {ExtractedVariable[] | undefined}
+             */
+            this["extractedVariables"] = undefined;
+        }
+        if (/** @type {any} */(false)) {
+            /**
+             * @member
              * @type {string | undefined}
              */
             this["error"] = undefined;
@@ -913,18 +1683,30 @@ export class RunResult {
      * @returns {RunResult}
      */
     static createFrom($$source = {}) {
-        const $$createField7_0 = $$createType12;
-        const $$createField13_0 = $$createType16;
-        const $$createField17_0 = $$createType7;
+        const $$createField7_0 = $$createType3;
+        const $$createField8_0 = $$createType3;
+        const $$createField15_0 = $$createType29;
+        const $$createField17_0 = $$createType31;
+        const $$createField20_0 = $$createType12;
+        const $$createField22_0 = $$createType16;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("headers" in $$parsedSource) {
             $$parsedSource["headers"] = $$createField7_0($$parsedSource["headers"]);
         }
+        if ("sentHeaders" in $$parsedSource) {
+            $$parsedSource["sentHeaders"] = $$createField8_0($$parsedSource["sentHeaders"]);
+        }
+        if ("timing" in $$parsedSource) {
+            $$parsedSource["timing"] = $$createField15_0($$parsedSource["timing"]);
+        }
         if ("assertionResults" in $$parsedSource) {
-            $$parsedSource["assertionResults"] = $$createField13_0($$parsedSource["assertionResults"]);
+            $$parsedSource["assertionResults"] = $$createField17_0($$parsedSource["assertionResults"]);
+        }
+        if ("extractedVariables" in $$parsedSource) {
+            $$parsedSource["extractedVariables"] = $$createField20_0($$parsedSource["extractedVariables"]);
         }
         if ("missingVariables" in $$parsedSource) {
-            $$parsedSource["missingVariables"] = $$createField17_0($$parsedSource["missingVariables"]);
+            $$parsedSource["missingVariables"] = $$createField22_0($$parsedSource["missingVariables"]);
         }
         return new RunResult(/** @type {Partial<RunResult>} */($$parsedSource));
     }
@@ -981,7 +1763,7 @@ export class RunSnapshot {
      * @returns {RunSnapshot}
      */
     static createFrom($$source = {}) {
-        const $$createField4_0 = $$createType17;
+        const $$createField4_0 = $$createType32;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("result" in $$parsedSource) {
             $$parsedSource["result"] = $$createField4_0($$parsedSource["result"]);
@@ -1097,12 +1879,75 @@ export class Status {
      * @returns {Status}
      */
     static createFrom($$source = {}) {
-        const $$createField2_0 = $$createType19;
+        const $$createField2_0 = $$createType34;
         let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
         if ("collections" in $$parsedSource) {
             $$parsedSource["collections"] = $$createField2_0($$parsedSource["collections"]);
         }
         return new Status(/** @type {Partial<Status>} */($$parsedSource));
+    }
+}
+
+export class VarExtract {
+    /**
+     * Creates a new VarExtract instance.
+     * @param {Partial<VarExtract>} [$$source = {}] - The source object to create the VarExtract.
+     */
+    constructor($$source = {}) {
+        if (!("id" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["id"] = "";
+        }
+        if (!("name" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["name"] = "";
+        }
+        if (!("source" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["source"] = "";
+        }
+        if (!("target" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["target"] = "";
+        }
+        if (!("scope" in $$source)) {
+            /**
+             * @member
+             * @type {string}
+             */
+            this["scope"] = "";
+        }
+        if (!("enabled" in $$source)) {
+            /**
+             * @member
+             * @type {boolean}
+             */
+            this["enabled"] = false;
+        }
+
+        Object.assign(this, $$source);
+    }
+
+    /**
+     * Creates a new VarExtract instance from a string or object.
+     * @param {any} [$$source = {}]
+     * @returns {VarExtract}
+     */
+    static createFrom($$source = {}) {
+        let $$parsedSource = typeof $$source === 'string' ? JSON.parse($$source) : $$source;
+        return new VarExtract(/** @type {Partial<VarExtract>} */($$parsedSource));
     }
 }
 
@@ -1163,23 +2008,38 @@ export class Variable {
 }
 
 // Private type creation functions
-const $$createType0 = Variable.createFrom;
-const $$createType1 = $Create.Array($$createType0);
-const $$createType2 = Environment.createFrom;
+const $$createType0 = AuthConfig.createFrom;
+const $$createType1 = $Create.Nullable($$createType0);
+const $$createType2 = Header.createFrom;
 const $$createType3 = $Create.Array($$createType2);
-const $$createType4 = Request.createFrom;
+const $$createType4 = Variable.createFrom;
 const $$createType5 = $Create.Array($$createType4);
-const $$createType6 = GitConfig.createFrom;
-const $$createType7 = $Create.Array($Create.Any);
-const $$createType8 = Status.createFrom;
-const $$createType9 = Param.createFrom;
-const $$createType10 = $Create.Array($$createType9);
-const $$createType11 = Header.createFrom;
+const $$createType6 = Environment.createFrom;
+const $$createType7 = $Create.Array($$createType6);
+const $$createType8 = Request.createFrom;
+const $$createType9 = $Create.Array($$createType8);
+const $$createType10 = GitConfig.createFrom;
+const $$createType11 = ExtractedVariable.createFrom;
 const $$createType12 = $Create.Array($$createType11);
-const $$createType13 = Assertion.createFrom;
-const $$createType14 = $Create.Array($$createType13);
-const $$createType15 = AssertionResult.createFrom;
-const $$createType16 = $Create.Array($$createType15);
-const $$createType17 = RunResult.createFrom;
-const $$createType18 = Collection.createFrom;
+const $$createType13 = $Create.Map($Create.Any, $Create.Any);
+const $$createType14 = CollectionRunItem.createFrom;
+const $$createType15 = $Create.Array($$createType14);
+const $$createType16 = $Create.Array($Create.Any);
+const $$createType17 = Status.createFrom;
+const $$createType18 = FormField.createFrom;
 const $$createType19 = $Create.Array($$createType18);
+const $$createType20 = Param.createFrom;
+const $$createType21 = $Create.Array($$createType20);
+const $$createType22 = VarExtract.createFrom;
+const $$createType23 = $Create.Array($$createType22);
+const $$createType24 = Assertion.createFrom;
+const $$createType25 = $Create.Array($$createType24);
+const $$createType26 = RequestSettings.createFrom;
+const $$createType27 = $Create.Nullable($$createType26);
+const $$createType28 = ResponseTiming.createFrom;
+const $$createType29 = $Create.Nullable($$createType28);
+const $$createType30 = AssertionResult.createFrom;
+const $$createType31 = $Create.Array($$createType30);
+const $$createType32 = RunResult.createFrom;
+const $$createType33 = Collection.createFrom;
+const $$createType34 = $Create.Array($$createType33);

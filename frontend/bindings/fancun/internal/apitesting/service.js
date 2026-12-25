@@ -24,6 +24,17 @@ export function ConfigureGit(collectionID, repoPath, remote) {
 
 /**
  * @param {string} collectionID
+ * @param {string} targetPath
+ * @returns {$CancellablePromise<$models.ExportResult>}
+ */
+export function ExportCollection(collectionID, targetPath) {
+    return $Call.ByID(3248944424, collectionID, targetPath).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType1($result);
+    }));
+}
+
+/**
+ * @param {string} collectionID
  * @param {string} message
  * @returns {$CancellablePromise<$models.GitStatus>}
  */
@@ -60,7 +71,7 @@ export function GitStatus(collectionID) {
  */
 export function ImportRequests(path, collectionID) {
     return $Call.ByID(1745464109, path, collectionID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType1($result);
+        return $$createType2($result);
     }));
 }
 
@@ -69,7 +80,7 @@ export function ImportRequests(path, collectionID) {
  */
 export function NewCollection() {
     return $Call.ByID(4259609604).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType2($result);
+        return $$createType3($result);
     }));
 }
 
@@ -79,7 +90,7 @@ export function NewCollection() {
  */
 export function RemoveCollection(id) {
     return $Call.ByID(3676924234, id).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType2($result);
+        return $$createType3($result);
     }));
 }
 
@@ -89,7 +100,17 @@ export function RemoveCollection(id) {
  */
 export function Run(request) {
     return $Call.ByID(3919787991, request).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType3($result);
+        return $$createType4($result);
+    }));
+}
+
+/**
+ * @param {$models.CollectionRunRequest} req
+ * @returns {$CancellablePromise<$models.CollectionRunResult>}
+ */
+export function RunCollection(req) {
+    return $Call.ByID(774441719, req).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType5($result);
     }));
 }
 
@@ -99,7 +120,29 @@ export function Run(request) {
  */
 export function RunSnapshot(runID) {
     return $Call.ByID(3741355727, runID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType4($result);
+        return $$createType6($result);
+    }));
+}
+
+/**
+ * @param {string} targetPath
+ * @param {string} contentBase64
+ * @returns {$CancellablePromise<$models.ExportResult>}
+ */
+export function SaveResponseBinary(targetPath, contentBase64) {
+    return $Call.ByID(2930740733, targetPath, contentBase64).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType1($result);
+    }));
+}
+
+/**
+ * @param {string} targetPath
+ * @param {string} content
+ * @returns {$CancellablePromise<$models.ExportResult>}
+ */
+export function SaveResponseBody(targetPath, content) {
+    return $Call.ByID(1662496404, targetPath, content).then(/** @type {($result: any) => any} */(($result) => {
+        return $$createType1($result);
     }));
 }
 
@@ -109,7 +152,7 @@ export function RunSnapshot(runID) {
  */
 export function SetActiveCollection(id) {
     return $Call.ByID(2080523276, id).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType2($result);
+        return $$createType3($result);
     }));
 }
 
@@ -118,7 +161,7 @@ export function SetActiveCollection(id) {
  */
 export function Status() {
     return $Call.ByID(2241764448).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType2($result);
+        return $$createType3($result);
     }));
 }
 
@@ -128,7 +171,7 @@ export function Status() {
  */
 export function StopRun(runID) {
     return $Call.ByID(1278492623, runID).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType5($result);
+        return $$createType7($result);
     }));
 }
 
@@ -138,14 +181,16 @@ export function StopRun(runID) {
  */
 export function UpsertCollection(next) {
     return $Call.ByID(1815329261, next).then(/** @type {($result: any) => any} */(($result) => {
-        return $$createType2($result);
+        return $$createType3($result);
     }));
 }
 
 // Private type creation functions
 const $$createType0 = $models.GitStatus.createFrom;
-const $$createType1 = $models.ImportResult.createFrom;
-const $$createType2 = $models.Status.createFrom;
-const $$createType3 = $models.RunResult.createFrom;
-const $$createType4 = $models.RunSnapshot.createFrom;
-const $$createType5 = $models.RunStopResult.createFrom;
+const $$createType1 = $models.ExportResult.createFrom;
+const $$createType2 = $models.ImportResult.createFrom;
+const $$createType3 = $models.Status.createFrom;
+const $$createType4 = $models.RunResult.createFrom;
+const $$createType5 = $models.CollectionRunResult.createFrom;
+const $$createType6 = $models.RunSnapshot.createFrom;
+const $$createType7 = $models.RunStopResult.createFrom;

@@ -283,6 +283,19 @@ try {
         newAPIVariable: () => ({ id: 'v', name: '', value: '', enabled: true }),
         newAPIEnvironment: () => ({ id: 'e', name: 'Env', variables: [] }),
         newAPIAssertion: () => ({ id: 'a', kind: 'status', target: '', operator: 'equals', expected: '200', enabled: true }),
+        newAPIFormField: (type = 'text') => ({ id: 'f', name: '', value: '', type, enabled: true }),
+        newAPIVarExtract: () => ({ id: 'ext', name: '', source: 'json', target: '', scope: 'environment', enabled: true }),
+        defaultAPIAuth: (type = 'inherit') => ({ type, token: '', username: '', password: '', key: '', value: '', in: 'header' }),
+        defaultAPIRequestSettings: () => ({ followRedirects: true, insecureSkipVerify: false }),
+        extractParamsFromUrl: (url, params) => ({ url, params }),
+        previewResolvedUrl: (url) => url,
+        generateCurlCommand: (req) => `curl '${req.url}'`,
+        generateFetchSnippet: (req) => `fetch('${req.url}')`,
+        runAPICollection: async () => ({ ok: true, message: 'ok', collectionId: 'col-1', total: 1, passed: 1, failed: 0, durationMs: 5, items: [] }),
+        exportAPICollection: async () => ({ ok: true, message: 'exported', path: '/tmp/out.json' }),
+        saveAPIResponseBody: async () => ({ ok: true, message: 'saved', path: '/tmp/res.json' }),
+        saveAPIResponseBinary: async () => ({ ok: true, message: 'saved', path: '/tmp/res.mp3' }),
+        syncUrlQueryWithParams: (url) => url,
       },
     })
 
@@ -323,6 +336,16 @@ try {
     // UX-06: saveCollection error preserves draftCollection & isDirty
     api.updateRequest({ url: 'https://edited.example/v2' })
     assert.equal(api.isDirty, true)
+    assert.equal(api.dirtyRequestIds.has('req-a'), true, 'dirtyRequestIds must flag modified request')
+    api.setInlineVariable('host', 'https://prod.internal')
+    assert.equal(api.activeVariablesMap.host, 'https://prod.internal', 'setInlineVariable must update active env immediately')
+    api.addAssertionFromJsonPath('data.status', 'ok')
+    assert.equal(api.selectedRequest?.assertions.at(-1)?.target, 'data.status')
+    api.addVarExtractFromJsonPath('data.token')
+    assert.equal(api.selectedRequest?.vars?.at(-1)?.target, 'data.token')
+    api.setHeadersFromBulk('Authorization: Bearer abc\n// X-Skip: 1\nAccept: application/json')
+    assert.equal(api.selectedRequest?.headers.length, 3)
+    assert.equal(api.selectedRequest?.headers[1].enabled, false)
     failCollectionSave = true
     const saved = await api.saveCollection()
     assert.equal(saved, false)

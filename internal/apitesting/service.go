@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,7 +28,7 @@ import (
 const (
 	defaultTimeoutSeconds   = 30
 	maxTimeoutSeconds       = 120
-	maxResponseBodyBytes    = 512 * 1024
+	maxResponseBodyBytes    = 5 * 1024 * 1024
 	maxEventStreamBodyBytes = 64 * 1024
 )
 
@@ -69,17 +70,23 @@ type Assertion struct {
 }
 
 type Request struct {
-	ID         string      `json:"id"`
-	Name       string      `json:"name"`
-	Folder     string      `json:"folder"`
-	Method     string      `json:"method"`
-	URL        string      `json:"url"`
-	BodyType   string      `json:"bodyType"`
-	Body       string      `json:"body"`
-	Params     []Param     `json:"params"`
-	Headers    []Header    `json:"headers"`
-	Assertions []Assertion `json:"assertions"`
-	UpdatedAt  int64       `json:"updatedAt"`
+	ID               string           `json:"id"`
+	Name             string           `json:"name"`
+	Folder           string           `json:"folder"`
+	Method           string           `json:"method"`
+	URL              string           `json:"url"`
+	Auth             *AuthConfig      `json:"auth,omitempty"`
+	BodyType         string           `json:"bodyType"`
+	Body             string           `json:"body"`
+	FormFields       []FormField      `json:"formFields,omitempty"`
+	GraphQLVariables string           `json:"graphqlVariables,omitempty"`
+	Params           []Param          `json:"params"`
+	Headers          []Header         `json:"headers"`
+	Vars             []VarExtract     `json:"vars,omitempty"`
+	Assertions       []Assertion      `json:"assertions"`
+	Settings         *RequestSettings `json:"settings,omitempty"`
+	Notes            string           `json:"notes,omitempty"`
+	UpdatedAt        int64            `json:"updatedAt"`
 }
 
 type Environment struct {
@@ -92,6 +99,8 @@ type Environment struct {
 type Collection struct {
 	ID                  string        `json:"id"`
 	Name                string        `json:"name"`
+	Auth                *AuthConfig   `json:"auth,omitempty"`
+	Headers             []Header      `json:"headers,omitempty"`
 	Variables           []Variable    `json:"variables"`
 	Environments        []Environment `json:"environments"`
 	Requests            []Request     `json:"requests"`
@@ -113,12 +122,15 @@ type Status struct {
 }
 
 type RunRequest struct {
-	CollectionID   string  `json:"collectionId"`
-	EnvironmentID  string  `json:"environmentId"`
-	Request        Request `json:"request"`
-	TimeoutSeconds int     `json:"timeoutSeconds"`
-	RunID          string  `json:"runId,omitempty"`
-	Stream         bool    `json:"stream,omitempty"`
+	CollectionID      string            `json:"collectionId"`
+	EnvironmentID     string            `json:"environmentId"`
+	Request           Request           `json:"request"`
+	TimeoutSeconds    int               `json:"timeoutSeconds"`
+	RunID             string            `json:"runId,omitempty"`
+	Stream            bool              `json:"stream,omitempty"`
+	Variables         map[string]string `json:"variables,omitempty"`
+	CollectionAuth    *AuthConfig       `json:"collectionAuth,omitempty"`
+	CollectionHeaders []Header          `json:"collectionHeaders,omitempty"`
 }
 
 type RunStopResult struct {
@@ -146,24 +158,29 @@ type AssertionResult struct {
 }
 
 type RunResult struct {
-	OK               bool              `json:"ok"`
-	Message          string            `json:"message"`
-	Method           string            `json:"method"`
-	RequestURL       string            `json:"requestUrl"`
-	StatusCode       int               `json:"statusCode"`
-	StatusText       string            `json:"statusText"`
-	DurationMs       int64             `json:"durationMs"`
-	Headers          []Header          `json:"headers"`
-	Body             string            `json:"body"`
-	BodySize         int               `json:"bodySize"`
-	BodyTruncated    bool              `json:"bodyTruncated"`
-	ContentType      string            `json:"contentType"`
-	Streaming        bool              `json:"streaming,omitempty"`
-	AssertionResults []AssertionResult `json:"assertionResults"`
-	Passed           int               `json:"passed"`
-	Failed           int               `json:"failed"`
-	Error            string            `json:"error,omitempty"`
-	MissingVariables []string          `json:"missingVariables,omitempty"`
+	OK                 bool                `json:"ok"`
+	Message            string              `json:"message"`
+	Method             string              `json:"method"`
+	RequestURL         string              `json:"requestUrl"`
+	StatusCode         int                 `json:"statusCode"`
+	StatusText         string              `json:"statusText"`
+	DurationMs         int64               `json:"durationMs"`
+	Headers            []Header            `json:"headers"`
+	SentHeaders        []Header            `json:"sentHeaders,omitempty"`
+	SentBody           string              `json:"sentBody,omitempty"`
+	Body               string              `json:"body"`
+	BodyBase64         string              `json:"bodyBase64,omitempty"`
+	BodySize           int                 `json:"bodySize"`
+	BodyTruncated      bool                `json:"bodyTruncated"`
+	ContentType        string              `json:"contentType"`
+	Timing             *ResponseTiming     `json:"timing,omitempty"`
+	Streaming          bool                `json:"streaming,omitempty"`
+	AssertionResults   []AssertionResult   `json:"assertionResults"`
+	Passed             int                 `json:"passed"`
+	Failed             int                 `json:"failed"`
+	ExtractedVariables []ExtractedVariable `json:"extractedVariables,omitempty"`
+	Error              string              `json:"error,omitempty"`
+	MissingVariables   []string            `json:"missingVariables,omitempty"`
 }
 
 type ImportResult struct {
@@ -344,11 +361,25 @@ func (s *Service) ImportRequests(path string, collectionID string) ImportResult 
 	if path == "" {
 		return ImportResult{OK: false, Message: "请选择要导入的文件", Status: s.Status()}
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return ImportResult{OK: false, Message: "导入失败", Error: err.Error(), Status: s.Status()}
+	var requests []Request
+	var err error
+	if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
+		requests, err = decodeBrunoDirectory(path)
+	} else {
+		var raw []byte
+		raw, err = os.ReadFile(path)
+		if err == nil {
+			if strings.EqualFold(filepath.Ext(path), ".bru") {
+				if parsed, ok := parseBruRequest(string(raw), strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))); ok {
+					requests = []Request{parsed}
+				} else {
+					err = errors.New("无法解析 Bruno .bru 文件")
+				}
+			} else {
+				requests, err = decodeImportedRequests(raw)
+			}
+		}
 	}
-	requests, err := decodeImportedRequests(raw)
 	if err != nil {
 		return ImportResult{OK: false, Message: "导入失败", Error: err.Error(), Status: s.Status()}
 	}
@@ -430,11 +461,16 @@ func (s *Service) Run(request RunRequest) RunResult {
 	}
 
 	variables := s.variablesForRun(request.CollectionID, request.EnvironmentID)
+	for key, val := range request.Variables {
+		if trimmed := strings.TrimSpace(key); trimmed != "" {
+			variables[trimmed] = val
+		}
+	}
 	resolvedURL, missingURL := resolveRequestURL(normalized.URL, normalized.Params, variables)
-	resolvedBody, missingBody := applyVariables(normalized.Body, variables)
-	missing := append(missingURL, missingBody...)
+	missing := append([]string{}, missingURL...)
 
-	headers := make([]Header, 0, len(normalized.Headers))
+	headers := make([]Header, 0, len(normalized.Headers)+4)
+	reqHeaderNames := map[string]struct{}{}
 	for _, header := range normalized.Headers {
 		if !header.Enabled || strings.TrimSpace(header.Name) == "" {
 			continue
@@ -443,9 +479,42 @@ func (s *Service) Run(request RunRequest) RunResult {
 		resolvedValue, missingValue := applyVariables(header.Value, variables)
 		missing = append(missing, missingName...)
 		missing = append(missing, missingValue...)
+		reqHeaderNames[strings.ToLower(strings.TrimSpace(resolvedName))] = struct{}{}
 		headers = append(headers, Header{ID: header.ID, Name: resolvedName, Value: resolvedValue, Enabled: true})
 	}
+	for _, colHeader := range s.collectionHeadersForRun(request.CollectionID, request.CollectionHeaders) {
+		if !colHeader.Enabled || strings.TrimSpace(colHeader.Name) == "" {
+			continue
+		}
+		resolvedName, missingName := applyVariables(colHeader.Name, variables)
+		if _, exists := reqHeaderNames[strings.ToLower(strings.TrimSpace(resolvedName))]; exists {
+			continue
+		}
+		resolvedValue, missingValue := applyVariables(colHeader.Value, variables)
+		missing = append(missing, missingName...)
+		missing = append(missing, missingValue...)
+		headers = append(headers, Header{ID: colHeader.ID, Name: resolvedName, Value: resolvedValue, Enabled: true})
+	}
+
+	effectiveAuth := resolveEffectiveAuth(normalized.Auth, s.collectionAuthForRun(request.CollectionID, request.CollectionAuth))
+	var missingAuth []string
+	resolvedURL, headers, missingAuth = applyAuthToRequest(effectiveAuth, resolvedURL, headers, variables)
+	missing = append(missing, missingAuth...)
+
+	bodyReader, defaultContentType, sentBody, missingBody, bodyErr := buildRequestBody(normalized, variables)
+	missing = append(missing, missingBody...)
 	missing = uniqueStrings(missing)
+	if bodyErr != nil {
+		return RunResult{
+			OK:               false,
+			Message:          "请求体构建失败",
+			Method:           method,
+			RequestURL:       resolvedURL,
+			SentHeaders:      headers,
+			Error:            bodyErr.Error(),
+			MissingVariables: missing,
+		}
+	}
 
 	streamHint := request.Stream || requestLooksLikeEventStream(resolvedURL, headers)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -462,10 +531,6 @@ func (s *Service) Run(request RunRequest) RunResult {
 		defer timeoutTimer.Stop()
 	}
 
-	var bodyReader io.Reader
-	if resolvedBody != "" && method != http.MethodGet && method != http.MethodHead {
-		bodyReader = strings.NewReader(resolvedBody)
-	}
 	httpRequest, err := http.NewRequestWithContext(ctx, method, resolvedURL, bodyReader)
 	if err != nil {
 		return RunResult{
@@ -473,19 +538,31 @@ func (s *Service) Run(request RunRequest) RunResult {
 			Message:          "请求创建失败",
 			Method:           method,
 			RequestURL:       resolvedURL,
+			SentHeaders:      headers,
+			SentBody:         sentBody,
 			Error:            err.Error(),
 			MissingVariables: missing,
 		}
 	}
 	for _, header := range headers {
-		httpRequest.Header.Set(header.Name, header.Value)
+		if strings.EqualFold(header.Name, "Host") {
+			httpRequest.Host = header.Value
+			continue
+		}
+		httpRequest.Header.Add(header.Name, header.Value)
 	}
-	if resolvedBody != "" && normalized.BodyType == "json" && httpRequest.Header.Get("Content-Type") == "" {
-		httpRequest.Header.Set("Content-Type", "application/json")
+	if defaultContentType != "" && httpRequest.Header.Get("Content-Type") == "" {
+		httpRequest.Header.Set("Content-Type", defaultContentType)
+	}
+	sentHeaders := responseHeaders(httpRequest.Header)
+	if httpRequest.Host != "" {
+		sentHeaders = append([]Header{{ID: newID("hdr"), Name: "Host", Value: httpRequest.Host, Enabled: true}}, sentHeaders...)
 	}
 
 	start := time.Now()
-	client := s.httpClientForRun()
+	traceCtx, timingRec := newTimingContext(httpRequest.Context())
+	httpRequest = httpRequest.WithContext(traceCtx)
+	client := s.httpClientWithSettings(normalized.Settings)
 	response, err := client.Do(httpRequest)
 	duration := time.Since(start)
 	if err != nil {
@@ -499,6 +576,8 @@ func (s *Service) Run(request RunRequest) RunResult {
 			Method:           method,
 			RequestURL:       resolvedURL,
 			DurationMs:       duration.Milliseconds(),
+			SentHeaders:      sentHeaders,
+			SentBody:         sentBody,
 			Error:            err.Error(),
 			MissingVariables: missing,
 		}
@@ -519,6 +598,8 @@ func (s *Service) Run(request RunRequest) RunResult {
 		StatusText:       response.Status,
 		DurationMs:       duration.Milliseconds(),
 		Headers:          responseHeaders(response.Header),
+		SentHeaders:      sentHeaders,
+		SentBody:         sentBody,
 		Body:             "",
 		BodySize:         0,
 		BodyTruncated:    false,
@@ -549,8 +630,15 @@ func (s *Service) Run(request RunRequest) RunResult {
 		body, truncated, readErr = readResponseBody(response.Body)
 	}
 	result.OK = readErr == nil
-	result.DurationMs = time.Since(start).Milliseconds()
-	result.Body = responseText(body, contentType)
+	doneAt := time.Now()
+	result.DurationMs = doneAt.Sub(start).Milliseconds()
+	result.Timing = timingRec.finish(doneAt)
+	if isBinaryMediaContentType(contentType) && len(body) > 0 {
+		result.BodyBase64 = base64.StdEncoding.EncodeToString(body)
+		result.Body = fmt.Sprintf("[%s · %.1f KB]", strings.TrimSpace(strings.Split(contentType, ";")[0]), float64(len(body))/1024.0)
+	} else {
+		result.Body = responseText(body, contentType)
+	}
 	result.BodySize = len(body)
 	result.BodyTruncated = truncated
 	if readErr != nil {
@@ -560,6 +648,8 @@ func (s *Service) Run(request RunRequest) RunResult {
 	}
 	result.AssertionResults = evaluateAssertions(normalized.Assertions, result)
 	result.Passed, result.Failed = countAssertionResults(result.AssertionResults)
+	result.ExtractedVariables = extractPostResponseVars(normalized.Vars, result)
+	s.applyExtractedVariables(request.CollectionID, request.EnvironmentID, result.ExtractedVariables)
 	if streaming {
 		if running != nil && running.wasStopped() {
 			result.Message = "SSE 已停止"
@@ -815,9 +905,22 @@ type postmanItem struct {
 
 type postmanRequest struct {
 	Method string          `json:"method"`
+	Auth   *postmanAuth    `json:"auth"`
 	Header []postmanHeader `json:"header"`
 	URL    interface{}     `json:"url"`
 	Body   *postmanBody    `json:"body"`
+}
+
+type postmanAuth struct {
+	Type   string            `json:"type"`
+	Bearer []postmanAuthItem `json:"bearer"`
+	Basic  []postmanAuthItem `json:"basic"`
+	Apikey []postmanAuthItem `json:"apikey"`
+}
+
+type postmanAuthItem struct {
+	Key   string      `json:"key"`
+	Value interface{} `json:"value"`
 }
 
 type postmanHeader struct {
@@ -827,8 +930,24 @@ type postmanHeader struct {
 }
 
 type postmanBody struct {
-	Mode string `json:"mode"`
-	Raw  string `json:"raw"`
+	Mode       string             `json:"mode"`
+	Raw        string             `json:"raw"`
+	URLEncoded []postmanFormField `json:"urlencoded"`
+	FormData   []postmanFormField `json:"formdata"`
+	GraphQL    *postmanGraphQL    `json:"graphql"`
+}
+
+type postmanFormField struct {
+	Key      string `json:"key"`
+	Value    string `json:"value"`
+	Src      string `json:"src"`
+	Type     string `json:"type"`
+	Disabled bool   `json:"disabled"`
+}
+
+type postmanGraphQL struct {
+	Query     string `json:"query"`
+	Variables string `json:"variables"`
 }
 
 func decodeImportedRequests(raw []byte) ([]Request, error) {
@@ -871,6 +990,10 @@ func decodeImportedRequests(raw []byte) ([]Request, error) {
 		}
 	}
 
+	if parsed, ok := parseBruRequest(string(raw), "导入请求"); ok {
+		return []Request{parsed}, nil
+	}
+
 	return nil, errors.New("未识别到可导入的请求")
 }
 
@@ -910,6 +1033,8 @@ func postmanToRequest(name string, folder string, request postmanRequest) Reques
 
 	bodyType := "none"
 	body := ""
+	var formFields []FormField
+	graphqlVars := ""
 	if request.Body != nil {
 		body = request.Body.Raw
 		switch strings.ToLower(strings.TrimSpace(request.Body.Mode)) {
@@ -917,26 +1042,87 @@ func postmanToRequest(name string, folder string, request postmanRequest) Reques
 			bodyType = "text"
 			if looksLikeJSON(body) {
 				bodyType = "json"
+			} else if strings.HasPrefix(strings.TrimSpace(body), "<") {
+				bodyType = "xml"
 			}
-		case "urlencoded", "formdata":
+		case "urlencoded":
 			bodyType = "form"
+			for _, field := range request.Body.URLEncoded {
+				if strings.TrimSpace(field.Key) == "" {
+					continue
+				}
+				formFields = append(formFields, FormField{ID: newID("fld"), Name: field.Key, Value: field.Value, Type: "text", Enabled: !field.Disabled})
+			}
+		case "formdata":
+			bodyType = "multipart"
+			for _, field := range request.Body.FormData {
+				if strings.TrimSpace(field.Key) == "" {
+					continue
+				}
+				ftype := "text"
+				val := field.Value
+				if strings.EqualFold(field.Type, "file") {
+					ftype = "file"
+					val = firstNonEmpty(field.Src, field.Value)
+				}
+				formFields = append(formFields, FormField{ID: newID("fld"), Name: field.Key, Value: val, Type: ftype, Enabled: !field.Disabled})
+			}
+		case "graphql":
+			bodyType = "graphql"
+			if request.Body.GraphQL != nil {
+				body = request.Body.GraphQL.Query
+				graphqlVars = request.Body.GraphQL.Variables
+			}
 		}
 	}
 
 	return Request{
-		ID:       newID("req"),
-		Name:     firstNonEmpty(name, "导入请求"),
-		Folder:   folder,
-		Method:   request.Method,
-		URL:      postmanURLString(request.URL),
-		BodyType: bodyType,
-		Body:     body,
-		Params:   []Param{},
-		Headers:  headers,
+		ID:               newID("req"),
+		Name:             firstNonEmpty(name, "导入请求"),
+		Folder:           folder,
+		Method:           request.Method,
+		URL:              postmanURLString(request.URL),
+		Auth:             postmanToAuth(request.Auth),
+		BodyType:         bodyType,
+		Body:             body,
+		FormFields:       formFields,
+		GraphQLVariables: graphqlVars,
+		Params:           []Param{},
+		Headers:          headers,
 		Assertions: []Assertion{
 			{ID: newID("ast"), Kind: "status", Operator: "equals", Expected: "200", Enabled: true},
 		},
 		UpdatedAt: time.Now().Unix(),
+	}
+}
+
+func postmanToAuth(auth *postmanAuth) *AuthConfig {
+	if auth == nil {
+		return nil
+	}
+	get := func(items []postmanAuthItem, key string) string {
+		for _, item := range items {
+			if strings.EqualFold(item.Key, key) {
+				if s, ok := item.Value.(string); ok {
+					return s
+				}
+			}
+		}
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(auth.Type)) {
+	case "bearer":
+		return &AuthConfig{Type: "bearer", Token: get(auth.Bearer, "token")}
+	case "basic":
+		return &AuthConfig{Type: "basic", Username: get(auth.Basic, "username"), Password: get(auth.Basic, "password")}
+	case "apikey":
+		in := "header"
+		if strings.EqualFold(get(auth.Apikey, "in"), "query") {
+			in = "query"
+		}
+		return &AuthConfig{Type: "apikey", Key: get(auth.Apikey, "key"), Value: get(auth.Apikey, "value"), In: in}
+	default:
+		return nil
 	}
 }
 
@@ -1000,6 +1186,12 @@ func reidentifyRequest(request Request, now int64) Request {
 	for index := range request.Params {
 		request.Params[index].ID = newID("param")
 	}
+	for index := range request.FormFields {
+		request.FormFields[index].ID = newID("fld")
+	}
+	for index := range request.Vars {
+		request.Vars[index].ID = newID("ext")
+	}
 	for index := range request.Assertions {
 		request.Assertions[index].ID = newID("ast")
 	}
@@ -1026,6 +1218,8 @@ func normalizeCollection(collection Collection) Collection {
 	}
 	collection.ID = strings.TrimSpace(collection.ID)
 	collection.Name = firstNonEmpty(collection.Name, "API 集合")
+	collection.Auth = normalizeAuth(collection.Auth)
+	collection.Headers = normalizeHeaders(collection.Headers)
 	collection.Variables = normalizeVariables(collection.Variables)
 	collection.Environments = normalizeEnvironments(collection.Environments)
 	collection.Requests = normalizeRequests(collection.Requests)
@@ -1073,10 +1267,14 @@ func normalizeRequest(request Request) Request {
 	if request.URL == "" {
 		request.URL = "https://example.com"
 	}
+	request.Auth = normalizeAuth(request.Auth)
 	request.BodyType = normalizeBodyType(request.BodyType)
+	request.FormFields = normalizeFormFields(request.FormFields)
 	request.Params = normalizeParams(request.Params)
 	request.Headers = normalizeHeaders(request.Headers)
+	request.Vars = normalizeVarExtracts(request.Vars)
 	request.Assertions = normalizeAssertions(request.Assertions)
+	request.Settings = cloneSettings(request.Settings)
 	if request.UpdatedAt == 0 {
 		request.UpdatedAt = time.Now().Unix()
 	}
@@ -1192,7 +1390,7 @@ func isHTTPToken(method string) bool {
 
 func normalizeBodyType(bodyType string) string {
 	switch strings.ToLower(strings.TrimSpace(bodyType)) {
-	case "json", "text", "form", "none":
+	case "json", "text", "xml", "form", "multipart", "graphql", "none":
 		return strings.ToLower(strings.TrimSpace(bodyType))
 	default:
 		return "none"
@@ -1219,7 +1417,7 @@ func normalizeAssertionKind(kind string) string {
 
 func normalizeOperator(operator string) string {
 	switch strings.ToLower(strings.TrimSpace(operator)) {
-	case "equals", "not_equals", "contains", "exists", "less_than", "greater_than":
+	case "equals", "not_equals", "contains", "not_contains", "matches", "exists", "less_than", "greater_than":
 		return strings.ToLower(strings.TrimSpace(operator))
 	default:
 		return "equals"
@@ -1234,8 +1432,8 @@ func applyVariables(text string, variables map[string]string) (string, []string)
 			return match
 		}
 		name := groups[1]
-		if name == "$timestamp" {
-			return strconv.FormatInt(time.Now().Unix(), 10)
+		if dynamic, ok := dynamicVariableValue(name); ok {
+			return dynamic
 		}
 		if value, ok := variables[name]; ok {
 			return value
@@ -1540,6 +1738,20 @@ func compareActual(assertion Assertion, actual string, exists bool) (bool, strin
 			return true, "已包含"
 		}
 		return false, "未包含"
+	case "not_contains":
+		if !strings.Contains(actual, assertion.Expected) {
+			return true, "不包含"
+		}
+		return false, "仍包含"
+	case "matches":
+		re, err := regexp.Compile(assertion.Expected)
+		if err != nil {
+			return false, "正则表达式无效"
+		}
+		if re.MatchString(actual) {
+			return true, "匹配"
+		}
+		return false, "不匹配"
 	case "less_than":
 		return compareNumber(actual, assertion.Expected, func(left, right float64) bool { return left < right }, "小于")
 	case "greater_than":
@@ -1684,6 +1896,10 @@ func cloneCollections(collections []Collection) []Collection {
 
 func cloneCollectionValue(col Collection) Collection {
 	out := col
+	out.Auth = cloneAuth(col.Auth)
+	if col.Headers != nil {
+		out.Headers = append([]Header(nil), col.Headers...)
+	}
 	if col.Variables != nil {
 		out.Variables = append([]Variable(nil), col.Variables...)
 	}
@@ -1700,11 +1916,19 @@ func cloneCollectionValue(col Collection) Collection {
 		out.Requests = make([]Request, len(col.Requests))
 		for i, req := range col.Requests {
 			out.Requests[i] = req
+			out.Requests[i].Auth = cloneAuth(req.Auth)
+			out.Requests[i].Settings = cloneSettings(req.Settings)
+			if req.FormFields != nil {
+				out.Requests[i].FormFields = append([]FormField(nil), req.FormFields...)
+			}
 			if req.Params != nil {
 				out.Requests[i].Params = append([]Param(nil), req.Params...)
 			}
 			if req.Headers != nil {
 				out.Requests[i].Headers = append([]Header(nil), req.Headers...)
+			}
+			if req.Vars != nil {
+				out.Requests[i].Vars = append([]VarExtract(nil), req.Vars...)
 			}
 			if req.Assertions != nil {
 				out.Requests[i].Assertions = append([]Assertion(nil), req.Assertions...)

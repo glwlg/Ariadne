@@ -5,29 +5,61 @@ import {
   commitPushAPIGit,
   configureAPIGit,
   createAPICollection,
+  defaultAPIAuth,
+  defaultAPIRequestSettings,
   deleteAPICollection,
+  exportAPICollection,
+  extractParamsFromUrl,
+  generateCurlCommand,
+  generateFetchSnippet,
   getAPIGitStatus,
   getAPIRunSnapshot,
   getAPITestingStatus,
   importAPIRequests,
   newAPIAssertion,
   newAPIEnvironment,
+  newAPIFormField,
   newAPIHeader,
   newAPIParam,
   newAPIRequest,
+  newAPIVarExtract,
   newAPIVariable,
+  previewResolvedUrl,
   pullAPIGit,
+  runAPICollection,
   runAPIRequest,
+  saveAPIResponseBinary,
+  saveAPIResponseBody,
   setActiveAPICollection,
   stopAPIRequest,
+  syncUrlQueryWithParams,
   upsertAPICollection,
 } from '../services/apiTestingApi'
-import type { APIAssertion, APICollection, APIEnvironment, APIGitStatus, APIHeader, APIParam, APIRequest, APIRunResult, APITestingStatus, APIVariable } from '../types/fancun'
+import type {
+  APIAssertion,
+  APIAuthConfig,
+  APICollection,
+  APICollectionRunResult,
+  APIEnvironment,
+  APIExtractedVariable,
+  APIFormField,
+  APIGitStatus,
+  APIHeader,
+  APIParam,
+  APIRequest,
+  APIRequestSettings,
+  APIRunHistoryItem,
+  APIRunResult,
+  APITestingStatus,
+  APIVarExtract,
+  APIVariable,
+} from '../types/fancun'
 
-export type APIEditorTab = 'params' | 'headers' | 'body' | 'variables' | 'assertions'
-export type APIResponseTab = 'body' | 'headers' | 'assertions'
+export type APIEditorTab = 'params' | 'auth' | 'headers' | 'body' | 'variables' | 'assertions' | 'settings' | 'docs'
+export type APIResponseTab = 'body' | 'headers' | 'cookies' | 'assertions' | 'timeline' | 'history'
 
 const ARMED_TIMEOUT_MS = 5000
+const MAX_RUN_HISTORY = 30
 
 export const useAPITestingStore = defineStore('api-testing', () => {
   const status = ref<APITestingStatus | null>(null)
@@ -58,6 +90,14 @@ export const useAPITestingStore = defineStore('api-testing', () => {
   const isEnvironmentPanelOpen = ref(false)
   const envDeleteArmedId = ref('')
   const gitStatus = ref<APIGitStatus | null>(null)
+  const searchQuery = ref('')
+  // ponytail: in-memory session history capped at 30 entries; persist to SQLite if cross-restart history is needed.
+  const runHistory = shallowRef<APIRunHistoryItem[]>([])
+  const isRunnerOpen = ref(false)
+  const isCodeModalOpen = ref(false)
+  const runnerFolder = ref('')
+  const isCollectionRunning = ref(false)
+  const collectionRunResult = shallowRef<APICollectionRunResult | null>(null)
   const snapshotTimers = new Map<string, number>()
   const snapshotDelayTimers = new Map<string, number>()
   const lastSnapshotMetaByRunId = new Map<string, { bodySize: number; statusCode: number; running: boolean }>()
@@ -95,6 +135,34 @@ export const useAPITestingStore = defineStore('api-testing', () => {
   const selectedEnvironment = computed(
     () => draftCollection.value?.environments.find((environment) => environment.id === selectedEnvironmentId.value) ?? null,
   )
+  const activeVariablesMap = computed<Record<string, string>>(() => {
+    const vars: Record<string, string> = {}
+    for (const variable of draftCollection.value?.variables ?? []) {
+      if (variable.enabled && variable.name.trim()) vars[variable.name.trim()] = variable.value
+    }
+    for (const variable of selectedEnvironment.value?.variables ?? []) {
+      if (variable.enabled && variable.name.trim()) vars[variable.name.trim()] = variable.value
+    }
+    return vars
+  })
+  const resolvedUrlPreview = computed(() => {
+    const req = selectedRequest.value
+    if (!req?.url?.trim()) return ''
+    return previewResolvedUrl(req.url, req.params ?? [], activeVariablesMap.value)
+  })
+  const dirtyRequestIds = computed<Set<string>>(() => {
+    const set = new Set<string>()
+    if (!isDirty.value || !draftCollection.value) return set
+    const saved = status.value?.collections.find((c) => c.id === draftCollection.value?.id)
+    const savedById = new Map((saved?.requests ?? []).map((r) => [r.id, r]))
+    for (const req of draftCollection.value.requests) {
+      const prev = savedById.get(req.id)
+      if (!prev || JSON.stringify({ ...prev, updatedAt: 0 }) !== JSON.stringify({ ...req, updatedAt: 0 })) {
+        set.add(req.id)
+      }
+    }
+    return set
+  })
   const enabledAssertionCount = computed(() => selectedRequest.value?.assertions.filter((assertion) => assertion.enabled).length ?? 0)
   const resultTone = computed(() => {
     if (!lastResult.value) return 'idle'
@@ -451,7 +519,7 @@ export const useAPITestingStore = defineStore('api-testing', () => {
     touchDraft()
   }
 
-  function updateRequest(fields: Partial<Pick<APIRequest, 'name' | 'folder' | 'method' | 'url' | 'bodyType' | 'body'>>) {
+  function updateRequest(fields: Partial<Pick<APIRequest, 'name' | 'folder' | 'method' | 'url' | 'bodyType' | 'body' | 'graphqlVariables' | 'notes'>>) {
     if (!selectedRequest.value) return
     Object.assign(selectedRequest.value, fields, { updatedAt: now() })
     clearResponseForRequest(selectedRequest.value.id)
@@ -459,8 +527,154 @@ export const useAPITestingStore = defineStore('api-testing', () => {
     touchDraft()
   }
 
-  function addHeader() {
-    selectedRequest.value?.headers.push(newAPIHeader())
+  function updateRequestUrlLive(rawUrl: string) {
+    if (!selectedRequest.value) return
+    selectedRequest.value.url = rawUrl
+    selectedRequest.value.updatedAt = now()
+    // Auto-sync query params & :path/{path} params directly from URL (Bruno bidirectional sync).
+    const parsed = extractParamsFromUrl(rawUrl, selectedRequest.value.params)
+    const disabledQueries = selectedRequest.value.params.filter((p) => p.type !== 'path' && !p.enabled)
+    const hasQueryInUrl = rawUrl.includes('?')
+    const nextParams: APIParam[] = []
+    for (const p of parsed.params) {
+      if (p.type === 'path') nextParams.push(p)
+    }
+    if (hasQueryInUrl) {
+      for (const p of parsed.params) {
+        if (p.type !== 'path') nextParams.push(p)
+      }
+      for (const d of disabledQueries) nextParams.push(d)
+    } else {
+      for (const d of disabledQueries) nextParams.push(d)
+    }
+    selectedRequest.value.params = nextParams
+    clearResponseForRequest(selectedRequest.value.id)
+    lastResult.value = null
+    touchDraft()
+  }
+
+  function addCollectionHeader(initial?: Partial<APIHeader>) {
+    if (!draftCollection.value) return
+    if (!draftCollection.value.headers) draftCollection.value.headers = []
+    draftCollection.value.headers.push({ ...newAPIHeader(), ...(initial ?? {}) })
+    touchDraft()
+  }
+
+  function updateCollectionHeader(index: number, fields: Partial<APIHeader>) {
+    const header = draftCollection.value?.headers?.[index]
+    if (!header) return
+    Object.assign(header, fields)
+    touchDraft()
+  }
+
+  function removeCollectionHeader(index: number) {
+    draftCollection.value?.headers?.splice(index, 1)
+    touchDraft()
+  }
+
+  function updateRequestAuth(fields: Partial<APIAuthConfig>) {
+    if (!selectedRequest.value) return
+    selectedRequest.value.auth = { ...defaultAPIAuth('none'), ...(selectedRequest.value.auth ?? {}), ...fields }
+    selectedRequest.value.updatedAt = now()
+    touchDraft()
+  }
+
+  function updateCollectionAuth(fields: Partial<APIAuthConfig>) {
+    if (!draftCollection.value) return
+    draftCollection.value.auth = { ...defaultAPIAuth('none'), ...(draftCollection.value.auth ?? {}), ...fields }
+    touchDraft()
+  }
+
+  function updateRequestSettings(fields: Partial<APIRequestSettings>) {
+    if (!selectedRequest.value) return
+    selectedRequest.value.settings = { ...defaultAPIRequestSettings(), ...(selectedRequest.value.settings ?? {}), ...fields }
+    selectedRequest.value.updatedAt = now()
+    touchDraft()
+  }
+
+  function addFormField(type: 'text' | 'file' = 'text', initial?: Partial<APIFormField>) {
+    if (!selectedRequest.value) return
+    if (!selectedRequest.value.formFields) selectedRequest.value.formFields = []
+    selectedRequest.value.formFields.push({ ...newAPIFormField(type), ...(initial ?? {}) })
+    touchDraft()
+  }
+
+  function updateFormField(index: number, fields: Partial<APIFormField>) {
+    const field = selectedRequest.value?.formFields?.[index]
+    if (!field) return
+    Object.assign(field, fields)
+    touchDraft()
+  }
+
+  function removeFormField(index: number) {
+    selectedRequest.value?.formFields?.splice(index, 1)
+    touchDraft()
+  }
+
+  async function pickFormFieldFile(index: number) {
+    const field = selectedRequest.value?.formFields?.[index]
+    if (!field) return
+    try {
+      const selected = await Dialogs.OpenFile({ Title: '选择上传文件', ButtonText: '选择' })
+      const path = Array.isArray(selected) ? selected[0] : selected
+      if (!path) return
+      field.type = 'file'
+      field.value = path
+      touchDraft()
+    } catch (error) {
+      showFeedback(formatError(error, '选择文件失败'), 'danger')
+    }
+  }
+
+  function addVarExtract(initial?: Partial<APIVarExtract>) {
+    if (!selectedRequest.value) return
+    if (!selectedRequest.value.vars) selectedRequest.value.vars = []
+    selectedRequest.value.vars.push({ ...newAPIVarExtract(), ...(initial ?? {}) })
+    touchDraft()
+  }
+
+  function updateVarExtract(index: number, fields: Partial<APIVarExtract>) {
+    const item = selectedRequest.value?.vars?.[index]
+    if (!item) return
+    Object.assign(item, fields)
+    touchDraft()
+  }
+
+  function removeVarExtract(index: number) {
+    selectedRequest.value?.vars?.splice(index, 1)
+    touchDraft()
+  }
+
+  function formatRequestJsonBody(target: 'body' | 'graphqlVariables' = 'body') {
+    if (!selectedRequest.value) return
+    const raw = (target === 'graphqlVariables' ? selectedRequest.value.graphqlVariables : selectedRequest.value.body) || ''
+    if (!raw.trim()) return
+    try {
+      const formatted = JSON.stringify(JSON.parse(raw), null, 2)
+      if (target === 'graphqlVariables') {
+        selectedRequest.value.graphqlVariables = formatted
+      } else {
+        selectedRequest.value.body = formatted
+      }
+      touchDraft()
+      showFeedback('JSON 已格式化', 'success')
+    } catch {
+      showFeedback('JSON 格式有误，无法格式化', 'danger')
+    }
+  }
+
+  function syncParamsFromUrl() {
+    if (!selectedRequest.value) return
+    const parsed = extractParamsFromUrl(selectedRequest.value.url, selectedRequest.value.params)
+    selectedRequest.value.url = parsed.url
+    selectedRequest.value.params = parsed.params
+    selectedRequest.value.updatedAt = now()
+    touchDraft()
+    showFeedback(`已解析 ${parsed.params.length} 个参数`, 'success')
+  }
+
+  function addHeader(initial?: Partial<APIHeader>) {
+    selectedRequest.value?.headers.push({ ...newAPIHeader(), ...(initial ?? {}) })
     touchDraft()
   }
 
@@ -476,25 +690,36 @@ export const useAPITestingStore = defineStore('api-testing', () => {
     touchDraft()
   }
 
-  function addParam() {
-    selectedRequest.value?.params.push(newAPIParam())
+  function addParam(initial?: Partial<APIParam>) {
+    if (!selectedRequest.value) return
+    selectedRequest.value.params.push({ ...newAPIParam(), ...(initial ?? {}) })
+    if (initial?.type !== 'path' && initial?.name?.trim()) {
+      selectedRequest.value.url = syncUrlQueryWithParams(selectedRequest.value.url, selectedRequest.value.params)
+    }
     touchDraft()
   }
 
   function updateParam(index: number, fields: Partial<APIParam>) {
     const param = selectedRequest.value?.params[index]
-    if (!param) return
+    if (!param || !selectedRequest.value) return
     Object.assign(param, fields)
+    if (param.type !== 'path') {
+      selectedRequest.value.url = syncUrlQueryWithParams(selectedRequest.value.url, selectedRequest.value.params)
+    }
     touchDraft()
   }
 
   function removeParam(index: number) {
-    selectedRequest.value?.params.splice(index, 1)
+    if (!selectedRequest.value) return
+    const removed = selectedRequest.value.params.splice(index, 1)[0]
+    if (removed && removed.type !== 'path') {
+      selectedRequest.value.url = syncUrlQueryWithParams(selectedRequest.value.url, selectedRequest.value.params)
+    }
     touchDraft()
   }
 
-  function addCollectionVariable() {
-    draftCollection.value?.variables.push(newAPIVariable())
+  function addCollectionVariable(initial?: Partial<APIVariable>) {
+    draftCollection.value?.variables.push({ ...newAPIVariable(), ...(initial ?? {}) })
     touchDraft()
   }
 
@@ -610,8 +835,8 @@ export const useAPITestingStore = defineStore('api-testing', () => {
     isEnvironmentPanelOpen.value = false
   }
 
-  function addAssertion() {
-    selectedRequest.value?.assertions.push(newAPIAssertion())
+  function addAssertion(initial?: Partial<APIAssertion>) {
+    selectedRequest.value?.assertions.push({ ...newAPIAssertion(), ...(initial ?? {}) })
     touchDraft()
   }
 
@@ -654,8 +879,13 @@ export const useAPITestingStore = defineStore('api-testing', () => {
         timeoutSeconds,
         runId,
         stream,
+        variables: { ...activeVariablesMap.value },
+        collectionAuth: draftCollection.value.auth ? clone(draftCollection.value.auth) : undefined,
+        collectionHeaders: draftCollection.value.headers ? clone(draftCollection.value.headers) : undefined,
       })
       setResponseForRequest(requestId, result)
+      applyExtractedVariablesToDraft(result.extractedVariables)
+      pushRunHistory(requestId, request.name, result)
       showFeedback(result.message || (result.ok ? '请求完成' : '请求失败'), result.ok ? 'success' : 'danger')
     } catch (error) {
       const message = formatError(error, '请求发送失败')
@@ -804,7 +1034,7 @@ export const useAPITestingStore = defineStore('api-testing', () => {
         Title: '导入请求',
         ButtonText: '导入',
         Filters: [
-          { DisplayName: 'API 集合', Pattern: '*.json;*.postman_collection.json' },
+          { DisplayName: 'API 集合 / 请求', Pattern: '*.json;*.postman_collection.json;*.bru' },
           { DisplayName: '所有文件', Pattern: '*.*' },
         ],
       })
@@ -816,11 +1046,25 @@ export const useAPITestingStore = defineStore('api-testing', () => {
       const result = await importAPIRequests(path, draftCollection.value.id)
       status.value = result.status
       selectCollection(result.status.activeCollectionId || draftCollection.value.id)
-      showFeedback(result.ok ? result.message : result.error || result.message)
+      showFeedback(result.ok ? result.message : result.error || result.message, result.ok ? 'success' : 'danger')
     } catch (error) {
-      showFeedback(error instanceof Error ? error.message : '导入失败')
+      showFeedback(error instanceof Error ? error.message : '导入失败', 'danger')
     } finally {
       isImporting.value = false
+    }
+  }
+
+  async function copyTextWithFallback(text: string, successLabel: string, failLabel: string) {
+    try {
+      await Clipboard.SetText(text)
+      showFeedback(successLabel, 'success')
+    } catch {
+      try {
+        await navigator.clipboard?.writeText(text)
+        showFeedback(successLabel, 'success')
+      } catch (error) {
+        showFeedback(formatError(error, failLabel), 'danger')
+      }
     }
   }
 
@@ -830,16 +1074,269 @@ export const useAPITestingStore = defineStore('api-testing', () => {
       showFeedback('没有可复制的响应体', 'danger')
       return
     }
+    await copyTextWithFallback(text, '响应体已复制', '复制响应体失败')
+  }
+
+  async function copyRequestAsCurl(requestId = selectedRequestId.value) {
+    const req = draftCollection.value?.requests.find((item) => item.id === requestId)
+    if (!req) return
+    const cmd = generateCurlCommand(req, activeVariablesMap.value, draftCollection.value?.auth)
+    await copyTextWithFallback(cmd, '已复制 cURL 命令', '复制 cURL 失败')
+  }
+
+  async function copyRequestAsFetch(requestId = selectedRequestId.value) {
+    const req = draftCollection.value?.requests.find((item) => item.id === requestId)
+    if (!req) return
+    const code = generateFetchSnippet(req, activeVariablesMap.value, draftCollection.value?.auth)
+    await copyTextWithFallback(code, '已复制 fetch 代码', '复制 fetch 失败')
+  }
+
+  async function exportCurrentCollection() {
+    if (!draftCollection.value) return
+    if (isDirty.value) {
+      const saved = await saveCollection()
+      if (!saved) return
+    }
     try {
-      await Clipboard.SetText(text)
-      showFeedback('响应体已复制', 'success')
-    } catch {
-      try {
-        await navigator.clipboard?.writeText(text)
-        showFeedback('响应体已复制', 'success')
-      } catch (error) {
-        showFeedback(formatError(error, '复制响应体失败'), 'danger')
+      const saveFile = (Dialogs as { SaveFile?: (opts: Record<string, unknown>) => Promise<string> }).SaveFile
+      if (!saveFile) {
+        showFeedback('当前环境不支持导出文件', 'danger')
+        return
       }
+      const safeName = (draftCollection.value.name || 'collection').replace(/[\\/:*?"<>|]/g, '_')
+      const target = await saveFile({
+        Title: '导出 API 集合',
+        Filename: `${safeName}.json`,
+        ButtonText: '导出',
+        Filters: [{ DisplayName: 'JSON 文件', Pattern: '*.json' }],
+      })
+      if (!target) return
+      const res = await exportAPICollection(draftCollection.value.id, target)
+      showFeedback(res.ok ? res.message : res.error || res.message, res.ok ? 'success' : 'danger')
+    } catch (error) {
+      showFeedback(formatError(error, '导出集合失败'), 'danger')
+    }
+  }
+
+  async function saveResponseBodyToFile() {
+    const base64 = lastResult.value?.bodyBase64 ?? ''
+    const body = lastResult.value?.body ?? ''
+    if (!base64 && !body) {
+      showFeedback('没有可保存的响应体', 'danger')
+      return
+    }
+    try {
+      const saveFile = (Dialogs as { SaveFile?: (opts: Record<string, unknown>) => Promise<string> }).SaveFile
+      if (!saveFile) {
+        showFeedback('当前环境不支持保存文件', 'danger')
+        return
+      }
+      const ct = (lastResult.value?.contentType || '').toLowerCase()
+      const ext = ct.includes('audio/mpeg')
+        ? 'mp3'
+        : ct.includes('audio/wav')
+          ? 'wav'
+          : ct.includes('audio/ogg')
+            ? 'ogg'
+            : ct.includes('image/png')
+              ? 'png'
+              : ct.includes('image/jpeg')
+                ? 'jpg'
+                : ct.includes('image/webp')
+                  ? 'webp'
+                  : ct.includes('json')
+                    ? 'json'
+                    : ct.includes('xml')
+                      ? 'xml'
+                      : ct.includes('html')
+                        ? 'html'
+                        : 'txt'
+      const target = await saveFile({
+        Title: '保存响应内容',
+        Filename: `response.${ext}`,
+        ButtonText: '保存',
+      })
+      if (!target) return
+      const res = base64 ? await saveAPIResponseBinary(target, base64) : await saveAPIResponseBody(target, body)
+      showFeedback(res.ok ? res.message : res.error || res.message, res.ok ? 'success' : 'danger')
+    } catch (error) {
+      showFeedback(formatError(error, '保存响应失败'), 'danger')
+    }
+  }
+
+  function applyExtractedVariablesToDraft(extracted?: APIExtractedVariable[]) {
+    if (!draftCollection.value || !extracted?.length) return
+    const valid = extracted.filter((item) => item.ok && item.name.trim())
+    if (!valid.length) return
+    for (const item of valid) {
+      const targetList =
+        item.scope === 'collection' || !selectedEnvironment.value
+          ? draftCollection.value.variables
+          : selectedEnvironment.value.variables
+      const existing = targetList.find((v) => v.name.trim() === item.name.trim())
+      if (existing) {
+        existing.value = item.value
+        existing.enabled = true
+      } else {
+        targetList.push({ ...newAPIVariable(), name: item.name.trim(), value: item.value, enabled: true })
+      }
+    }
+  }
+
+  function pushRunHistory(requestId: string, requestName: string, result: APIRunResult) {
+    const entry: APIRunHistoryItem = {
+      id: newRunId(),
+      requestId,
+      requestName,
+      timestamp: Date.now(),
+      result,
+    }
+    runHistory.value = [entry, ...runHistory.value].slice(0, MAX_RUN_HISTORY)
+  }
+
+  function selectHistoryItem(item: APIRunHistoryItem) {
+    if (draftCollection.value?.requests.some((r) => r.id === item.requestId)) {
+      selectRequest(item.requestId)
+    }
+    lastResult.value = item.result
+    responseTab.value = 'body'
+  }
+
+  function clearRunHistory() {
+    runHistory.value = []
+  }
+
+  function openRunner(folder = '') {
+    runnerFolder.value = folder
+    collectionRunResult.value = null
+    isRunnerOpen.value = true
+  }
+
+  function closeRunner() {
+    isRunnerOpen.value = false
+  }
+
+  function openCodeModal() {
+    if (!selectedRequest.value) return
+    isCodeModalOpen.value = true
+  }
+
+  function closeCodeModal() {
+    isCodeModalOpen.value = false
+  }
+
+  function setInlineVariable(name: string, value: string, scope: 'environment' | 'collection' = 'environment') {
+    const trimmed = name.trim()
+    if (!draftCollection.value || !trimmed) return
+    const target =
+      scope === 'collection' || !selectedEnvironment.value
+        ? draftCollection.value.variables
+        : selectedEnvironment.value.variables
+    const existing = target.find((v) => v.name.trim() === trimmed)
+    if (existing) {
+      existing.value = value
+      existing.enabled = true
+    } else {
+      target.push({ ...newAPIVariable(), name: trimmed, value, enabled: true })
+    }
+    touchDraft()
+    showFeedback(`已更新变量 {{${trimmed}}}`, 'success')
+  }
+
+  function addAssertionFromJsonPath(path: string, expected: string) {
+    if (!selectedRequest.value || !path) return
+    selectedRequest.value.assertions.push({
+      ...newAPIAssertion(),
+      kind: 'json',
+      target: path,
+      operator: expected === '' ? 'exists' : 'equals',
+      expected,
+      enabled: true,
+    })
+    touchDraft()
+    showFeedback(`已添加断言：${path}`, 'success')
+  }
+
+  function addVarExtractFromJsonPath(path: string) {
+    if (!selectedRequest.value || !path) return
+    if (!selectedRequest.value.vars) selectedRequest.value.vars = []
+    const suggested = path.split('.').pop()?.replace(/\[\d+\]/g, '') || 'extractedVar'
+    selectedRequest.value.vars.push({
+      ...newAPIVarExtract(),
+      name: suggested,
+      source: 'json',
+      target: path,
+      scope: 'environment',
+      enabled: true,
+    })
+    touchDraft()
+    editorTab.value = 'variables'
+    showFeedback(`已添加后置提取：${suggested} ← ${path}`, 'success')
+  }
+
+  function setHeadersFromBulk(text: string) {
+    if (!selectedRequest.value) return
+    const next: APIHeader[] = []
+    for (const rawLine of text.replace(/\r\n/g, '\n').split('\n')) {
+      const trimmed = rawLine.trim()
+      if (!trimmed) continue
+      const enabled = !trimmed.startsWith('//') && !trimmed.startsWith('#')
+      const line = enabled ? trimmed : trimmed.replace(/^(\/\/|#)\s*/, '')
+      const colon = line.indexOf(':')
+      if (colon <= 0) continue
+      next.push({ ...newAPIHeader(), name: line.slice(0, colon).trim(), value: line.slice(colon + 1).trim(), enabled })
+    }
+    selectedRequest.value.headers = next
+    touchDraft()
+  }
+
+  function setParamsFromBulk(text: string) {
+    if (!selectedRequest.value) return
+    const pathParams = selectedRequest.value.params.filter((p) => p.type === 'path')
+    const next: APIParam[] = [...pathParams]
+    for (const rawLine of text.replace(/\r\n/g, '\n').split('\n')) {
+      const trimmed = rawLine.trim()
+      if (!trimmed) continue
+      const enabled = !trimmed.startsWith('//') && !trimmed.startsWith('#')
+      const line = enabled ? trimmed : trimmed.replace(/^(\/\/|#)\s*/, '')
+      const sep = line.includes(':') ? ':' : '='
+      const idx = line.indexOf(sep)
+      if (idx <= 0) continue
+      next.push({ ...newAPIParam(), type: 'query', name: line.slice(0, idx).trim(), value: line.slice(idx + 1).trim(), enabled })
+    }
+    selectedRequest.value.params = next
+    touchDraft()
+  }
+
+  async function copyText(text: string, label = '已复制') {
+    await copyTextWithFallback(text, label, '复制失败')
+  }
+
+  async function runCollectionOrFolder(folder = runnerFolder.value, stopOnFailure = false) {
+    if (!draftCollection.value || isCollectionRunning.value) return
+    if (isDirty.value) {
+      const saved = await saveCollection()
+      if (!saved) return
+    }
+    isCollectionRunning.value = true
+    runnerFolder.value = folder
+    try {
+      const result = await runAPICollection({
+        collectionId: draftCollection.value.id,
+        environmentId: selectedEnvironmentId.value,
+        folder,
+        timeoutSeconds: Math.max(1, Math.round(requestTimeoutSeconds.value ?? 30)),
+        stopOnFailure,
+        variables: { ...activeVariablesMap.value },
+        collectionAuth: draftCollection.value.auth ? clone(draftCollection.value.auth) : undefined,
+      })
+      collectionRunResult.value = result
+      applyExtractedVariablesToDraft(result.extractedVariables)
+      showFeedback(result.message, result.ok ? 'success' : 'danger')
+    } catch (error) {
+      showFeedback(formatError(error, '批量运行失败'), 'danger')
+    } finally {
+      isCollectionRunning.value = false
     }
   }
 
@@ -914,12 +1411,22 @@ export const useAPITestingStore = defineStore('api-testing', () => {
     isEnvironmentPanelOpen,
     envDeleteArmedId,
     gitStatus,
+    searchQuery,
+    runHistory,
+    isRunnerOpen,
+    isCodeModalOpen,
+    runnerFolder,
+    isCollectionRunning,
+    collectionRunResult,
     collections,
     treeCollections,
     requestCount,
     selectedRequest,
     openRequests,
     selectedEnvironment,
+    activeVariablesMap,
+    resolvedUrlPreview,
+    dirtyRequestIds,
     enabledAssertionCount,
     resultTone,
     load,
@@ -946,6 +1453,22 @@ export const useAPITestingStore = defineStore('api-testing', () => {
     moveRequestToFolder,
     renameFolder,
     updateRequest,
+    updateRequestUrlLive,
+    addCollectionHeader,
+    updateCollectionHeader,
+    removeCollectionHeader,
+    updateRequestAuth,
+    updateCollectionAuth,
+    updateRequestSettings,
+    addFormField,
+    updateFormField,
+    removeFormField,
+    pickFormFieldFile,
+    addVarExtract,
+    updateVarExtract,
+    removeVarExtract,
+    formatRequestJsonBody,
+    syncParamsFromUrl,
     addHeader,
     updateHeader,
     removeHeader,
@@ -972,6 +1495,23 @@ export const useAPITestingStore = defineStore('api-testing', () => {
     stopSelectedRequest,
     importRequests,
     copyResponseBody,
+    copyRequestAsCurl,
+    copyRequestAsFetch,
+    exportCurrentCollection,
+    saveResponseBodyToFile,
+    openRunner,
+    closeRunner,
+    openCodeModal,
+    closeCodeModal,
+    setInlineVariable,
+    addAssertionFromJsonPath,
+    addVarExtractFromJsonPath,
+    setHeadersFromBulk,
+    setParamsFromBulk,
+    copyText,
+    runCollectionOrFolder,
+    selectHistoryItem,
+    clearRunHistory,
   }
 })
 

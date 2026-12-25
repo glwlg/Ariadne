@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ChevronDown, ChevronRight } from '@lucide/vue'
+import { CheckCircle2, ChevronDown, ChevronRight, Copy, Link2, Variable } from '@lucide/vue'
 import { defaultJsonNodeExpanded } from '../../lib/apiJsonExpansion'
+import { useAPITestingStore } from '../../stores/apiTesting'
 
 defineOptions({
   name: 'ApiJsonViewer',
@@ -11,18 +12,25 @@ const props = withDefaults(
   defineProps<{
     value: unknown
     name?: string
+    rawKey?: string
+    path?: string
     root?: boolean
     depth?: number
     comma?: boolean
+    expandSignal?: { mode: 'expand' | 'collapse'; seq: number } | null
   }>(),
   {
     name: '',
+    rawKey: '',
+    path: '',
     root: false,
     depth: 0,
     comma: false,
+    expandSignal: null,
   },
 )
 
+const apiTesting = useAPITestingStore()
 const expanded = ref(defaultExpanded())
 
 const isArray = computed(() => Array.isArray(props.value))
@@ -33,6 +41,7 @@ const entries = computed(() => {
     return props.value.map((value, index, source) => ({
       key: String(index),
       label: `[${index}]`,
+      childPath: props.path ? `${props.path}[${index}]` : `[${index}]`,
       value,
       comma: index < source.length - 1,
     }))
@@ -42,6 +51,7 @@ const entries = computed(() => {
     return source.map(([key, value], index) => ({
       key,
       label: JSON.stringify(key),
+      childPath: props.path ? `${props.path}.${key}` : key,
       value,
       comma: index < source.length - 1,
     }))
@@ -67,11 +77,31 @@ const primitiveText = computed(() => {
   if (props.value === undefined) return 'undefined'
   return String(props.value)
 })
+const copyableValue = computed(() => {
+  if (isContainer.value) {
+    try {
+      return JSON.stringify(props.value, null, 2)
+    } catch {
+      return String(props.value)
+    }
+  }
+  if (props.value === null) return 'null'
+  if (props.value === undefined) return ''
+  return String(props.value)
+})
 
 watch(
   () => props.value,
   () => {
     expanded.value = defaultExpanded()
+  },
+)
+
+watch(
+  () => props.expandSignal?.seq,
+  () => {
+    if (!props.expandSignal || !isContainer.value) return
+    expanded.value = props.expandSignal.mode === 'expand' || props.root
   },
 )
 
@@ -106,6 +136,21 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
         <span class="api-json-value" :class="primitiveClass">{{ primitiveText }}</span>
         <span v-if="comma" class="api-json-comma">,</span>
       </template>
+
+      <span v-if="path" class="api-json-actions">
+        <button type="button" title="复制值" @click.stop="apiTesting.copyText(copyableValue, '已复制值')">
+          <Copy :size="11" />
+        </button>
+        <button type="button" :title="`复制路径: ${path}`" @click.stop="apiTesting.copyText(path, `已复制路径 ${path}`)">
+          <Link2 :size="11" />
+        </button>
+        <button v-if="!isContainer" type="button" :title="`设为断言: ${path} == ${copyableValue}`" @click.stop="apiTesting.addAssertionFromJsonPath(path, copyableValue)">
+          <CheckCircle2 :size="11" />
+        </button>
+        <button v-if="!isContainer" type="button" :title="`提取为后置变量: ${path}`" @click.stop="apiTesting.addVarExtractFromJsonPath(path)">
+          <Variable :size="11" />
+        </button>
+      </span>
     </div>
 
     <template v-if="isContainer && expanded">
@@ -113,9 +158,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
         v-for="entry in entries"
         :key="entry.key"
         :name="entry.label"
+        :raw-key="entry.key"
+        :path="entry.childPath"
         :value="entry.value"
         :depth="depth + 1"
         :comma="entry.comma"
+        :expand-signal="expandSignal"
       />
       <div v-if="entries.length === 0" class="api-json-line api-json-empty">
         <span class="api-json-spacer" />

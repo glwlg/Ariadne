@@ -758,9 +758,58 @@ export interface APIAssertion {
   id: string
   kind: 'status' | 'header' | 'body' | 'json' | 'response_time' | string
   target: string
-  operator: 'equals' | 'not_equals' | 'contains' | 'exists' | 'less_than' | 'greater_than' | string
+  operator: 'equals' | 'not_equals' | 'contains' | 'not_contains' | 'matches' | 'exists' | 'less_than' | 'greater_than' | string
   expected: string
   enabled: boolean
+}
+
+export interface APIAuthConfig {
+  type: 'none' | 'inherit' | 'bearer' | 'basic' | 'apikey' | string
+  token?: string
+  username?: string
+  password?: string
+  key?: string
+  value?: string
+  in?: 'header' | 'query' | string
+}
+
+export interface APIFormField {
+  id: string
+  name: string
+  value: string
+  type: 'text' | 'file' | string
+  enabled: boolean
+}
+
+export interface APIVarExtract {
+  id: string
+  name: string
+  source: 'json' | 'header' | 'body' | 'status' | string
+  target: string
+  scope: 'environment' | 'collection' | string
+  enabled: boolean
+}
+
+export interface APIRequestSettings {
+  followRedirects?: boolean
+  insecureSkipVerify?: boolean
+}
+
+export interface APIExtractedVariable {
+  name: string
+  value: string
+  scope: string
+  ok: boolean
+  message?: string
+}
+
+export interface APIResponseTiming {
+  dnsMs: number
+  connectMs: number
+  tlsMs: number
+  ttfbMs: number
+  downloadMs: number
+  totalMs: number
 }
 
 export interface APIRequest {
@@ -769,11 +818,17 @@ export interface APIRequest {
   folder?: string
   method: APIMethod
   url: string
-  bodyType: 'none' | 'json' | 'text' | 'form' | string
+  auth?: APIAuthConfig
+  bodyType: 'none' | 'json' | 'text' | 'xml' | 'form' | 'multipart' | 'graphql' | string
   body: string
+  formFields?: APIFormField[]
+  graphqlVariables?: string
   params: APIParam[]
   headers: APIHeader[]
+  vars?: APIVarExtract[]
   assertions: APIAssertion[]
+  settings?: APIRequestSettings
+  notes?: string
   updatedAt?: number
 }
 
@@ -793,6 +848,8 @@ export interface APIGitConfig {
 export interface APICollection {
   id: string
   name: string
+  auth?: APIAuthConfig
+  headers?: APIHeader[]
   variables: APIVariable[]
   environments: APIEnvironment[]
   requests: APIRequest[]
@@ -821,6 +878,13 @@ export interface APIImportResult {
   status: APITestingStatus
 }
 
+export interface APIExportResult {
+  ok: boolean
+  message: string
+  path?: string
+  error?: string
+}
+
 export interface APIGitStatus {
   ok: boolean
   message: string
@@ -840,6 +904,56 @@ export interface APIRunRequest {
   timeoutSeconds?: number
   runId?: string
   stream?: boolean
+  variables?: Record<string, string>
+  collectionAuth?: APIAuthConfig
+  collectionHeaders?: APIHeader[]
+}
+
+export interface APICollectionRunRequest {
+  collectionId: string
+  environmentId: string
+  folder?: string
+  timeoutSeconds?: number
+  stopOnFailure?: boolean
+  variables?: Record<string, string>
+  collectionAuth?: APIAuthConfig
+}
+
+export interface APICollectionRunItem {
+  requestId: string
+  name: string
+  folder: string
+  method: string
+  requestUrl: string
+  ok: boolean
+  statusCode: number
+  statusText: string
+  durationMs: number
+  passed: number
+  failed: number
+  error?: string
+  extractedVariables?: APIExtractedVariable[]
+}
+
+export interface APICollectionRunResult {
+  ok: boolean
+  message: string
+  collectionId: string
+  folder?: string
+  total: number
+  passed: number
+  failed: number
+  durationMs: number
+  items: APICollectionRunItem[]
+  extractedVariables?: APIExtractedVariable[]
+}
+
+export interface APIRunHistoryItem {
+  id: string
+  requestId: string
+  requestName: string
+  timestamp: number
+  result: APIRunResult
 }
 
 export interface APIRunStopResult {
@@ -875,14 +989,19 @@ export interface APIRunResult {
   statusText: string
   durationMs: number
   headers: APIHeader[]
+  sentHeaders?: APIHeader[]
+  sentBody?: string
   body: string
+  bodyBase64?: string
   bodySize: number
   bodyTruncated: boolean
   contentType: string
+  timing?: APIResponseTiming
   streaming?: boolean
   assertionResults: APIAssertionResult[]
   passed: number
   failed: number
+  extractedVariables?: APIExtractedVariable[]
   error?: string
   missingVariables?: string[]
 }

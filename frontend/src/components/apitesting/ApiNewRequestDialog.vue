@@ -20,9 +20,9 @@ let previousFocus: HTMLElement | null = null
 const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
 const requestTypes = [
   { value: 'HTTP', label: 'HTTP', disabled: false },
-  { value: 'gRPC', label: 'gRPC', disabled: true },
+  { value: 'GraphQL', label: 'GraphQL', disabled: false },
   { value: 'From cURL', label: '从 cURL 导入', disabled: false },
-  { value: 'GraphQL', label: 'GraphQL', disabled: true },
+  { value: 'gRPC', label: 'gRPC', disabled: true },
   { value: 'WebSocket', label: 'WebSocket', disabled: true },
 ]
 const draft = reactive({
@@ -37,9 +37,10 @@ const draft = reactive({
 })
 
 const isCurlMode = computed(() => draft.type === 'From cURL')
+const isGraphQLMode = computed(() => draft.type === 'GraphQL')
 const canCreate = computed(() => {
   if (isCurlMode.value) return draft.curl.trim() !== ''
-  return draft.type === 'HTTP' && draft.name.trim() !== '' && draft.url.trim() !== ''
+  return (draft.type === 'HTTP' || draft.type === 'GraphQL') && draft.name.trim() !== '' && draft.url.trim() !== ''
 })
 
 function onWindowKeydown(event: KeyboardEvent) {
@@ -101,6 +102,18 @@ function createRequest() {
     } catch (error) {
       draft.error = error instanceof Error ? error.message : 'cURL 解析失败'
     }
+    return
+  }
+  if (isGraphQLMode.value) {
+    emit('create', {
+      folder: draft.folder.trim(),
+      name: draft.name.trim(),
+      method: 'POST',
+      url: draft.url.trim(),
+      bodyType: 'graphql',
+      body: 'query {\n  \n}',
+      graphqlVariables: '{}',
+    })
     return
   }
   emit('create', {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { X } from '@lucide/vue'
+import { Plus, X } from '@lucide/vue'
 import { useAPITestingStore } from '../../stores/apiTesting'
 import ApiContextMenu from './ApiContextMenu.vue'
 
@@ -50,6 +50,13 @@ function onAuxClick(event: MouseEvent, requestId: string) {
     apiTesting.closeRequestTab(requestId)
   }
 }
+
+function shortMethod(method: string) {
+  const m = (method || 'GET').toUpperCase()
+  if (m === 'DELETE') return 'DEL'
+  if (m === 'OPTIONS') return 'OPT'
+  return m
+}
 </script>
 
 <template>
@@ -60,18 +67,31 @@ function onAuxClick(event: MouseEvent, requestId: string) {
       class="api-request-tab"
       :class="{ 'is-active': request.id === apiTesting.selectedRequestId }"
       role="tab"
+      :title="`${request.method} ${request.url}`"
       @contextmenu="openMenu($event, request.id)"
       @auxclick="onAuxClick($event, request.id)"
     >
       <button type="button" class="api-request-tab-main" @click="apiTesting.selectRequest(request.id)">
-        <span class="api-method-text" :class="`is-${request.method.toLowerCase()}`">{{ request.method }}</span>
-        <span>{{ request.name }}</span>
+        <span class="api-method-text" :class="`is-${request.method.toLowerCase()}`">{{ shortMethod(request.method) }}</span>
+        <span class="api-tab-title">{{ request.name }}</span>
+        <span v-if="apiTesting.isRequestRunning(request.id)" class="api-running-dot" title="运行中" />
+        <span v-else-if="apiTesting.dirtyRequestIds.has(request.id)" class="api-dirty-dot" title="未保存" />
       </button>
       <button type="button" class="api-request-tab-close" aria-label="关闭标签" @click.stop="apiTesting.closeRequestTab(request.id)">
         <X :size="13" />
       </button>
     </div>
     <div v-if="!apiTesting.openRequests.length" class="api-request-tabs-empty">未打开请求</div>
+    <button
+      v-if="apiTesting.draftCollection"
+      type="button"
+      class="api-request-tab-add"
+      title="新建请求"
+      aria-label="新建请求"
+      @click="apiTesting.createRequest()"
+    >
+      <Plus :size="14" />
+    </button>
     <ApiContextMenu :open="menu.open" :x="menu.x" :y="menu.y" :items="menuItems" @close="closeMenu" @select="selectMenuAction" />
   </nav>
 </template>
