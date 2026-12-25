@@ -41,7 +41,6 @@ try {
 }
 NODE
 
-pnpm --dir frontend test
 dotnet run --project native/Fancun.CaptureHost.Tests/Fancun.CaptureHost.Tests.csproj -c Release
 dotnet run --project native/Fancun.iPhoneControl.Tests/Fancun.iPhoneControl.Tests.csproj -c Release
 rm -rf -- bin/native-capture bin/iphone-control
@@ -51,10 +50,9 @@ dotnet publish native/Fancun.CaptureHost/Fancun.CaptureHost.csproj -c Release -r
 dotnet publish native/Fancun.iPhoneControl/Fancun.iPhoneControl.csproj -c Release -r win-x64 --self-contained true \
   -p:EnableWindowsTargeting=true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
   -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -p:DebugSymbols=false -o bin/iphone-control
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 wails3 generate bindings -clean=false
-pnpm --dir frontend build
 go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/winres.json --arch amd64 --out fancun_resource.syso --no-suffix
 version=${FANCUN_VERSION:-dev}
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-H windowsgui -X main.appVersion=$version" -o bin/fancun.exe .
+wails_work=$(bash scripts/prepare-wails-work.sh)
+GOWORK="$wails_work" GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-H windowsgui -X main.appVersion=$version" -o bin/fancun.exe .
 go run ./cmd/releasepack -version "$version" > /dev/null
 printf 'Windows installer and checksum: dist/release/FancunSetup-%s-windows-x64.exe, dist/release/SHA256SUMS\n' "$version"

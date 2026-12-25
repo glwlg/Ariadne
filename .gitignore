@@ -1,4 +1,6 @@
 # Local generated files
+.astrorder/
+.cache/
 build/
 dist/
 bin/
