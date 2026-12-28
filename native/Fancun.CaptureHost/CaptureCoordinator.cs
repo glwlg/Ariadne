@@ -4,6 +4,16 @@ internal static class CaptureCoordinator
 {
     public static async Task<CaptureResponse> CaptureAsync(CaptureRequest request)
     {
+        IReadOnlyList<WindowCandidate> snapCandidates;
+        try
+        {
+            snapCandidates = NativeMethods.EnumerateCaptureTargetWindows();
+        }
+        catch
+        {
+            snapCandidates = Array.Empty<WindowCandidate>();
+        }
+
         IReadOnlyList<ScreenCapture> captures;
         try
         {
@@ -20,7 +30,7 @@ internal static class CaptureCoordinator
         }
 
         var completion = new TaskCompletionSource<CaptureResponse>();
-        var windows = captures.Select(capture => new OverlayWindow(capture, request)).ToList();
+        var windows = captures.Select(capture => new OverlayWindow(capture, request, snapCandidates)).ToList();
 
         foreach (var window in windows)
         {
@@ -49,6 +59,26 @@ internal static class CaptureCoordinator
         {
             capture.Dispose();
         }
+        ScheduleIdleMemoryTrim();
         return result;
+    }
+
+    private static void ScheduleIdleMemoryTrim()
+    {
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(350).ConfigureAwait(false);
+            try
+            {
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+                NativeMethods.TrimWorkingSet();
+            }
+            catch
+            {
+                // Best-effort idle memory release after screenshot overlay closes.
+            }
+        });
     }
 }

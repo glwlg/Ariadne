@@ -238,7 +238,8 @@ internal static class Program
             LivePinTests.Run();
             RegionRecordTests.Run();
             ScrollCaptureTests.Run();
-            Console.WriteLine("Capture, live PiP, region record, scroll capture, and native network mini tests passed.");
+            WindowSnapTests.Run();
+            Console.WriteLine("Capture, live PiP, region record, scroll capture, window snap, and native network mini tests passed.");
         }
         finally
         {

@@ -83,12 +83,16 @@ internal sealed class OverlayWindow : Window
 
     private readonly ScreenCapture _capture;
     private readonly CaptureRequest _request;
+    private readonly WindowSnapResolver _windowSnap;
     private readonly Canvas _overlay = new();
     private readonly Canvas _annotationLayer = new();
     private readonly WpfRectangle _topMask = Mask();
     private readonly WpfRectangle _leftMask = Mask();
     private readonly WpfRectangle _rightMask = Mask();
     private readonly WpfRectangle _bottomMask = Mask();
+    private readonly Border _hoverSnapBorder = new();
+    private readonly WpfRectangle _snapGuideV = new();
+    private readonly WpfRectangle _snapGuideH = new();
     private readonly Border _selection = new();
     private readonly DropShadowEffect _selectionIdleEffect = new()
     {
@@ -157,11 +161,18 @@ internal sealed class OverlayWindow : Window
     private const int InitialFocusAttempts = 8;
     private bool _ocrBusy;
     private bool _redactBusy;
+    private SnapRect? _hoverSnapWindow;
+    private SnapRect? _pendingHoverSnap;
 
-    public OverlayWindow(ScreenCapture capture, CaptureRequest request)
+    public OverlayWindow(ScreenCapture capture, CaptureRequest request, IReadOnlyList<WindowCandidate>? snapCandidates = null)
     {
         _capture = capture;
         _request = request;
+        _windowSnap = new WindowSnapResolver(
+            new PixelRect(capture.Bounds.X, capture.Bounds.Y, capture.Bounds.Width, capture.Bounds.Height),
+            capture.ScaleX,
+            capture.ScaleY,
+            snapCandidates);
 
         Title = "Fancun - 原生截图覆盖层";
         WindowStyle = WindowStyle.None;
@@ -273,6 +284,23 @@ internal sealed class OverlayWindow : Window
         _overlay.Children.Add(_rightMask);
         _overlay.Children.Add(_bottomMask);
 
+        _hoverSnapBorder.BorderBrush = NativeVisuals.Brush(245, 37, 99, 235);
+        _hoverSnapBorder.BorderThickness = new Thickness(2.0);
+        _hoverSnapBorder.Background = NativeVisuals.Brush(14, 37, 99, 235);
+        _hoverSnapBorder.Visibility = Visibility.Collapsed;
+        _hoverSnapBorder.IsHitTestVisible = false;
+        _overlay.Children.Add(_hoverSnapBorder);
+
+        _snapGuideV.Fill = NativeVisuals.Brush(215, 14, 165, 233);
+        _snapGuideV.Visibility = Visibility.Collapsed;
+        _snapGuideV.IsHitTestVisible = false;
+        _overlay.Children.Add(_snapGuideV);
+
+        _snapGuideH.Fill = NativeVisuals.Brush(215, 14, 165, 233);
+        _snapGuideH.Visibility = Visibility.Collapsed;
+        _snapGuideH.IsHitTestVisible = false;
+        _overlay.Children.Add(_snapGuideH);
+
         _selection.BorderBrush = NativeVisuals.Brush(31, 41, 51);
         _selection.BorderThickness = new Thickness(1.4);
         _selection.Background = NativeVisuals.Brush(22, 255, 255, 255);
@@ -341,7 +369,7 @@ internal sealed class OverlayWindow : Window
         _hint.IsHitTestVisible = false;
         _hint.Child = new TextBlock
         {
-            Text = "拖拽选择区域  Enter 复制  Shift+Enter 打码  P 贴图  F 实时浮窗  G 区域录屏  Q 扫码  R/A/L 标注  B/H/M 画笔  T/N/E 文字  C 取色并退出  Shift 切换 RGB/HEX",
+            Text = "单击吸附窗口 / 拖拽选区  Alt 关闭吸附  Enter 复制  Shift+Enter 打码  P 贴图  F 浮窗  G 录屏  Q 扫码  R/A/L/B/H/M/T/N/E 标注  C 取色",
             Foreground = NativeVisuals.Brush(63, 63, 70),
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap
@@ -365,9 +393,11 @@ internal sealed class OverlayWindow : Window
         _overlay.MouseLeftButtonDown += BeginSelection;
         _overlay.MouseMove += MoveSelection;
         _overlay.MouseLeftButtonUp += EndInteraction;
+        _overlay.MouseLeave += (_, _) => ClearHoverSnapVisuals();
         _overlay.PreviewMouseRightButtonDown += CancelCaptureWithRightClick;
         _overlay.PreviewMouseWheel += AdjustThicknessWithWheel;
         PreviewKeyDown += HandlePreviewKeyDown;
+        PreviewKeyUp += HandlePreviewKeyUp;
         _overlay.KeyDown += HandleKeyDown;
         _overlay.SizeChanged += (_, _) => UpdateSelectionVisuals();
         _overlay.Loaded += (_, _) =>
@@ -375,6 +405,15 @@ internal sealed class OverlayWindow : Window
             PositionOverlayChrome();
             UpdateToolStates();
             ActivateOverlayKeyboard();
+            var initialCursor = NativeMethods.CursorPos();
+            var initialDip = new WpfPoint(
+                (initialCursor.X - _capture.Bounds.X) / _capture.ScaleX,
+                (initialCursor.Y - _capture.Bounds.Y) / _capture.ScaleY);
+            if (initialDip.X >= 0 && initialDip.Y >= 0 && initialDip.X <= _capture.DipWidth && initialDip.Y <= _capture.DipHeight)
+            {
+                _lastPoint = initialDip;
+                UpdateHoverWindowSnap(initialDip);
+            }
         };
         root.Children.Add(_overlay);
         return root;
@@ -382,13 +421,39 @@ internal sealed class OverlayWindow : Window
 
     private void HandlePreviewKeyDown(object sender, WpfKeyEventArgs eventArgs)
     {
-        if (eventArgs.Key != Key.Escape)
+        if (eventArgs.Key == Key.Escape)
         {
+            CancelCapture();
+            eventArgs.Handled = true;
             return;
         }
+        if (eventArgs.Key is Key.LeftAlt or Key.RightAlt or Key.System)
+        {
+            if (_mode == OverlayInteractionMode.None && SelectionDip().Width < 2)
+            {
+                UpdateHoverWindowSnap(_lastPoint);
+            }
+            else
+            {
+                HideSnapGuides();
+            }
+        }
+    }
 
-        CancelCapture();
-        eventArgs.Handled = true;
+    private void HandlePreviewKeyUp(object sender, WpfKeyEventArgs eventArgs)
+    {
+        if (eventArgs.Key is Key.LeftAlt or Key.RightAlt or Key.System)
+        {
+            if (_mode == OverlayInteractionMode.None && SelectionDip().Width < 2)
+            {
+                UpdateHoverWindowSnap(_lastPoint);
+            }
+        }
+    }
+
+    private static bool IsSnapSuppressed()
+    {
+        return (Keyboard.Modifiers & ModifierKeys.Alt) != 0;
     }
 
     private void CancelCaptureWithRightClick(object sender, MouseButtonEventArgs eventArgs)
@@ -716,7 +781,11 @@ internal sealed class OverlayWindow : Window
         else
         {
             _mode = OverlayInteractionMode.Creating;
-            _start = point;
+            _pendingHoverSnap = _hoverSnapWindow;
+            _hoverSnapWindow = null;
+            _hoverSnapBorder.Visibility = Visibility.Collapsed;
+            var snapStart = _windowSnap.SnapPoint(point.X, point.Y, snapEnabled: !IsSnapSuppressed());
+            _start = _pendingHoverSnap.HasValue ? point : new WpfPoint(snapStart.X, snapStart.Y);
             _end = _start;
             ClearAnnotations();
         }
@@ -724,6 +793,7 @@ internal sealed class OverlayWindow : Window
         _toolbar.Visibility = Visibility.Collapsed;
         _selection.Visibility = Visibility.Visible;
         _magnifier.Visibility = Visibility.Collapsed;
+        HideSnapGuides();
         SetSelectionDragVisuals(true);
         _overlay.CaptureMouse();
         UpdateSelectionVisuals(refreshChrome: false, refreshTools: false, redrawAnnotations: false, layoutToolbar: false);
@@ -760,10 +830,20 @@ internal sealed class OverlayWindow : Window
         switch (_mode)
         {
             case OverlayInteractionMode.None:
+                if (SelectionDip().Width < 2 || SelectionDip().Height < 2)
+                {
+                    UpdateHoverWindowSnap(point);
+                }
                 UpdateHoverCursor(point);
                 return;
             case OverlayInteractionMode.Creating:
-                _end = point;
+                if (_pendingHoverSnap.HasValue && !WindowSnapResolver.ShouldCommitHoverClick(_start.X, _start.Y, point.X, point.Y))
+                {
+                    _pendingHoverSnap = null;
+                }
+                var snappedEnd = _windowSnap.SnapPoint(point.X, point.Y, snapEnabled: !IsSnapSuppressed());
+                _end = new WpfPoint(snappedEnd.X, snappedEnd.Y);
+                ShowSnapGuides(snappedEnd.GuideX, snappedEnd.GuideY);
                 break;
             case OverlayInteractionMode.Moving:
                 MoveCurrentSelection(point);
@@ -806,7 +886,19 @@ internal sealed class OverlayWindow : Window
         }
         if (_mode == OverlayInteractionMode.Creating)
         {
-            _end = ClampPoint(eventArgs.GetPosition(_overlay));
+            var release = ClampPoint(eventArgs.GetPosition(_overlay));
+            if (_pendingHoverSnap.HasValue && WindowSnapResolver.ShouldCommitHoverClick(_start.X, _start.Y, release.X, release.Y))
+            {
+                var snap = _pendingHoverSnap.Value;
+                _start = new WpfPoint(snap.Left, snap.Top);
+                _end = new WpfPoint(snap.Right, snap.Bottom);
+            }
+            else
+            {
+                var snappedEnd = _windowSnap.SnapPoint(release.X, release.Y, snapEnabled: !IsSnapSuppressed());
+                _end = new WpfPoint(snappedEnd.X, snappedEnd.Y);
+            }
+            _pendingHoverSnap = null;
         }
         else if (_mode == OverlayInteractionMode.DrawingAnnotation)
         {
@@ -815,6 +907,7 @@ internal sealed class OverlayWindow : Window
         _mode = OverlayInteractionMode.None;
         _resizeAnchor = ResizeAnchor.None;
         _annotationMoveOrigin = null;
+        HideSnapGuides();
         SetSelectionDragVisuals(false);
         _overlay.ReleaseMouseCapture();
         UpdateSelectionVisuals();
@@ -993,13 +1086,19 @@ internal sealed class OverlayWindow : Window
             _toolbarPositionPinned = false;
             _selection.Visibility = Visibility.Collapsed;
             _toolbar.Visibility = Visibility.Collapsed;
-            _selectionSize.Visibility = Visibility.Collapsed;
             _annotationLayer.Visibility = Visibility.Collapsed;
-            _magnifier.Visibility = Visibility.Collapsed;
             foreach (var handle in _handles)
             {
                 handle.Element.Visibility = Visibility.Collapsed;
             }
+            if (_mode == OverlayInteractionMode.None && _hoverSnapWindow.HasValue)
+            {
+                RenderHoverSnapVisuals(_hoverSnapWindow.Value, totalWidth, totalHeight);
+                return;
+            }
+            _hoverSnapBorder.Visibility = Visibility.Collapsed;
+            _selectionSize.Visibility = Visibility.Collapsed;
+            _magnifier.Visibility = Visibility.Collapsed;
             SetRect(_topMask, 0, 0, totalWidth, totalHeight);
             SetRect(_leftMask, 0, 0, 0, 0);
             SetRect(_rightMask, 0, 0, 0, 0);
@@ -1007,6 +1106,8 @@ internal sealed class OverlayWindow : Window
             return;
         }
 
+        _hoverSnapWindow = null;
+        _hoverSnapBorder.Visibility = Visibility.Collapsed;
         _selection.Visibility = Visibility.Visible;
         SetElement(_selection, bounds.X, bounds.Y, bounds.Width, bounds.Height);
         if (HasAnnotationVisuals())
@@ -1203,14 +1304,17 @@ internal sealed class OverlayWindow : Window
 
     private void MoveCurrentSelection(WpfPoint point)
     {
-        var totalWidth = Math.Max(ActualWidth, Width);
-        var totalHeight = Math.Max(ActualHeight, Height);
         var dx = point.X - _interactionStart.X;
         var dy = point.Y - _interactionStart.Y;
-        var x = Math.Clamp(_interactionOrigin.X + dx, 0, Math.Max(0, totalWidth - _interactionOrigin.Width));
-        var y = Math.Clamp(_interactionOrigin.Y + dy, 0, Math.Max(0, totalHeight - _interactionOrigin.Height));
-        _start = new WpfPoint(x, y);
-        _end = new WpfPoint(x + _interactionOrigin.Width, y + _interactionOrigin.Height);
+        var snapped = _windowSnap.SnapMove(
+            _interactionOrigin.X + dx,
+            _interactionOrigin.Y + dy,
+            _interactionOrigin.Width,
+            _interactionOrigin.Height,
+            snapEnabled: !IsSnapSuppressed());
+        _start = new WpfPoint(snapped.Left, snapped.Top);
+        _end = new WpfPoint(snapped.Right, snapped.Bottom);
+        ShowSnapGuides(snapped.GuideX, snapped.GuideY);
     }
 
     private void ResizeCurrentSelection(WpfPoint point)
@@ -1219,41 +1323,180 @@ internal sealed class OverlayWindow : Window
         var top = _interactionOrigin.Top;
         var right = _interactionOrigin.Right;
         var bottom = _interactionOrigin.Bottom;
+        var snapLeft = false;
+        var snapTop = false;
+        var snapRight = false;
+        var snapBottom = false;
 
         switch (_resizeAnchor)
         {
             case ResizeAnchor.TopLeft:
                 left = point.X;
                 top = point.Y;
+                snapLeft = true;
+                snapTop = true;
                 break;
             case ResizeAnchor.Top:
                 top = point.Y;
+                snapTop = true;
                 break;
             case ResizeAnchor.TopRight:
                 right = point.X;
                 top = point.Y;
+                snapRight = true;
+                snapTop = true;
                 break;
             case ResizeAnchor.Right:
                 right = point.X;
+                snapRight = true;
                 break;
             case ResizeAnchor.BottomRight:
                 right = point.X;
                 bottom = point.Y;
+                snapRight = true;
+                snapBottom = true;
                 break;
             case ResizeAnchor.Bottom:
                 bottom = point.Y;
+                snapBottom = true;
                 break;
             case ResizeAnchor.BottomLeft:
                 left = point.X;
                 bottom = point.Y;
+                snapLeft = true;
+                snapBottom = true;
                 break;
             case ResizeAnchor.Left:
                 left = point.X;
+                snapLeft = true;
                 break;
         }
 
-        _start = new WpfPoint(left, top);
-        _end = new WpfPoint(right, bottom);
+        var snapped = _windowSnap.SnapResize(
+            left, top, right, bottom,
+            snapLeft, snapTop, snapRight, snapBottom,
+            snapEnabled: !IsSnapSuppressed());
+        _start = new WpfPoint(snapped.Left, snapped.Top);
+        _end = new WpfPoint(snapped.Right, snapped.Bottom);
+        ShowSnapGuides(snapped.GuideX, snapped.GuideY);
+    }
+
+    private void UpdateHoverWindowSnap(WpfPoint point)
+    {
+        if (_mode != OverlayInteractionMode.None || SelectionDip().Width >= 2 || SelectionDip().Height >= 2)
+        {
+            return;
+        }
+        var next = _windowSnap.ResolveHoverWindow(point.X, point.Y, snapEnabled: !IsSnapSuppressed());
+        if (Nullable.Equals(_hoverSnapWindow, next))
+        {
+            return;
+        }
+        _hoverSnapWindow = next;
+        var totalWidth = Math.Max(ActualWidth, Width);
+        var totalHeight = Math.Max(ActualHeight, Height);
+        if (next.HasValue)
+        {
+            RenderHoverSnapVisuals(next.Value, totalWidth, totalHeight);
+        }
+        else
+        {
+            _hoverSnapBorder.Visibility = Visibility.Collapsed;
+            _selectionSize.Visibility = Visibility.Collapsed;
+            SetRect(_topMask, 0, 0, totalWidth, totalHeight);
+            SetRect(_leftMask, 0, 0, 0, 0);
+            SetRect(_rightMask, 0, 0, 0, 0);
+            SetRect(_bottomMask, 0, 0, 0, 0);
+        }
+    }
+
+    private void ClearHoverSnapVisuals()
+    {
+        if (_mode != OverlayInteractionMode.None || SelectionDip().Width >= 2 || SelectionDip().Height >= 2)
+        {
+            return;
+        }
+        if (!_hoverSnapWindow.HasValue)
+        {
+            return;
+        }
+        _hoverSnapWindow = null;
+        _hoverSnapBorder.Visibility = Visibility.Collapsed;
+        _selectionSize.Visibility = Visibility.Collapsed;
+        var totalWidth = Math.Max(ActualWidth, Width);
+        var totalHeight = Math.Max(ActualHeight, Height);
+        SetRect(_topMask, 0, 0, totalWidth, totalHeight);
+        SetRect(_leftMask, 0, 0, 0, 0);
+        SetRect(_rightMask, 0, 0, 0, 0);
+        SetRect(_bottomMask, 0, 0, 0, 0);
+    }
+
+    private void RenderHoverSnapVisuals(SnapRect snap, double totalWidth, double totalHeight)
+    {
+        var bounds = new Rect(snap.Left, snap.Top, snap.Width, snap.Height);
+        _hoverSnapBorder.Visibility = Visibility.Visible;
+        SetElement(_hoverSnapBorder, bounds.X, bounds.Y, bounds.Width, bounds.Height);
+        SetRect(_topMask, 0, 0, totalWidth, bounds.Y);
+        SetRect(_leftMask, 0, bounds.Y, bounds.X, bounds.Height);
+        SetRect(_rightMask, bounds.X + bounds.Width, bounds.Y, Math.Max(0, totalWidth - bounds.X - bounds.Width), bounds.Height);
+        SetRect(_bottomMask, 0, bounds.Y + bounds.Height, totalWidth, Math.Max(0, totalHeight - bounds.Y - bounds.Height));
+
+        var physW = Math.Max(1, (int)Math.Round(snap.Width * _capture.ScaleX));
+        var physH = Math.Max(1, (int)Math.Round(snap.Height * _capture.ScaleY));
+        var label = snap.Title.Trim();
+        if (label.Length > 26)
+        {
+            label = label[..26] + "…";
+        }
+        var text = string.IsNullOrEmpty(label) ? $"{physW} x {physH}" : $"{physW} x {physH} · {label}";
+        if (!string.Equals(_lastSelectionSizeText, text, StringComparison.Ordinal))
+        {
+            _lastSelectionSizeText = text;
+            _selectionSizeText.Text = text;
+            _lastSelectionSizeTextLength = text.Length;
+            _selectionSize.Measure(new WpfSize(double.PositiveInfinity, double.PositiveInfinity));
+            _lastSelectionSizeMeasure = _selectionSize.DesiredSize;
+        }
+        _selectionSize.Visibility = Visibility.Visible;
+        var badgeW = _lastSelectionSizeMeasure.Width;
+        var badgeH = _lastSelectionSizeMeasure.Height;
+        var bx = Math.Clamp(bounds.X + 8, 8, Math.Max(8, totalWidth - badgeW - 8));
+        var by = bounds.Y - badgeH - 7;
+        if (by < 8)
+        {
+            by = Math.Min(totalHeight - badgeH - 8, bounds.Y + 8);
+        }
+        SetElement(_selectionSize, bx, Math.Max(8, by), badgeW, badgeH);
+    }
+
+    private void ShowSnapGuides(double? guideX, double? guideY)
+    {
+        var totalWidth = Math.Max(ActualWidth, Width);
+        var totalHeight = Math.Max(ActualHeight, Height);
+        if (guideX.HasValue)
+        {
+            _snapGuideV.Visibility = Visibility.Visible;
+            SetRect(_snapGuideV, Math.Clamp(guideX.Value - 0.5, 0, Math.Max(0, totalWidth - 1)), 0, 1.2, totalHeight);
+        }
+        else
+        {
+            _snapGuideV.Visibility = Visibility.Collapsed;
+        }
+        if (guideY.HasValue)
+        {
+            _snapGuideH.Visibility = Visibility.Visible;
+            SetRect(_snapGuideH, 0, Math.Clamp(guideY.Value - 0.5, 0, Math.Max(0, totalHeight - 1)), totalWidth, 1.2);
+        }
+        else
+        {
+            _snapGuideH.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void HideSnapGuides()
+    {
+        _snapGuideV.Visibility = Visibility.Collapsed;
+        _snapGuideH.Visibility = Visibility.Collapsed;
     }
 
     private void UpdateHoverCursor(WpfPoint point)

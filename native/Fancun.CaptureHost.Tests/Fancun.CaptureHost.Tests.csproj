@@ -17,5 +17,6 @@
     <Compile Include="..\Fancun.CaptureHost\RegionRecordPolicy.cs" Link="RegionRecordPolicy.cs" />
     <Compile Include="..\Fancun.CaptureHost\ScrollCaptureStitcher.cs" Link="ScrollCaptureStitcher.cs" />
     <Compile Include="..\Fancun.CaptureHost\AnimatedGifWriter.cs" Link="AnimatedGifWriter.cs" />
+    <Compile Include="..\Fancun.CaptureHost\WindowSnapResolver.cs" Link="WindowSnapResolver.cs" />
   </ItemGroup>
 </Project>
