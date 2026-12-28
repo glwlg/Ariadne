@@ -139,7 +139,7 @@ func TestManagedGlobalHotkeyUsesRegistryLifecycle(t *testing.T) {
 	}
 	callback, registered := registry.callbacks["Ctrl+Shift+F12"]
 	if !registered {
-		t.Fatalf("expected canonical Wails accelerator, got %#v", registry.callbacks)
+		t.Fatalf("expected canonical accelerator, got %#v", registry.callbacks)
 	}
 	callback()
 	if !fired {

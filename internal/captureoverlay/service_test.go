@@ -941,7 +941,7 @@ func TestCaptureNativeSelectionPinsThroughPinnedService(t *testing.T) {
 	}
 }
 
-func TestCaptureNativeSelectionDoesNotReopenWailsWhenNativeResponseReportsPinned(t *testing.T) {
+func TestCaptureNativeSelectionDoesNotReopenPinnedServiceWhenNativeResponseReportsPinned(t *testing.T) {
 	dir := t.TempDir()
 	captures := capturehistory.NewServiceWithPaths(filepath.Join(dir, "capture_history.json"), filepath.Join(dir, "capture_images"))
 	pins := &positionedPinRecorder{}
@@ -962,7 +962,7 @@ func TestCaptureNativeSelectionDoesNotReopenWailsWhenNativeResponseReportsPinned
 		t.Fatalf("expected native pinned image result, got %#v", result)
 	}
 	if pins.calls != 0 {
-		t.Fatalf("native pinned response must not reopen Wails pinned service, got calls=%d", pins.calls)
+		t.Fatalf("native pinned response must not reopen pinned service, got calls=%d", pins.calls)
 	}
 	waitCaptureHistoryCount(t, captures, 1)
 }
@@ -1941,7 +1941,7 @@ func TestNativePinImageActionReusesCaptureIDAndOpensFromFile(t *testing.T) {
 		t.Fatalf("unexpected positioned pin call: %+v", pins)
 	}
 
-	// 2. pin_image with ImagePath (LivePin snapshot) persists and opens unified FluidUI pin.
+	// 2. pin_image with ImagePath (LivePin snapshot) persists and opens unified static pin.
 	snapPath := filepath.Join(t.TempDir(), "snap.png")
 	if err := os.WriteFile(snapPath, testOverlayPNG(t, 32, 32), 0o644); err != nil {
 		t.Fatal(err)

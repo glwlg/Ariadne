@@ -1464,7 +1464,7 @@ func classifyText(text string) (string, []string) {
 	if looksLikePath(value) {
 		return "path", []string{"剪贴板", "路径"}
 	}
-	if strings.HasPrefix(lower, "git ") || strings.HasPrefix(lower, "go ") || strings.HasPrefix(lower, "pnpm ") || strings.HasPrefix(lower, "npm ") || strings.HasPrefix(lower, "wails3 ") {
+	if strings.HasPrefix(lower, "git ") || strings.HasPrefix(lower, "go ") || strings.HasPrefix(lower, "cargo ") || strings.HasPrefix(lower, "pnpm ") || strings.HasPrefix(lower, "npm ") {
 		return "command", []string{"剪贴板", "命令"}
 	}
 	return "text", []string{"剪贴板", "文本"}

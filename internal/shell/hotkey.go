@@ -42,7 +42,7 @@ func RegisterManagedGlobalHotkey(registry shortcutRegistry, spec HotkeySpec, cal
 	if callback == nil {
 		return nil, fmt.Errorf("global hotkey callback is nil")
 	}
-	accelerator := spec.WailsAccelerator()
+	accelerator := spec.Accelerator()
 	if err := registry.Register(accelerator, callback); err != nil {
 		return nil, err
 	}
@@ -78,7 +78,7 @@ func (r *ManagedHotkeyRegistration) IsRegistered() bool {
 	return !r.stopped && r.registry.IsRegistered(r.accelerator)
 }
 
-func (s HotkeySpec) WailsAccelerator() string {
+func (s HotkeySpec) Accelerator() string {
 	parts := make([]string, 0, 5)
 	if s.Modifiers&modControl != 0 {
 		parts = append(parts, "Ctrl")

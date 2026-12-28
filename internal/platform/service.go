@@ -298,7 +298,7 @@ func (s *Service) Status() EnvironmentStatus {
 			{ID: "custom_launchers", Enabled: true, Provider: "Fancun launcher registry", Note: "自定义启动项已接入搜索 provider；支持应用、文件、文件夹、URL 和需要确认的命令。"},
 			{ID: "clipboard_history", Enabled: true, Provider: "Fancun clipboard history", Note: "文本和图片剪贴板历史已接入自动监听、持久化、搜索、置顶、预览和中心 UI。"},
 			{ID: "capture_history", Enabled: runtime.GOOS == "windows", Provider: "Fancun capture history", Note: "Windows GDI 截屏、区域截图覆盖层、PNG 持久化、搜索、置顶和中心 UI 已接入。"},
-			{ID: "screenshot_overlay", Enabled: runtime.GOOS == "windows", Provider: "Fancun capture overlay", Note: "区域选择覆盖层已接入独立无边框 Wails 窗口，支持保存、复制、自动保存、自动贴图、二维码识别、放大镜取色、选区缩放、标注和已有标注选择/移动/删除。"},
+			{ID: "screenshot_overlay", Enabled: runtime.GOOS == "windows", Provider: "Fancun capture overlay", Note: "区域选择覆盖层已接入独立原生无边框窗口，支持窗口吸附、保存、复制、自动保存、自动贴图、二维码识别、放大镜取色、选区缩放、标注和已有标注选择/移动/删除。"},
 			{ID: "pinned_image", Enabled: true, Provider: "Fancun pinned image service", Note: "截图历史、区域截图、剪贴板图片和二维码结果可创建独立置顶无边框贴图窗口，支持拖动、缩放、右键菜单、阴影切换、复制和图片 OCR。"},
 			{ID: "ocr", Enabled: ocr.RuntimeAvailable(), Provider: "RapidOCR local bridge", Note: ocr.RuntimeNote()},
 			{ID: "qr_recognition", Enabled: true, Provider: "gozxing QR reader", Note: "可识别截图历史或用户显式触发当前屏幕中的二维码；不后台扫描屏幕。"},
@@ -311,10 +311,10 @@ func (s *Service) Status() EnvironmentStatus {
 			{ID: "search_ranking", Enabled: true, Provider: "Fancun search state", Note: "收藏和最近使用排序已接入本地状态文件。"},
 			{ID: "search_performance", Enabled: true, Provider: "Fancun search metrics", Note: searchPerformanceNote(searchPerformance)},
 			{ID: "legacy_coexistence", Enabled: !legacy.ProcessRunning && !legacy.HotkeyConflictLikely, Provider: "Fancun migration guard", Note: legacyCoexistenceNote(legacy)},
-			{ID: "single_instance", Enabled: shell.SingleInstanceConfigured, Provider: "Wails SingleInstance", Note: shellSingleInstanceNote(shell)},
+			{ID: "single_instance", Enabled: shell.SingleInstanceConfigured, Provider: "Fancun SingleInstance", Note: shellSingleInstanceNote(shell)},
 			{ID: "global_hotkey", Enabled: shell.GlobalHotkeyRegistered, Provider: "Windows RegisterHotKey", Note: shellHotkeyNote(shell)},
-			{ID: "tray", Enabled: shell.TrayConfigured, Provider: "Wails SystemTray", Note: shellTrayNote(shell)},
-			{ID: "autostart", Enabled: shell.AutostartSupported, Provider: "Wails Autostart", Note: shellAutostartNote(shell)},
+			{ID: "tray", Enabled: shell.TrayConfigured, Provider: "Fancun SystemTray", Note: shellTrayNote(shell)},
+			{ID: "autostart", Enabled: shell.AutostartSupported, Provider: "Windows Autostart", Note: shellAutostartNote(shell)},
 			{ID: "diagnostic_logs", Enabled: logs.DirectoryExists && logs.LastError == "", Provider: "Fancun local log", Note: diagnosticLogNote(logs)},
 		},
 		Diagnostics:       diagnostics,
@@ -804,7 +804,7 @@ func legacyCoexistenceNote(status LegacyRuntimeStatus) string {
 
 func shellSingleInstanceNote(status ShellStatus) string {
 	if status.SingleInstanceConfigured {
-		return "Wails SingleInstance 已接入；二次启动会唤起现有 Fancun 窗口。"
+		return "单实例锁已启用；二次启动会自动唤起现有 Fancun 窗口。"
 	}
 	return "尚未在当前运行态配置单例运行。"
 }
