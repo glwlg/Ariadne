@@ -3,7 +3,9 @@ package apps
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"fancun/internal/contracts"
 )
@@ -72,6 +74,48 @@ func TestSearchSortsExactAppNameBeforePathMatches(t *testing.T) {
 
 	if len(results) == 0 || results[0].Title != "Calculator" {
 		t.Fatalf("expected exact app name first: %#v", results)
+	}
+}
+
+func TestWarmupPreloadsAppIconsForCachedLookup(t *testing.T) {
+	root := t.TempDir()
+	shortcutPath := filepath.Join(root, "Visual Studio Code.lnk")
+	if err := os.WriteFile(shortcutPath, []byte("shortcut"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	service := NewServiceWithRoots(root)
+	var mu sync.Mutex
+	cache := map[string]*contracts.IconAsset{}
+	preloaded := make(chan struct{}, 1)
+	service.SetIconHandlers(
+		func(path string) *contracts.IconAsset {
+			mu.Lock()
+			defer mu.Unlock()
+			return cache[path]
+		},
+		func(path string) *contracts.IconAsset {
+			asset := &contracts.IconAsset{URL: "/fancun-file-icons/test.png", CacheKey: "test", Kind: "windows-shell"}
+			mu.Lock()
+			cache[path] = asset
+			mu.Unlock()
+			select {
+			case preloaded <- struct{}{}:
+			default:
+			}
+			return asset
+		},
+	)
+
+	service.Warmup()
+	select {
+	case <-preloaded:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for app icon preload")
+	}
+
+	results := service.Search("visual studio")
+	if len(results) != 1 || results[0].IconAsset == nil || results[0].IconAsset.CacheKey != "test" {
+		t.Fatalf("expected preloaded icon asset on app search result, got %#v", results)
 	}
 }
 

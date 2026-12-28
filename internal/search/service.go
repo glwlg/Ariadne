@@ -399,7 +399,20 @@ func matches(result contracts.SearchResult, query string) bool {
 		parts = append(parts, item.Label, item.Value)
 	}
 
-	return strings.Contains(strings.ToLower(strings.Join(parts, " ")), query)
+	haystack := strings.ToLower(strings.Join(parts, " "))
+	if strings.Contains(haystack, query) {
+		return true
+	}
+	tokens := strings.Fields(query)
+	if len(tokens) < 2 {
+		return false
+	}
+	for _, tok := range tokens {
+		if !strings.Contains(haystack, tok) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Service) applyUsageState(results []contracts.SearchResult) []contracts.SearchResult {
@@ -486,8 +499,8 @@ func seedResults() []contracts.SearchResult {
 			},
 			Actions: []contracts.PreviewAction{
 				{ID: "open", Label: "打开文件", Icon: "open", Kind: contracts.ActionOpen, Shortcut: "Enter", Payload: map[string]interface{}{"path": "P:\\workspace\\glwlg\\app\\x-tools\\README.md"}},
-				{ID: "open_parent", Label: "打开所在文件夹", Icon: "folder", Kind: contracts.ActionOpenParent, Payload: map[string]interface{}{"path": "P:\\workspace\\glwlg\\app\\x-tools\\README.md"}},
-				contracts.CopyAction("copy_path", "复制路径", "P:\\workspace\\glwlg\\app\\x-tools\\README.md", ""),
+				{ID: "open_parent", Label: "打开所在文件夹", Icon: "folder", Kind: contracts.ActionOpenParent, Shortcut: "Ctrl+Enter", Payload: map[string]interface{}{"path": "P:\\workspace\\glwlg\\app\\x-tools\\README.md"}},
+				contracts.CopyAction("copy_path", "复制路径", "P:\\workspace\\glwlg\\app\\x-tools\\README.md", "Ctrl+Shift+C"),
 			},
 		},
 		{

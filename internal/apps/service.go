@@ -22,10 +22,13 @@ type Shortcut struct {
 }
 
 type Service struct {
-	mu        sync.RWMutex
-	roots     []string
-	shortcuts []Shortcut
-	scanned   bool
+	mu          sync.RWMutex
+	roots       []string
+	shortcuts   []Shortcut
+	scanned     bool
+	iconLookup  func(path string) *contracts.IconAsset
+	iconPreload func(path string) *contracts.IconAsset
+	warmupOnce  sync.Once
 }
 
 func NewService() *Service {
@@ -36,12 +39,79 @@ func NewServiceWithRoots(roots ...string) *Service {
 	return &Service{roots: cleanRoots(roots)}
 }
 
+// SetIconHandlers configures non-blocking cached icon lookup during Search and
+// background icon preloading during Warmup/Refresh.
+func (s *Service) SetIconHandlers(lookup func(path string) *contracts.IconAsset, preload func(path string) *contracts.IconAsset) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.iconLookup = lookup
+	s.iconPreload = preload
+	s.mu.Unlock()
+}
+
+// Warmup scans Start Menu shortcuts and asynchronously preloads their real app icons
+// into the shared icon cache so app searches display native icons with zero I/O latency.
+func (s *Service) Warmup() {
+	if s == nil {
+		return
+	}
+	s.warmupOnce.Do(func() {
+		shortcuts := s.Shortcuts()
+		s.preloadIconsAsync(shortcuts)
+	})
+}
+
+func (s *Service) preloadIconsAsync(shortcuts []Shortcut) {
+	s.mu.RLock()
+	preload := s.iconPreload
+	s.mu.RUnlock()
+	if preload == nil || len(shortcuts) == 0 {
+		return
+	}
+	paths := make([]string, 0, len(shortcuts))
+	for _, sc := range shortcuts {
+		if sc.Path != "" {
+			paths = append(paths, sc.Path)
+		}
+	}
+	if len(paths) == 0 {
+		return
+	}
+	go func() {
+		jobs := make(chan string, len(paths))
+		for _, p := range paths {
+			jobs <- p
+		}
+		close(jobs)
+		workers := 2
+		if len(paths) < workers {
+			workers = len(paths)
+		}
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				defer wg.Done()
+				for p := range jobs {
+					_ = preload(p)
+				}
+			}()
+		}
+		wg.Wait()
+	}()
+}
+
 func (s *Service) Search(query string) []contracts.SearchResult {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil
 	}
 	shortcuts := s.Shortcuts()
+	s.mu.RLock()
+	iconLookup := s.iconLookup
+	s.mu.RUnlock()
 	normalized := strings.ToLower(query)
 	results := make([]contracts.SearchResult, 0, 12)
 	for _, shortcut := range shortcuts {
@@ -49,7 +119,11 @@ func (s *Service) Search(query string) []contracts.SearchResult {
 		if score <= 0 {
 			continue
 		}
-		results = append(results, shortcutToResult(shortcut, score))
+		res := shortcutToResult(shortcut, score)
+		if iconLookup != nil {
+			res.IconAsset = iconLookup(shortcut.Path)
+		}
+		results = append(results, res)
 	}
 	sort.SliceStable(results, func(i, j int) bool {
 		return results[i].Score > results[j].Score
@@ -80,10 +154,12 @@ func (s *Service) Shortcuts() []Shortcut {
 
 func (s *Service) Refresh() []Shortcut {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.shortcuts = scanShortcuts(s.roots)
 	s.scanned = true
-	return append([]Shortcut{}, s.shortcuts...)
+	out := append([]Shortcut{}, s.shortcuts...)
+	s.mu.Unlock()
+	s.preloadIconsAsync(out)
+	return out
 }
 
 func scanShortcuts(roots []string) []Shortcut {
@@ -187,6 +263,28 @@ func appScore(shortcut Shortcut, query string) float64 {
 	}
 	if strings.Contains(name, query) {
 		return 70
+	}
+	if tokens := strings.Fields(query); len(tokens) >= 2 {
+		allName := true
+		allPath := true
+		for _, tok := range tokens {
+			if !strings.Contains(name, tok) {
+				allName = false
+			}
+			if !strings.Contains(name, tok) && !strings.Contains(path, tok) {
+				allPath = false
+				break
+			}
+		}
+		if allName {
+			if strings.HasPrefix(name, tokens[0]) {
+				return 84
+			}
+			return 74
+		}
+		if allPath {
+			return 52
+		}
 	}
 	if strings.Contains(path, query) {
 		return 45

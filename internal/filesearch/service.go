@@ -238,6 +238,20 @@ func (s *Service) ResolveFileIcon(path string) *contracts.IconAsset {
 	return s.fileIcons.Resolve(path, false)
 }
 
+func (s *Service) LookupCachedFileIcon(path string, isDirectory bool) *contracts.IconAsset {
+	if s == nil || s.fileIcons == nil {
+		return nil
+	}
+	return s.fileIcons.LookupCached(strings.TrimSpace(path), isDirectory)
+}
+
+func (s *Service) PreloadFileIcon(path string, isDirectory bool) *contracts.IconAsset {
+	if s == nil || s.fileIcons == nil {
+		return nil
+	}
+	return s.fileIcons.Resolve(strings.TrimSpace(path), isDirectory)
+}
+
 func (s *Service) ResolveFileIconPNG(cacheKey string) ([]byte, bool) {
 	if s == nil || s.fileIcons == nil {
 		return nil, false
@@ -322,46 +336,14 @@ func (s *Service) SearchContext(ctx context.Context, query string) []contracts.S
 		}
 	}
 	results := make([]contracts.SearchResult, len(selected))
-	if len(selected) <= 4 {
-		for i, raw := range selected {
-			if ctx.Err() != nil {
-				return nil
-			}
-			result := fileToResult(raw, fileScore(raw, query))
-			if s.fileIcons != nil {
-				result.IconAsset = s.fileIcons.Resolve(strings.TrimSpace(raw.Path), raw.IsDirectory)
-			}
-			results[i] = result
-		}
-	} else {
-		workers := minInt(4, len(selected))
-		jobs := make(chan int, len(selected))
-		for i := range selected {
-			jobs <- i
-		}
-		close(jobs)
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
-			go func() {
-				defer wg.Done()
-				for i := range jobs {
-					if ctx.Err() != nil {
-						return
-					}
-					raw := selected[i]
-					result := fileToResult(raw, fileScore(raw, query))
-					if s.fileIcons != nil {
-						result.IconAsset = s.fileIcons.Resolve(strings.TrimSpace(raw.Path), raw.IsDirectory)
-					}
-					results[i] = result
-				}
-			}()
-		}
-		wg.Wait()
+	for i, raw := range selected {
 		if ctx.Err() != nil {
 			return nil
 		}
+		// Zero-I/O hot path: never call os.Stat or SHGetFileInfoW during search.
+		// File icons are matched instantaneously via built-in extension icons, and
+		// preview size/mtime metadata is fetched asynchronously only for the selected item.
+		results[i] = fileToResult(raw, fileScore(raw, query))
 	}
 	sort.SliceStable(results, func(i, j int) bool {
 		return results[i].Score > results[j].Score
@@ -876,6 +858,7 @@ func (s *memoryIndex) SearchContext(ctx context.Context, query string, limit int
 	if len([]rune(normalized)) < 2 {
 		return nil
 	}
+	tokens := strings.Fields(normalized)
 	scored := make([]scoredRawResult, 0, minInt(limit*4, len(s.entries)))
 	for index, entry := range s.entries {
 		if index&2047 == 0 && ctx.Err() != nil {
@@ -883,7 +866,7 @@ func (s *memoryIndex) SearchContext(ctx context.Context, query string, limit int
 		}
 		lowerName := strings.ToLower(entry.Name)
 		lowerPath := strings.ToLower(entry.Path)
-		if !strings.Contains(lowerName, normalized) && !strings.Contains(lowerPath, normalized) {
+		if !matchesFileTokens(lowerName, lowerPath, normalized, tokens) {
 			continue
 		}
 		item := scoredRawResult{raw: entry, score: fileScoreLower(lowerName, lowerPath, normalized)}
@@ -988,34 +971,36 @@ func fileToResult(raw rawResult, score float64) contracts.SearchResult {
 	}
 	dir := filepath.Dir(fullPath)
 	extension := strings.TrimPrefix(filepath.Ext(name), ".")
-	metadata := inspectFileMetadata(fullPath)
-	if !metadata.Available && raw.IsDirectory {
-		metadata.Kind = "目录"
-		metadata.IsDirectory = true
-	}
+	lowerExt := strings.ToLower(extension)
+
+	kind := "文件"
 	tags := []string{"文件", "Fancun 索引"}
 	icon := "file"
-	if metadata.IsDirectory {
+	if raw.IsDirectory {
+		kind = "目录"
 		icon = "folder"
 		tags[0] = "目录"
-	}
-	if extension != "" {
+	} else if extension != "" {
 		tags = append(tags, strings.ToUpper(extension))
 	}
-	meta := filePreviewMeta(fullPath, metadata)
+
+	meta := []contracts.LabelValue{{Label: "类型", Value: kind}}
+	if !raw.IsDirectory && extension != "" {
+		meta = append(meta, contracts.LabelValue{Label: "扩展名", Value: "." + lowerExt})
+	}
+	meta = append(meta,
+		contracts.LabelValue{Label: "来源", Value: fileIndexProvider},
+		contracts.LabelValue{Label: "路径", Value: fullPath},
+	)
+
 	payload := map[string]interface{}{
 		"path":        fullPath,
 		"source":      fileIndexProvider,
-		"kind":        metadata.Kind,
-		"isDirectory": metadata.IsDirectory,
+		"kind":        kind,
+		"isDirectory": raw.IsDirectory,
 	}
-	if metadata.Available {
-		payload["modifiedAt"] = metadata.ModifiedISO
-		if !metadata.IsDirectory {
-			payload["sizeBytes"] = metadata.SizeBytes
-		}
-	} else if metadata.Error != "" {
-		payload["metadataError"] = metadata.Error
+	if !raw.IsDirectory && lowerExt != "" {
+		payload["extension"] = lowerExt
 	}
 	return contracts.SearchResult{
 		ID:       "file-fancun-" + stableID(fullPath),
@@ -1044,10 +1029,24 @@ func fileToResult(raw rawResult, score float64) contracts.SearchResult {
 				Payload:  map[string]interface{}{"path": fullPath},
 				Feedback: &contracts.ActionFeedback{SuccessLabel: "已打开", DurationMS: 1400},
 			},
-			{ID: "open_parent", Label: "打开所在文件夹", Icon: "folder", Kind: contracts.ActionOpenParent, Payload: map[string]interface{}{"path": fullPath}},
-			contracts.CopyAction("copy_path", "复制路径", fullPath, ""),
+			{ID: "open_parent", Label: "打开所在文件夹", Icon: "folder", Kind: contracts.ActionOpenParent, Shortcut: "Ctrl+Enter", Payload: map[string]interface{}{"path": fullPath}},
+			contracts.CopyAction("copy_path", "复制路径", fullPath, "Ctrl+Shift+C"),
 		},
 	}
+}
+
+// InspectPreviewMeta performs an on-demand os.Stat for the currently selected preview item.
+func InspectPreviewMeta(path string, isDirectory bool) []contracts.LabelValue {
+	fullPath := filepath.Clean(strings.TrimSpace(path))
+	if fullPath == "" || fullPath == "." {
+		return nil
+	}
+	metadata := inspectFileMetadata(fullPath)
+	if !metadata.Available && isDirectory {
+		metadata.Kind = "目录"
+		metadata.IsDirectory = true
+	}
+	return filePreviewMeta(fullPath, metadata)
 }
 
 func inspectFileMetadata(path string) fileMetadata {
@@ -1122,6 +1121,18 @@ func fileScore(raw rawResult, query string) float64 {
 	return fileScoreLower(name, path, query)
 }
 
+func matchesFileTokens(lowerName string, lowerPath string, normalized string, tokens []string) bool {
+	if len(tokens) <= 1 {
+		return strings.Contains(lowerName, normalized) || strings.Contains(lowerPath, normalized)
+	}
+	for _, tok := range tokens {
+		if !strings.Contains(lowerName, tok) && !strings.Contains(lowerPath, tok) {
+			return false
+		}
+	}
+	return true
+}
+
 func fileScoreLower(name string, path string, query string) float64 {
 	if name == query {
 		return 95
@@ -1131,6 +1142,41 @@ func fileScoreLower(name string, path string, query string) float64 {
 	}
 	if strings.Contains(name, query) {
 		return 72
+	}
+	if tokens := strings.Fields(query); len(tokens) >= 2 {
+		allInName := true
+		inOrder := true
+		prevPos := 0
+		nameHits := 0
+		for i, tok := range tokens {
+			idx := strings.Index(name, tok)
+			if idx >= 0 {
+				nameHits++
+				if i > 0 && idx < prevPos {
+					inOrder = false
+				}
+				prevPos = idx + len(tok)
+				continue
+			}
+			allInName = false
+			if !strings.Contains(path, tok) {
+				return 30
+			}
+		}
+		if allInName {
+			score := 76.0
+			if strings.HasPrefix(name, tokens[0]) {
+				score = 86.0
+			}
+			if inOrder {
+				score += 4.0
+			}
+			return score
+		}
+		if nameHits > 0 {
+			return 64.0 + float64(minInt(nameHits, 4))
+		}
+		return 50.0
 	}
 	if strings.Contains(path, query) {
 		return 52

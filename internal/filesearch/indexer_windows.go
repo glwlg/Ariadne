@@ -114,6 +114,17 @@ func (b *usnIndexBuilder) CachedIndex(ctx context.Context) (IndexBuildResult, er
 	}
 	var lastErr error
 	for _, path := range b.readPathSnapshot() {
+		if rustIdx, err := openRustFileIndex(path); err == nil {
+			return IndexBuildResult{
+				Index:        rustIdx,
+				IndexedCount: rustIdx.Count(),
+				Volumes:      rustIdx.Volumes(),
+				Elevated:     isProcessElevated(),
+			}, nil
+		}
+		if ctx.Err() != nil {
+			return IndexBuildResult{}, ctx.Err()
+		}
 		index, err := openLineFileIndexContext(ctx, path)
 		if err == nil {
 			return IndexBuildResult{
@@ -145,6 +156,14 @@ func (b *usnIndexBuilder) Build(ctx context.Context) (IndexBuildResult, error) {
 	if !elevated {
 		result.Errors = append(result.Errors, "需要以管理员身份运行 Fancun 后才能读取 NTFS USN/MFT")
 		return result, errFileIndexRequiresAdmin
+	}
+	if rustIdx, err := buildRustNTFSIndex(b.indexPathSnapshot(), b.policySnapshot()); err == nil {
+		result.Index = rustIdx
+		result.IndexedCount = rustIdx.Count()
+		if vols := rustIdx.Volumes(); len(vols) > 0 {
+			result.Volumes = vols
+		}
+		return result, nil
 	}
 	index := newCompactFileIndex(volumes)
 	for _, volume := range volumes {

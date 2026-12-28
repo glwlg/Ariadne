@@ -145,7 +145,45 @@ func installProtectedServiceExecutable(source string) (string, error) {
 		_ = os.Remove(temporary)
 		return "", fmt.Errorf("更新后台服务程序失败: %w", err)
 	}
+	// Copy optional Rust file-search engine DLL next to the service binary so the background
+	// Windows service builds the compact binary .fcidx directly with Rust.
+	sourceDLL := filepath.Join(filepath.Dir(source), "file-search", rustSearchDLLName)
+	if info, err := os.Stat(sourceDLL); err == nil && !info.IsDir() {
+		targetDLL := filepath.Join(filepath.Dir(target), "file-search", rustSearchDLLName)
+		_ = copyServiceSidecarFile(sourceDLL, targetDLL)
+	}
 	return target, nil
+}
+
+func copyServiceSidecarFile(source string, target string) error {
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := target + ".new"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	}
+	_ = os.Remove(target)
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func removeProtectedServiceExecutable() error {

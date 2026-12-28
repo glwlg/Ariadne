@@ -104,6 +104,11 @@ func Build(options Options) (Result, error) {
 		return Result{}, err
 	}
 	files = append(files, controlFiles...)
+	fileSearchFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "file-search"), filepath.Join(appDir, "file-search"), packageDir, "fancun_search.dll")
+	if err != nil {
+		return Result{}, err
+	}
+	files = append(files, fileSearchFiles...)
 	if file, err := copyPackageFile(options.IconPath, filepath.Join(appDir, "logo.ico"), packageDir); err != nil {
 		return Result{}, err
 	} else {

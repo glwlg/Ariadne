@@ -383,17 +383,14 @@ func TestFileResultIncludesFilesystemMetadata(t *testing.T) {
 	if result.Icon != "file" {
 		t.Fatalf("expected file icon, got %q", result.Icon)
 	}
-	if metaValue(result, "大小") != "1.5 KiB" {
-		t.Fatalf("expected formatted size metadata, got %#v", result.Preview.Meta)
+	// Hot search path must stay zero-stat; on-demand InspectPreviewMeta supplies size and mtime.
+	previewMeta := InspectPreviewMeta(filePath, false)
+	previewRes := contracts.SearchResult{Preview: contracts.PreviewDescriptor{Meta: previewMeta}}
+	if metaValue(previewRes, "大小") != "1.5 KiB" {
+		t.Fatalf("expected formatted size metadata, got %#v", previewMeta)
 	}
-	if metaValue(result, "修改时间") != "2026-06-14 19:30" {
-		t.Fatalf("expected modified time metadata, got %#v", result.Preview.Meta)
-	}
-	if result.Payload["sizeBytes"] != int64(1536) {
-		t.Fatalf("expected sizeBytes payload, got %#v", result.Payload)
-	}
-	if result.Payload["modifiedAt"] == "" {
-		t.Fatalf("expected modifiedAt payload, got %#v", result.Payload)
+	if metaValue(previewRes, "修改时间") != "2026-06-14 19:30" {
+		t.Fatalf("expected modified time metadata, got %#v", previewMeta)
 	}
 }
 
@@ -444,6 +441,27 @@ func TestSearchContextSkipsIndexingWhenCancelled(t *testing.T) {
 	status := service.Status()
 	if status.LastQuery != "" || status.LastUpdatedAt != 0 || status.LastError != "" {
 		t.Fatalf("cancelled search should not update file index diagnostics: %#v", status)
+	}
+}
+
+func TestSearchSupportsSpaceSeparatedMultiTokenMatching(t *testing.T) {
+	service := NewServiceWithIndex([]rawResult{
+		{Name: "数据治理架构.xmind", Path: `C:\Users\luwei\2. 数据中台\02_技术方案\数据治理架构.xmind`},
+		{Name: "接口设计.docx", Path: `C:\Users\luwei\2. 数据中台\02_技术方案\接口设计.docx`},
+	})
+	service.ApplyPolicy(noopFileSearchPolicy())
+
+	hits := service.Search("数据 架构")
+	if len(hits) != 1 || hits[0].Title != "数据治理架构.xmind" {
+		t.Fatalf("expected multi-token filename hit, got %#v", hits)
+	}
+	if hits[0].Score < 80 {
+		t.Fatalf("expected strong multi-token filename score, got %.1f", hits[0].Score)
+	}
+
+	cross := service.Search("数据中台 接口")
+	if len(cross) != 1 || cross[0].Title != "接口设计.docx" {
+		t.Fatalf("expected cross-path multi-token hit, got %#v", cross)
 	}
 }
 

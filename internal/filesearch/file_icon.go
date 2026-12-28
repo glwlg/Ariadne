@@ -56,10 +56,25 @@ func newFileIconStoreWithResolver(resolver fileIconResolver) *FileIconStore {
 		lru:         list.New(),
 		failedAt:    make(map[string]time.Time),
 		inflight:    make(map[string]*iconFlight),
-		maxEntries:  256,
+		maxEntries:  512,
 		now:         time.Now,
 		negativeTTL: fileIconNegativeCacheTT,
 	}
+}
+
+// LookupCached returns a previously cached icon asset without invoking the OS shell resolver.
+func (s *FileIconStore) LookupCached(path string, isDirectory bool) *contracts.IconAsset {
+	if s == nil || strings.TrimSpace(path) == "" {
+		return nil
+	}
+	identity := fileIconIdentity(path, isDirectory)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if elem, ok := s.byIdentity[identity]; ok {
+		s.lru.MoveToFront(elem)
+		return fileIconAsset(elem.Value.(*iconCacheEntry).key)
+	}
+	return nil
 }
 
 func (s *FileIconStore) Resolve(path string, isDirectory bool) *contracts.IconAsset {

@@ -410,7 +410,14 @@ func (idx *lineFileIndex) SearchContext(ctx context.Context, query string, limit
 		matchQuery = base
 	}
 	pathLike := isPathLikeQuery(query)
-	candidates := scanLineFileIndexContext(ctx, file, []byte(matchQuery), []byte(normalized), pathLike, limit*8)
+	rawTokens := strings.Fields(normalized)
+	tokenBytes := make([][]byte, 0, len(rawTokens))
+	for _, t := range rawTokens {
+		if t != "" {
+			tokenBytes = append(tokenBytes, []byte(t))
+		}
+	}
+	candidates := scanLineFileIndexContext(ctx, file, []byte(matchQuery), []byte(normalized), tokenBytes, pathLike, limit*8)
 	if ctx.Err() != nil || len(candidates) == 0 {
 		return nil
 	}
@@ -451,13 +458,21 @@ func (idx *lineFileIndex) Volumes() []string {
 func (idx *lineFileIndex) Close() {}
 
 func scanLineFileIndex(reader io.Reader, matchQuery []byte, normalized string, pathLike bool, maxCandidates int) []scoredRawResult {
-	return scanLineFileIndexContext(context.Background(), reader, matchQuery, []byte(normalized), pathLike, maxCandidates)
+	var tokenBytes [][]byte
+	for _, t := range strings.Fields(normalized) {
+		if t != "" {
+			tokenBytes = append(tokenBytes, []byte(t))
+		}
+	}
+	return scanLineFileIndexContext(context.Background(), reader, matchQuery, []byte(normalized), tokenBytes, pathLike, maxCandidates)
 }
 
 type lineCandidateSet struct {
 	matchQuery      []byte
 	normalizedBytes []byte
 	normalizedASCII bool
+	tokens          [][]byte
+	tokenASCII      []bool
 	pathLike        bool
 	maxCandidates   int
 	seen            map[string]bool
@@ -465,7 +480,7 @@ type lineCandidateSet struct {
 	buckets [4][]scoredRawResult
 }
 
-func scanLineFileIndexContext(ctx context.Context, reader io.Reader, matchQuery []byte, normalizedBytes []byte, pathLike bool, maxCandidates int) []scoredRawResult {
+func scanLineFileIndexContext(ctx context.Context, reader io.Reader, matchQuery []byte, normalizedBytes []byte, tokens [][]byte, pathLike bool, maxCandidates int) []scoredRawResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -476,10 +491,16 @@ func scanLineFileIndexContext(ctx context.Context, reader io.Reader, matchQuery 
 		maxCandidates = int(defaultMaxResults)
 	}
 	buffered := bufio.NewReaderSize(reader, lineIndexScanBufferSize)
+	tokASCII := make([]bool, len(tokens))
+	for i, t := range tokens {
+		tokASCII[i] = isASCIIBytes(t)
+	}
 	tracker := lineCandidateSet{
 		matchQuery:      matchQuery,
 		normalizedBytes: normalizedBytes,
 		normalizedASCII: isASCIIBytes(normalizedBytes),
+		tokens:          tokens,
+		tokenASCII:      tokASCII,
 		pathLike:        pathLike,
 		maxCandidates:   maxCandidates,
 		seen:            map[string]bool{},
@@ -530,18 +551,56 @@ func (s *lineCandidateSet) add(line []byte) bool {
 	if len(pathBytes) == 0 {
 		return false
 	}
-	if s.pathLike {
-		if s.normalizedASCII {
-			if !containsASCIIFoldBytes(pathBytes, s.normalizedBytes) {
+	var score float64
+	var tier int
+	if len(s.tokens) >= 2 {
+		allName := true
+		nameHits := 0
+		var lowerPath []byte
+		for i, tok := range s.tokens {
+			if bytes.Contains(lowerNameBytes, tok) {
+				nameHits++
+				continue
+			}
+			allName = false
+			if s.tokenASCII[i] {
+				if !containsASCIIFoldBytes(pathBytes, tok) {
+					return false
+				}
+			} else {
+				if lowerPath == nil {
+					lowerPath = bytes.ToLower(pathBytes)
+				}
+				if !bytes.Contains(lowerPath, tok) {
+					return false
+				}
+			}
+		}
+		if allName {
+			if bytes.HasPrefix(lowerNameBytes, s.tokens[0]) {
+				score, tier = 88, 1
+			} else {
+				score, tier = 78, 1
+			}
+		} else if nameHits > 0 {
+			score, tier = 66, 2
+		} else {
+			score, tier = 50, 3
+		}
+	} else {
+		if s.pathLike {
+			if s.normalizedASCII {
+				if !containsASCIIFoldBytes(pathBytes, s.normalizedBytes) {
+					return false
+				}
+			} else if !bytes.Contains(bytes.ToLower(pathBytes), s.normalizedBytes) {
 				return false
 			}
-		} else if !bytes.Contains(bytes.ToLower(pathBytes), s.normalizedBytes) {
+		} else if !bytes.Contains(lowerNameBytes, s.matchQuery) {
 			return false
 		}
-	} else if !bytes.Contains(lowerNameBytes, s.matchQuery) {
-		return false
+		score, tier = fileScoreTierLowerBytes(lowerNameBytes, s.matchQuery)
 	}
-	score, tier := fileScoreTierLowerBytes(lowerNameBytes, s.matchQuery)
 	higherCount := 0
 	for t := 0; t <= tier; t++ {
 		higherCount += len(s.buckets[t])
