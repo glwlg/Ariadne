@@ -740,3 +740,14 @@ func TestTickNetworkMiniAutoHideSkipsDetectorWhenHiddenOrAutoHideDisabled(t *tes
 		t.Fatalf("expected fullscreen detector to run once and detect fullscreen, calls=%d status=%#v", detectorCalls, service.NetworkMiniStatus())
 	}
 }
+
+func TestPrepareQuitAllowsLauncherWindowClose(t *testing.T) {
+	service := NewService()
+	if service.isLauncherStopping() {
+		t.Fatal("launcher should not be stopping initially")
+	}
+	service.PrepareQuit()
+	if !service.isLauncherStopping() {
+		t.Fatal("PrepareQuit must mark launcher stopping so OnClose does not cancel MyGo App.Quit")
+	}
+}

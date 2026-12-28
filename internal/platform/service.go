@@ -34,7 +34,6 @@ type RuntimeDiagnostics struct {
 	AppDataEnv      string `json:"appDataEnv"`
 	LocalAppDataEnv string `json:"localAppDataEnv"`
 	GoToolPath      string `json:"goToolPath,omitempty"`
-	WailsToolPath   string `json:"wailsToolPath,omitempty"`
 }
 
 type LegacyRuntimeStatus struct {
@@ -636,7 +635,6 @@ func runtimeDiagnostics() RuntimeDiagnostics {
 		AppDataEnv:      os.Getenv("APPDATA"),
 		LocalAppDataEnv: os.Getenv("LOCALAPPDATA"),
 		GoToolPath:      findTool("go"),
-		WailsToolPath:   findTool("wails3"),
 	}
 }
 

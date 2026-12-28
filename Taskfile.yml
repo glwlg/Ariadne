@@ -4,43 +4,28 @@ vars:
   APP_NAME: fancun
   BIN_DIR: bin
   APP_VERSION: '{{.FANCUN_VERSION | default "dev"}}'
-  VITE_PORT: '{{.WAILS_VITE_PORT | default 9245}}'
 
 tasks:
   build:
     summary: Build Fancun for the current platform.
     cmds:
-      - wails3 task windows:build
+      - task: windows:build
 
   windows:build:
-    summary: Build Fancun for Windows.
+    summary: Build Fancun for Windows (MyGo native UI + Rust search engine).
     cmds:
       - powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path '{{.BIN_DIR}}' | Out-Null"
-      - wails3 task native:capture-host
-      - wails3 task native:uxplay
-      - wails3 task native:iphone-control
-      - wails3 generate bindings -clean=false
-      - powershell -NoProfile -Command "Set-Location frontend; pnpm build"
-      - wails3 task windows:resources
-      - go build -ldflags="-H windowsgui -X main.appVersion={{.APP_VERSION}}" -o "{{.BIN_DIR}}/{{.APP_NAME}}.exe" .
+      - task: native:file-search
+      - task: native:capture-host
+      - task: native:uxplay
+      - task: native:iphone-control
+      - task: windows:resources
+      - go build -tags mygo_noinspector -ldflags="-H windowsgui -s -w -X main.appVersion={{.APP_VERSION}}" -o "{{.BIN_DIR}}/{{.APP_NAME}}.exe" .
 
-  windows:mcp-build:
-    summary: Build a development-only Fancun executable with the Wails MCP server.
+  native:file-search:
+    summary: Build the native Rust trigram/MFT file search engine DLL.
     cmds:
-      - powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path '{{.BIN_DIR}}' | Out-Null"
-      - wails3 task native:capture-host
-      - wails3 task native:uxplay
-      - wails3 task native:iphone-control
-      - wails3 generate bindings -clean=false
-      - powershell -NoProfile -Command "Set-Location frontend; pnpm build"
-      - wails3 task windows:resources
-      - go build -tags=mcp -ldflags="-H windowsgui -X main.appVersion={{.APP_VERSION}}" -o "{{.BIN_DIR}}/{{.APP_NAME}}-mcp.exe" .
-
-  windows:mcp-dev:
-    summary: Run the development-only MCP build on loopback with a random available port.
-    cmds:
-      - wails3 task windows:mcp-build
-      - powershell -NoProfile -Command "$env:WAILS_MCP_HOST='127.0.0.1'; $env:WAILS_MCP_PORT='0'; & '{{.BIN_DIR}}\{{.APP_NAME}}-mcp.exe'"
+      - powershell -NoProfile -Command "Push-Location native\fancun-search; cargo test --release; cargo build --release; Pop-Location; New-Item -ItemType Directory -Force -Path '{{.BIN_DIR}}\file-search' | Out-Null; Copy-Item -Force native\fancun-search\target\release\fancun_search.dll '{{.BIN_DIR}}\file-search\fancun_search.dll'"
 
   native:uxplay:
     summary: Build and verify the bundled Windows x64 AirPlay receiver.
@@ -56,7 +41,7 @@ tasks:
     summary: Publish the shared WPF host for Windows screenshots and network mini.
     cmds:
       - powershell -NoProfile -Command "if (-not ([System.IO.Path]::GetFullPath((Join-Path (Get-Location) '{{.BIN_DIR}}\native-capture')).StartsWith([System.IO.Path]::GetFullPath((Get-Location).Path), [System.StringComparison]::OrdinalIgnoreCase))) { throw 'Refusing to clean outside workspace' }; if (Test-Path -LiteralPath '{{.BIN_DIR}}\native-capture') { Remove-Item -LiteralPath '{{.BIN_DIR}}\native-capture' -Recurse -Force }; New-Item -ItemType Directory -Force -Path '{{.BIN_DIR}}\native-capture' | Out-Null"
-      - powershell -NoProfile -Command "if (Test-Path 'C:\Users\luwei\.codex\tools\dotnet-sdk-8.0\dotnet.exe') { & 'C:\Users\luwei\.codex\tools\dotnet-sdk-8.0\dotnet.exe' publish native\Fancun.CaptureHost\Fancun.CaptureHost.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -p:DebugSymbols=false -o '{{.BIN_DIR}}\native-capture' } else { dotnet publish native\Fancun.CaptureHost\Fancun.CaptureHost.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -p:DebugSymbols=false -o '{{.BIN_DIR}}\native-capture' }"
+      - powershell -NoProfile -Command "dotnet publish native\Fancun.CaptureHost\Fancun.CaptureHost.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -p:DebugSymbols=false -o '{{.BIN_DIR}}\native-capture'"
 
   windows:resources:
     summary: Generate Windows icon, manifest, and version resources for Fancun.
@@ -66,27 +51,27 @@ tasks:
   windows:package:
     summary: Build Fancun and create a user-level Windows setup exe plus updater checksum.
     cmds:
-      - wails3 task windows:verify
-      - wails3 task windows:build
+      - task: windows:verify
+      - task: windows:build
       - powershell -NoProfile -Command "if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('FANCUN_VERSION'))) { go run ./cmd/releasepack -version dev } else { go run ./cmd/releasepack -version ([Environment]::GetEnvironmentVariable('FANCUN_VERSION')) }"
 
   windows:setup:
     summary: Alias for windows:package; produces FancunSetup-<version>-windows-x64.exe.
     cmds:
-      - wails3 task windows:package
+      - task: windows:package
 
   windows:msix:
     summary: Build Fancun and create an unsigned MSIX layout.
     cmds:
-      - wails3 task windows:verify
-      - wails3 task windows:build
+      - task: windows:verify
+      - task: windows:build
       - powershell -NoProfile -Command "if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('FANCUN_VERSION'))) { go run ./cmd/msixpack -version dev } else { go run ./cmd/msixpack -version ([Environment]::GetEnvironmentVariable('FANCUN_VERSION')) }"
 
   windows:msix-pack:
     summary: Build Fancun and pack an unsigned MSIX with makeappx.exe.
     cmds:
-      - wails3 task windows:verify
-      - wails3 task windows:build
+      - task: windows:verify
+      - task: windows:build
       - powershell -NoProfile -Command "if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('FANCUN_VERSION'))) { go run ./cmd/msixpack -version dev -pack } else { go run ./cmd/msixpack -version ([Environment]::GetEnvironmentVariable('FANCUN_VERSION')) -pack }"
 
   windows:perf:
@@ -104,15 +89,10 @@ tasks:
     cmds:
       - go run ./cmd/autostartsmoke -exe bin/fancun.exe -output dist/perf/fancun-autostart-smoke-latest.json
 
-  dev:
-    summary: Run the Fancun frontend in browser development mode.
-    cmds:
-      - powershell -NoProfile -Command "Set-Location frontend; pnpm dev -- --host 127.0.0.1 --port {{.VITE_PORT}}"
-
   test:
-    summary: Run Fancun backend and frontend checks.
+    summary: Run Fancun Rust, Go, and release checks.
     cmds:
-      - wails3 task windows:verify
+      - task: windows:verify
 
   windows:verify:
     summary: Run release checks including isolated setup upgrade, shortcuts and native input regressions.

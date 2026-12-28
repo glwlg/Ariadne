@@ -257,6 +257,9 @@ func main() {
 	}
 	// Stay resident in the system tray when all windows are closed or hidden.
 	mygo.App.OnWindowAllClosed(func() {})
+	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+		toolWindowService.PrepareQuit()
+	})
 	mygo.App.OnQuit(func() {
 		log.Println("Fancun shutting down")
 		stopMaintenance()

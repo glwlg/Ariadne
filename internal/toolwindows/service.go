@@ -807,6 +807,19 @@ func (s *Service) CloseNetworkMini() OpenResult {
 	return OpenResult{OK: true, Message: "网速小窗已关闭", View: networkMiniView}
 }
 
+// PrepareQuit marks the launcher window as shutting down before MyGo iterates
+// windows in prepareQuit so the launcher's OnClose hook does not PreventDefault
+// and cancel application exit.
+func (s *Service) PrepareQuit() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.launcherStopping = true
+	s.cancelLauncherBlurTimerLocked()
+	s.mu.Unlock()
+}
+
 func (s *Service) Stop() {
 	s.mu.Lock()
 	s.launcherStopping = true

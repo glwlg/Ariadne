@@ -266,14 +266,16 @@ func (m *Manager) Quit() {
 	quitFn := m.quitFn
 	attached := m.attached
 	m.mu.Unlock()
-	_ = m.Stop()
 	if quitFn != nil {
+		_ = m.Stop()
 		quitFn()
 		return
 	}
 	if attached && mygo.App.IsReady() {
 		mygo.App.Quit()
+		return
 	}
+	_ = m.Stop()
 }
 
 func (m *Manager) ApplyAutostart(enabled bool) error {
