@@ -195,6 +195,9 @@ func (idx *lineFileIndex) AppendRawResults(entries []rawResult) (int, error) {
 		idx.appended = map[string]struct{}{}
 	}
 	for _, entry := range entries {
+		if entry.Removed {
+			continue
+		}
 		cleaned, ok := normalizeLineFileRawResult(entry)
 		if !ok {
 			continue

@@ -10,15 +10,17 @@ import (
 	"sync"
 
 	"fancun/internal/contracts"
+	"fancun/internal/pinyin"
 )
 
 type Shortcut struct {
-	Name      string
-	Path      string
-	Source    string
-	lowerName string
-	lowerPath string
-	id        string
+	Name       string
+	Path       string
+	Source     string
+	lowerName  string
+	lowerPath  string
+	pinyinName string
+	id         string
 }
 
 type Service struct {
@@ -184,12 +186,13 @@ func scanShortcuts(roots []string) []Shortcut {
 			}
 			seen[key] = true
 			shortcuts = append(shortcuts, Shortcut{
-				Name:      name,
-				Path:      path,
-				Source:    sourceLabel(root),
-				lowerName: strings.ToLower(name),
-				lowerPath: key,
-				id:        "app-" + stableID(path),
+				Name:       name,
+				Path:       path,
+				Source:     sourceLabel(root),
+				lowerName:  strings.ToLower(name),
+				lowerPath:  key,
+				pinyinName: pinyin.Initials(name),
+				id:         "app-" + stableID(path),
 			})
 			return nil
 		})
@@ -252,6 +255,10 @@ func appScore(shortcut Shortcut, query string) float64 {
 	if path == "" {
 		path = strings.ToLower(shortcut.Path)
 	}
+	py := shortcut.pinyinName
+	if py == "" && pinyin.HasCJK(name) {
+		py = pinyin.Initials(name)
+	}
 	if name == query {
 		return 100
 	}
@@ -264,20 +271,32 @@ func appScore(shortcut Shortcut, query string) float64 {
 	if strings.Contains(name, query) {
 		return 70
 	}
+	if py != "" {
+		if py == query {
+			return 86
+		}
+		if strings.HasPrefix(py, query) {
+			return 78
+		}
+		if strings.Contains(py, query) {
+			return 66
+		}
+	}
 	if tokens := strings.Fields(query); len(tokens) >= 2 {
 		allName := true
 		allPath := true
 		for _, tok := range tokens {
-			if !strings.Contains(name, tok) {
+			inName := strings.Contains(name, tok) || (py != "" && strings.Contains(py, tok))
+			if !inName {
 				allName = false
 			}
-			if !strings.Contains(name, tok) && !strings.Contains(path, tok) {
+			if !inName && !strings.Contains(path, tok) {
 				allPath = false
 				break
 			}
 		}
 		if allName {
-			if strings.HasPrefix(name, tokens[0]) {
+			if strings.HasPrefix(name, tokens[0]) || (py != "" && strings.HasPrefix(py, tokens[0])) {
 				return 84
 			}
 			return 74

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"fancun/internal/contracts"
+	"fancun/internal/pinyin"
 )
 
 const searchPerformanceSampleLimit = 200
@@ -400,7 +401,8 @@ func matches(result contracts.SearchResult, query string) bool {
 	}
 
 	haystack := strings.ToLower(strings.Join(parts, " "))
-	if strings.Contains(haystack, query) {
+	titlePy := pinyin.Initials(result.Title)
+	if strings.Contains(haystack, query) || (titlePy != "" && strings.Contains(titlePy, query)) {
 		return true
 	}
 	tokens := strings.Fields(query)
@@ -408,7 +410,7 @@ func matches(result contracts.SearchResult, query string) bool {
 		return false
 	}
 	for _, tok := range tokens {
-		if !strings.Contains(haystack, tok) {
+		if !strings.Contains(haystack, tok) && (titlePy == "" || !strings.Contains(titlePy, tok)) {
 			return false
 		}
 	}

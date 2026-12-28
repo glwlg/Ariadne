@@ -244,15 +244,21 @@ func parseWindowsNotifyBufferFiltered(root string, buffer []byte, excludes func(
 		if nameLength > 0 && nameEnd <= len(buffer) && shouldIndexWindowsNotifyAction(action) {
 			name := utf16BytesToString(buffer[nameStart:nameEnd])
 			fullPath := filepath.Clean(filepath.Join(root, name))
-			if excludes != nil && excludes(fullPath) {
-				if nextOffset == 0 {
-					break
+			if isWindowsNotifyRemoveAction(action) {
+				if base := filepath.Base(fullPath); base != "" && base != "." {
+					results = append(results, rawResult{Name: base, Path: fullPath, Removed: true})
 				}
-				offset += nextOffset
-				continue
-			}
-			if raw, ok := rawResultForChangedPath(fullPath); ok {
-				results = append(results, raw)
+			} else {
+				if excludes != nil && excludes(fullPath) {
+					if nextOffset == 0 {
+						break
+					}
+					offset += nextOffset
+					continue
+				}
+				if raw, ok := rawResultForChangedPath(fullPath); ok {
+					results = append(results, raw)
+				}
 			}
 		}
 		if nextOffset == 0 {
@@ -264,7 +270,14 @@ func parseWindowsNotifyBufferFiltered(root string, buffer []byte, excludes func(
 }
 
 func shouldIndexWindowsNotifyAction(action uint32) bool {
-	return action == windows.FILE_ACTION_ADDED || action == windows.FILE_ACTION_RENAMED_NEW_NAME
+	return action == windows.FILE_ACTION_ADDED ||
+		action == windows.FILE_ACTION_RENAMED_NEW_NAME ||
+		action == windows.FILE_ACTION_REMOVED ||
+		action == windows.FILE_ACTION_RENAMED_OLD_NAME
+}
+
+func isWindowsNotifyRemoveAction(action uint32) bool {
+	return action == windows.FILE_ACTION_REMOVED || action == windows.FILE_ACTION_RENAMED_OLD_NAME
 }
 
 func rawResultForChangedPath(path string) (rawResult, bool) {

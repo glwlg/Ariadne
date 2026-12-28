@@ -4,9 +4,9 @@ mod win {
     use std::ffi::c_void;
     use std::io;
     use std::mem::size_of;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    use crate::codec::write_binary_index;
+    use crate::codec::{mmap_binary_index_v2, publish_versioned_snapshot};
     use crate::index::{ArenaBuilder, ArenaIndex};
 
     const GENERIC_READ: u32 = 0x8000_0000;
@@ -92,11 +92,6 @@ mod win {
     }
 
     impl FilterSpec {
-        /// Parses simple line-based filter config:
-        /// `F\t<lowercase folder prefix>`
-        /// `S\t<lowercase path segment>`
-        /// `X\t<lowercase exclude ext e.g. .tmp>`
-        /// `I\t<lowercase include ext e.g. .pdf>`
         pub fn parse(spec: &str) -> Self {
             let mut out = Self {
                 exclude_prefixes: Vec::new(),
@@ -352,7 +347,13 @@ mod win {
         Ok(())
     }
 
-    pub fn build_ntfs_index(out_path: &Path, filter_spec: &str) -> io::Result<ArenaIndex> {
+    pub struct BuildSummary {
+        pub count: usize,
+        pub volumes: Vec<String>,
+        pub snapshot_path: PathBuf,
+    }
+
+    fn build_owned_ntfs(filter_spec: &str) -> io::Result<ArenaIndex> {
         let volumes = fixed_ntfs_volumes();
         if volumes.is_empty() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no fixed NTFS volumes"));
@@ -370,7 +371,6 @@ mod win {
             }
             builder.add_volume(vol);
 
-            // Map directory FRN -> index in `nodes`
             let mut dir_nodes: HashMap<u64, usize> = HashMap::with_capacity(nodes.len() / 8 + 64);
             for (i, n) in nodes.iter().enumerate() {
                 if n.is_dir {
@@ -378,10 +378,8 @@ mod win {
                 }
             }
 
-            // Memoized parent FRN -> (resolved_path, excluded)
             let mut dir_cache: HashMap<u64, (String, bool)> =
                 HashMap::with_capacity(dir_nodes.len() + 16);
-            // Memoized parent FRN -> builder dir_id
             let mut dir_id_cache: HashMap<u64, u32> = HashMap::with_capacity(dir_nodes.len() + 16);
 
             let vol_trimmed = vol.trim_end_matches('\\');
@@ -427,8 +425,29 @@ mod win {
                 io::Error::new(io::ErrorKind::PermissionDenied, "failed to enumerate NTFS volumes")
             }));
         }
-        write_binary_index(out_path, &idx)?;
         Ok(idx)
+    }
+
+    /// Builds NTFS MFT index, publishes a versioned `FCIDX002` snapshot + `.current` pointer,
+    /// and immediately drops the in-memory arena (used by `Fancun.Service` for <25MB idle RAM).
+    pub fn build_ntfs_to_disk_only(base_path: &Path, filter_spec: &str) -> io::Result<BuildSummary> {
+        let idx = build_owned_ntfs(filter_spec)?;
+        let count = idx.count();
+        let volumes = idx.volumes.clone();
+        let snapshot_path = publish_versioned_snapshot(base_path, &idx)?;
+        drop(idx);
+        Ok(BuildSummary {
+            count,
+            volumes,
+            snapshot_path,
+        })
+    }
+
+    /// Builds NTFS MFT index, publishes a versioned `FCIDX002` snapshot, and returns a zero-copy `mmap` index.
+    pub fn build_ntfs_index(base_path: &Path, filter_spec: &str) -> io::Result<(ArenaIndex, PathBuf)> {
+        let summary = build_ntfs_to_disk_only(base_path, filter_spec)?;
+        let mapped = mmap_binary_index_v2(&summary.snapshot_path)?;
+        Ok((mapped, summary.snapshot_path))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -505,10 +524,31 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::build_ntfs_index;
+pub use win::{build_ntfs_index, build_ntfs_to_disk_only, BuildSummary};
 
 #[cfg(not(windows))]
-pub fn build_ntfs_index(_out_path: &std::path::Path, _filter_spec: &str) -> std::io::Result<crate::index::ArenaIndex> {
+pub struct BuildSummary {
+    pub count: usize,
+    pub volumes: Vec<String>,
+    pub snapshot_path: std::path::PathBuf,
+}
+
+#[cfg(not(windows))]
+pub fn build_ntfs_to_disk_only(
+    _base_path: &std::path::Path,
+    _filter_spec: &str,
+) -> std::io::Result<BuildSummary> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "NTFS MFT enumeration is only supported on Windows",
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn build_ntfs_index(
+    _base_path: &std::path::Path,
+    _filter_spec: &str,
+) -> std::io::Result<(crate::index::ArenaIndex, std::path::PathBuf)> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "NTFS MFT enumeration is only supported on Windows",

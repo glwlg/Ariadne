@@ -538,7 +538,7 @@ func (c *Controller) renderLeftPane(ctx *ui.Context, tk *theme.Tokens, snap rend
 						if rowKey == "" {
 							rowKey = fmt.Sprintf("row-%d", i)
 						}
-						row := c.renderResultRow(ctx, tk, rowKey, r, isSelected)
+						row := c.renderResultRow(ctx, tk, rowKey, snap.query, r, isSelected)
 						if isSelected && snap.scrollToSelected {
 							row.ScrollIntoView()
 						}
@@ -548,7 +548,7 @@ func (c *Controller) renderLeftPane(ctx *ui.Context, tk *theme.Tokens, snap rend
 		})
 }
 
-func (c *Controller) renderResultRow(ctx *ui.Context, tk *theme.Tokens, rowKey string, r contracts.SearchResult, selected bool) ui.Element {
+func (c *Controller) renderResultRow(ctx *ui.Context, tk *theme.Tokens, rowKey string, query string, r contracts.SearchResult, selected bool) ui.Element {
 	row := ui.Row(ctx.Key(rowKey)).
 		Padding(7, 10).
 		Gap(10).
@@ -592,7 +592,11 @@ func (c *Controller) renderResultRow(ctx *ui.Context, tk *theme.Tokens, rowKey s
 			})
 
 		ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-			ui.Text(ctx, title).FontSize(13.5).FontWeight(600).TextColor(tk.Text).SingleLine().Ellipsis("…")
+			if spans := highlightTitleSpans(title, query, tk); len(spans) > 0 {
+				ui.RichText(ctx, spans...).FontSize(13.5).SingleLine().Ellipsis("…")
+			} else {
+				ui.Text(ctx, title).FontSize(13.5).FontWeight(600).TextColor(tk.Text).SingleLine().Ellipsis("…")
+			}
 			if subtitle != "" {
 				ui.Text(ctx, subtitle).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
 			}

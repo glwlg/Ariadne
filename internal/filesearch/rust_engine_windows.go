@@ -28,15 +28,16 @@ var rustSearchBufPool = sync.Pool{
 }
 
 type rustSearchDLL struct {
-	dll       *windows.LazyDLL
-	newFn     *windows.LazyProc
-	freeFn    *windows.LazyProc
-	loadFn    *windows.LazyProc
-	syncFn    *windows.LazyProc
-	buildFn   *windows.LazyProc
-	appendFn  *windows.LazyProc
-	searchFn  *windows.LazyProc
-	statsFn   *windows.LazyProc
+	dll           *windows.LazyDLL
+	newFn         *windows.LazyProc
+	freeFn        *windows.LazyProc
+	loadFn        *windows.LazyProc
+	syncFn        *windows.LazyProc
+	buildFn       *windows.LazyProc
+	buildDiskFn   *windows.LazyProc
+	appendFn      *windows.LazyProc
+	searchFn      *windows.LazyProc
+	statsFn       *windows.LazyProc
 }
 
 var (
@@ -58,19 +59,20 @@ func loadRustSearchDLL() (*rustSearchDLL, error) {
 			return
 		}
 		inst := &rustSearchDLL{
-			dll:      dll,
-			newFn:    dll.NewProc("fancun_engine_new"),
-			freeFn:   dll.NewProc("fancun_engine_free"),
-			loadFn:   dll.NewProc("fancun_engine_load"),
-			syncFn:   dll.NewProc("fancun_engine_sync"),
-			buildFn:  dll.NewProc("fancun_engine_build_ntfs"),
-			appendFn: dll.NewProc("fancun_engine_append"),
-			searchFn: dll.NewProc("fancun_engine_search"),
-			statsFn:  dll.NewProc("fancun_engine_stats"),
+			dll:         dll,
+			newFn:       dll.NewProc("fancun_engine_new"),
+			freeFn:      dll.NewProc("fancun_engine_free"),
+			loadFn:      dll.NewProc("fancun_engine_load"),
+			syncFn:      dll.NewProc("fancun_engine_sync"),
+			buildFn:     dll.NewProc("fancun_engine_build_ntfs"),
+			buildDiskFn: dll.NewProc("fancun_build_ntfs_disk_only"),
+			appendFn:    dll.NewProc("fancun_engine_append"),
+			searchFn:    dll.NewProc("fancun_engine_search"),
+			statsFn:     dll.NewProc("fancun_engine_stats"),
 		}
 		for _, proc := range []*windows.LazyProc{
 			inst.newFn, inst.freeFn, inst.loadFn, inst.syncFn,
-			inst.buildFn, inst.appendFn, inst.searchFn, inst.statsFn,
+			inst.buildFn, inst.buildDiskFn, inst.appendFn, inst.searchFn, inst.statsFn,
 		} {
 			if err := proc.Find(); err != nil {
 				rustDLLErr = fmt.Errorf("resolve symbol in %s: %w", dllPath, err)
@@ -159,6 +161,166 @@ func openRustFileIndex(path string) (*rustFileIndex, error) {
 		count:   int(ret),
 		volumes: stats.Volumes,
 	}, nil
+}
+
+type rustBuildDiskSummary struct {
+	Count    int      `json:"count"`
+	Volumes  []string `json:"volumes"`
+	Snapshot string   `json:"snapshot"`
+}
+
+// diskOnlyFileIndex is held by the background Fancun.Service process after building the
+// shared FCIDX002 snapshot. It keeps ZERO index bytes in memory and streams watcher
+// additions/removals into the active snapshot's companion `.delta` log.
+type diskOnlyFileIndex struct {
+	mu       sync.Mutex
+	basePath string
+	count    int
+	volumes  []string
+}
+
+func buildRustNTFSDiskOnly(basePath string, policy FileSearchPolicy) (*diskOnlyFileIndex, error) {
+	dll, err := loadRustSearchDLL()
+	if err != nil {
+		return nil, err
+	}
+	outBytes := []byte(strings.TrimSpace(basePath))
+	if len(outBytes) == 0 {
+		return nil, errors.New("empty output path")
+	}
+	filterSpec := []byte(encodeRustFilterSpec(policy))
+	var filterPtr uintptr
+	if len(filterSpec) > 0 {
+		filterPtr = uintptr(unsafe.Pointer(&filterSpec[0]))
+	}
+	var summaryBuf [16384]byte
+	ret, _, _ := dll.buildDiskFn.Call(
+		uintptr(unsafe.Pointer(&outBytes[0])),
+		uintptr(len(outBytes)),
+		filterPtr,
+		uintptr(len(filterSpec)),
+		uintptr(unsafe.Pointer(&summaryBuf[0])),
+		uintptr(len(summaryBuf)),
+	)
+	if int64(ret) <= 0 {
+		return nil, fmt.Errorf("rust disk-only NTFS build failed (code %d)", int64(ret))
+	}
+	var summary rustBuildDiskSummary
+	trimmed := strings.TrimRight(string(summaryBuf[:]), "\x00")
+	_ = json.Unmarshal([]byte(trimmed), &summary)
+	count := summary.Count
+	if count <= 0 {
+		count = int(ret)
+	}
+	return &diskOnlyFileIndex{
+		basePath: basePath,
+		count:    count,
+		volumes:  summary.Volumes,
+	}, nil
+}
+
+func (d *diskOnlyFileIndex) Search(string, int) []rawResult { return nil }
+func (d *diskOnlyFileIndex) SearchContext(context.Context, string, int) []rawResult {
+	return nil
+}
+func (d *diskOnlyFileIndex) Close() {}
+
+func (d *diskOnlyFileIndex) Count() int {
+	if d == nil {
+		return 0
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.count
+}
+
+func (d *diskOnlyFileIndex) Volumes() []string {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.volumes...)
+}
+
+func (d *diskOnlyFileIndex) AppendRawResults(entries []rawResult) (int, error) {
+	if d == nil || len(entries) == 0 {
+		return 0, nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	deltaPath := activeDeltaPathForBase(d.basePath)
+	if deltaPath == "" {
+		return 0, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(deltaPath), 0o755); err != nil {
+		return 0, err
+	}
+	file, err := os.OpenFile(deltaPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return 0, err
+	}
+	var sb strings.Builder
+	sb.Grow(len(entries) * 72)
+	changed := 0
+	for _, entry := range entries {
+		cleanPath := filepath.Clean(strings.TrimSpace(entry.Path))
+		if cleanPath == "" || cleanPath == "." {
+			continue
+		}
+		if entry.Removed {
+			sb.WriteString("-\t")
+			sb.WriteString(cleanPath)
+			sb.WriteByte('\n')
+			changed++
+			continue
+		}
+		sb.WriteString("+\t")
+		if entry.IsDirectory {
+			sb.WriteByte('1')
+		} else {
+			sb.WriteByte('0')
+		}
+		sb.WriteByte('\t')
+		sb.WriteString(cleanPath)
+		sb.WriteByte('\n')
+		changed++
+	}
+	if sb.Len() == 0 {
+		_ = file.Close()
+		return 0, nil
+	}
+	_, writeErr := file.WriteString(sb.String())
+	closeErr := file.Close()
+	if writeErr != nil {
+		return 0, writeErr
+	}
+	if closeErr != nil {
+		return 0, closeErr
+	}
+	return changed, nil
+}
+
+func activeDeltaPathForBase(basePath string) string {
+	basePath = strings.TrimSpace(basePath)
+	if basePath == "" {
+		return ""
+	}
+	ext := filepath.Ext(basePath)
+	stem := strings.TrimSuffix(basePath, ext)
+	ptrPath := stem + ".current"
+	if raw, err := os.ReadFile(ptrPath); err == nil {
+		name := strings.TrimSpace(string(raw))
+		if name != "" {
+			snap := name
+			if !filepath.IsAbs(snap) {
+				snap = filepath.Join(filepath.Dir(basePath), snap)
+			}
+			snapExt := filepath.Ext(snap)
+			return strings.TrimSuffix(snap, snapExt) + ".delta"
+		}
+	}
+	return stem + ".delta"
 }
 
 func buildRustNTFSIndex(outPath string, policy FileSearchPolicy) (*rustFileIndex, error) {
@@ -319,10 +481,21 @@ func (idx *rustFileIndex) AppendRawResults(entries []rawResult) (int, error) {
 	var sb strings.Builder
 	sb.Grow(len(entries) * 72)
 	for _, entry := range entries {
+		cleanPath := filepath.Clean(strings.TrimSpace(entry.Path))
+		if cleanPath == "" || cleanPath == "." {
+			continue
+		}
+		if entry.Removed {
+			sb.WriteString("-\t")
+			sb.WriteString(cleanPath)
+			sb.WriteByte('\n')
+			continue
+		}
 		cleaned, ok := normalizeLineFileRawResult(entry)
 		if !ok {
 			continue
 		}
+		sb.WriteString("+\t")
 		if cleaned.IsDirectory {
 			sb.WriteByte('1')
 		} else {

@@ -29,6 +29,7 @@ type usnIndexBuilder struct {
 	filter    fileSearchFilter
 	indexPath string
 	readPaths []string
+	diskOnly  bool
 }
 
 type usnJournalDataV0 struct {
@@ -65,6 +66,7 @@ func newSharedIndexBuilder() indexBuilder {
 		filter:    newFileSearchFilter(policy),
 		indexPath: path,
 		readPaths: []string{path},
+		diskOnly:  true,
 	}
 }
 
@@ -112,6 +114,11 @@ func (b *usnIndexBuilder) CachedIndex(ctx context.Context) (IndexBuildResult, er
 	if ctx.Err() != nil {
 		return IndexBuildResult{}, ctx.Err()
 	}
+	// Background service only builds/publishes to disk and streams watcher deltas;
+	// skip loading the full 270MB index into service RAM.
+	if b.diskOnly {
+		return IndexBuildResult{}, errors.New("service rebuilds fresh disk-only snapshot")
+	}
 	var lastErr error
 	for _, path := range b.readPathSnapshot() {
 		if rustIdx, err := openRustFileIndex(path); err == nil {
@@ -156,6 +163,17 @@ func (b *usnIndexBuilder) Build(ctx context.Context) (IndexBuildResult, error) {
 	if !elevated {
 		result.Errors = append(result.Errors, "需要以管理员身份运行 Fancun 后才能读取 NTFS USN/MFT")
 		return result, errFileIndexRequiresAdmin
+	}
+	if b.diskOnly {
+		if diskIdx, err := buildRustNTFSDiskOnly(b.indexPathSnapshot(), b.policySnapshot()); err == nil {
+			result.Index = diskIdx
+			result.IndexedCount = diskIdx.Count()
+			if vols := diskIdx.Volumes(); len(vols) > 0 {
+				result.Volumes = vols
+			}
+			releaseFileIndexBuildMemory()
+			return result, nil
+		}
 	}
 	if rustIdx, err := buildRustNTFSIndex(b.indexPathSnapshot(), b.policySnapshot()); err == nil {
 		result.Index = rustIdx

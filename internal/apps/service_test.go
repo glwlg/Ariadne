@@ -77,6 +77,26 @@ func TestSearchSortsExactAppNameBeforePathMatches(t *testing.T) {
 	}
 }
 
+func TestSearchSupportsPinyinInitialsForChineseApps(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"微信.lnk", "钉钉.lnk", "网易云音乐.lnk"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("shortcut"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	service := NewServiceWithRoots(root)
+
+	if hits := service.Search("wx"); len(hits) != 1 || hits[0].Title != "微信" {
+		t.Fatalf("expected wx -> 微信, got %#v", hits)
+	}
+	if hits := service.Search("dd"); len(hits) != 1 || hits[0].Title != "钉钉" {
+		t.Fatalf("expected dd -> 钉钉, got %#v", hits)
+	}
+	if hits := service.Search("wyy"); len(hits) != 1 || hits[0].Title != "网易云音乐" {
+		t.Fatalf("expected wyy -> 网易云音乐, got %#v", hits)
+	}
+}
+
 func TestWarmupPreloadsAppIconsForCachedLookup(t *testing.T) {
 	root := t.TempDir()
 	shortcutPath := filepath.Join(root, "Visual Studio Code.lnk")

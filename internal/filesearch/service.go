@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"fancun/internal/contracts"
+	"fancun/internal/pinyin"
 )
 
 const (
@@ -25,6 +26,7 @@ type rawResult struct {
 	Name        string
 	Path        string
 	IsDirectory bool
+	Removed     bool
 }
 
 type fileMetadata struct {
@@ -1122,11 +1124,16 @@ func fileScore(raw rawResult, query string) float64 {
 }
 
 func matchesFileTokens(lowerName string, lowerPath string, normalized string, tokens []string) bool {
+	py := pinyin.Initials(lowerName)
 	if len(tokens) <= 1 {
-		return strings.Contains(lowerName, normalized) || strings.Contains(lowerPath, normalized)
+		return strings.Contains(lowerName, normalized) ||
+			strings.Contains(lowerPath, normalized) ||
+			(py != "" && strings.Contains(py, normalized))
 	}
 	for _, tok := range tokens {
-		if !strings.Contains(lowerName, tok) && !strings.Contains(lowerPath, tok) {
+		if !strings.Contains(lowerName, tok) &&
+			!strings.Contains(lowerPath, tok) &&
+			(py == "" || !strings.Contains(py, tok)) {
 			return false
 		}
 	}
@@ -1143,20 +1150,33 @@ func fileScoreLower(name string, path string, query string) float64 {
 	if strings.Contains(name, query) {
 		return 72
 	}
+	py := pinyin.Initials(name)
 	if tokens := strings.Fields(query); len(tokens) >= 2 {
 		allInName := true
 		inOrder := true
+		usedPinyin := false
 		prevPos := 0
 		nameHits := 0
 		for i, tok := range tokens {
 			idx := strings.Index(name, tok)
 			if idx >= 0 {
 				nameHits++
-				if i > 0 && idx < prevPos {
+				if i > 0 && !usedPinyin && idx < prevPos {
 					inOrder = false
 				}
 				prevPos = idx + len(tok)
 				continue
+			}
+			if py != "" {
+				if pidx := strings.Index(py, tok); pidx >= 0 {
+					usedPinyin = true
+					nameHits++
+					if i > 0 && pidx < prevPos {
+						inOrder = false
+					}
+					prevPos = pidx + len(tok)
+					continue
+				}
 			}
 			allInName = false
 			if !strings.Contains(path, tok) {
@@ -1165,8 +1185,15 @@ func fileScoreLower(name string, path string, query string) float64 {
 		}
 		if allInName {
 			score := 76.0
-			if strings.HasPrefix(name, tokens[0]) {
-				score = 86.0
+			if usedPinyin {
+				score = 70.0
+			}
+			if strings.HasPrefix(name, tokens[0]) || (py != "" && strings.HasPrefix(py, tokens[0])) {
+				if usedPinyin {
+					score = 78.0
+				} else {
+					score = 86.0
+				}
 			}
 			if inOrder {
 				score += 4.0
@@ -1177,6 +1204,15 @@ func fileScoreLower(name string, path string, query string) float64 {
 			return 64.0 + float64(minInt(nameHits, 4))
 		}
 		return 50.0
+	}
+	if py != "" && strings.Contains(py, query) {
+		if py == query {
+			return 84
+		}
+		if strings.HasPrefix(py, query) {
+			return 78
+		}
+		return 68
 	}
 	if strings.Contains(path, query) {
 		return 52
