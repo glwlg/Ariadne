@@ -83,6 +83,7 @@ type Manager struct {
 	toolOpener                   func(string) bool
 	screenshotOpener             func() bool
 	pinClipboardOpener           func() bool
+	secondInstanceHandler        func([]string, string)
 	quitFn                       func()
 }
 
@@ -110,8 +111,19 @@ func (m *Manager) ConfigureSingleInstance() bool {
 	return true
 }
 
-func (m *Manager) handleSecondInstance(_ []string, _ string) {
-	// Keep second-instance launches in background, matching existing Fancun policy.
+func (m *Manager) SetSecondInstanceHandler(fn func(args []string, cwd string)) {
+	m.mu.Lock()
+	m.secondInstanceHandler = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) handleSecondInstance(args []string, cwd string) {
+	m.mu.RLock()
+	handler := m.secondInstanceHandler
+	m.mu.RUnlock()
+	if handler != nil {
+		handler(args, cwd)
+	}
 }
 
 func (m *Manager) Attach(icon []byte) {
@@ -327,6 +339,7 @@ func (m *Manager) Status() Status {
 func (m *Manager) configureTray(icon []byte) {
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "打开启动器", Click: func(*mygo.MenuItem, *mygo.Window) { m.ShowLauncher() }},
+		{Label: "记事本", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("notepad") }},
 		{Label: "剪贴板历史", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("clipboard") }},
 		{Label: "截图历史", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("capture") }},
 		{Label: "API 测试", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("api-testing") }},

@@ -928,6 +928,11 @@ func (s *Service) open(view string) error {
 		DisableResize: disableResize(view),
 		SkipTaskbar:   hiddenOnTaskbar(view),
 	}
+	if view == "notepad" {
+		opts.TitleBarStyle = mygo.TitleBarHidden
+		opts.TitleBarHeight = 34
+		opts.HideWindowButtons = true
+	}
 	if view == networkMiniView {
 		opts.Transparent = true
 		opts.DisableShadow = true

@@ -7,7 +7,7 @@ import (
 
 func TestDefinitionsHaveUniqueCommandsAndValidGeometry(t *testing.T) {
 	commands := map[string]bool{}
-	if len(definitions) != 10 {
+	if len(definitions) != 11 {
 		t.Fatalf("unexpected tool count: %d", len(definitions))
 	}
 	for view, definition := range definitions {

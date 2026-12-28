@@ -73,8 +73,10 @@ var (
 	processElevatedFn  = processElevated
 	elevateInstallFn   = runElevatedInstallerInstall
 	launchAppFn        = launchInstalledApp
-	setAutostartFn     = setAutostart
-	cleanupAutostartFn = cleanupAutostart
+	setAutostartFn             = setAutostart
+	cleanupAutostartFn         = cleanupAutostart
+	registerNotepadShellAssocFn = registerNotepadShellAssoc
+	cleanupNotepadShellAssocFn  = cleanupNotepadShellAssoc
 	migrateBrandFn     = func(command commandOptions, withCredentials bool) error {
 		return brandmigration.MigrateFromPaths(
 			command.LegacyRoamingSource,
@@ -395,6 +397,7 @@ func install(packageRoot string, options Options, command commandOptions) (Resul
 		if err := applyUserAutostart(options.ProductName, exePath, command); err != nil {
 			return Result{}, err
 		}
+		registerNotepadShellAssocFn(options.ProductName, exePath, iconPath)
 	}
 	if command.InstallFileSearchService && !command.SkipServiceChanges {
 		if err := installFileSearchService(options.ProductName, exePath, command.FileSearchSettingsConfig); err != nil {
@@ -432,6 +435,7 @@ func uninstall(options Options, command commandOptions) (Result, error) {
 	}
 	removeShortcuts(receipt)
 	cleanupAutostart(options.ProductName)
+	cleanupNotepadShellAssocFn(options.ProductName)
 	if command.RemoveUserData {
 		removeUserData(options.ProductName)
 	}

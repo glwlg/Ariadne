@@ -71,6 +71,14 @@
     "minWidth": 156,
     "minHeight": 40
   },
+  "notepad": {
+    "title": "Fancun - 记事本",
+    "command": "open_notepad",
+    "width": 1080,
+    "height": 720,
+    "minWidth": 720,
+    "minHeight": 480
+  },
   "settings": {
     "title": "Fancun - 设置",
     "command": "open_settings",

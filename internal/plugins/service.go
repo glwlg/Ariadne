@@ -95,6 +95,10 @@ func NewService() *Service {
 			Usage:    "api",
 			Examples: []string{"api", "http", "接口测试"},
 		}, executeAPITesting),
+		manifest("notepad", "记事本", "轻量多标签记事本，自动存档草稿，支持 JSON 格式化折叠、Markdown 实时渲染和编码转换", []string{"note", "notepad", "记事本", "草稿", "markdown", "md"}, nil, CommandSchema{
+			Usage:    "note",
+			Examples: []string{"note", "notepad", "记事本"},
+		}, executeNotepad),
 		manifest("url", "URL 编码/解码", "对 URL 进行编码或解码", []string{"u", "url"}, nil, CommandSchema{
 			Usage:    "url <text-or-url>",
 			Examples: []string{"url https://a.com?q=中文", "u hello world"},
@@ -496,6 +500,10 @@ func executeJSONCompare(query string) []contracts.SearchResult {
 
 func executeAPITesting(query string) []contracts.SearchResult {
 	return []contracts.SearchResult{toolWindowResult("api-testing", "打开 API 测试", "API 测试", "编辑请求、切换环境变量并查看响应断言结果。", "open_api_testing")}
+}
+
+func executeNotepad(query string) []contracts.SearchResult {
+	return []contracts.SearchResult{toolWindowResult("notepad", "打开记事本", "记事本", "多标签自动存档草稿、JSON 格式化/压缩/折叠、Markdown 渲染、HTML 高亮和编码转换。", "open_notepad")}
 }
 
 func executeURL(query string) []contracts.SearchResult {

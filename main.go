@@ -42,12 +42,14 @@ import (
 	hostsui "fancun/internal/mygotools/hosts"
 	"fancun/internal/mygotools/jsoncmp"
 	"fancun/internal/mygotools/netmon"
+	notepadui "fancun/internal/mygotools/notepad"
 	pinnedui "fancun/internal/mygotools/pinned"
 	settingsui "fancun/internal/mygotools/settings"
 	workflowui "fancun/internal/mygotools/workflow"
 	"fancun/internal/mygoui"
 	"fancun/internal/nativecapture"
 	"fancun/internal/networkmonitor"
+	"fancun/internal/notepad"
 	"fancun/internal/ocr"
 	"fancun/internal/pinnedimage"
 	"fancun/internal/platform"
@@ -143,6 +145,7 @@ func main() {
 	hostsService := hosts.NewService()
 	jsonCompareService := jsoncompare.NewService()
 	apiTestingService := apitesting.NewService()
+	notepadService := notepad.NewService()
 	networkMonitorService := networkmonitor.NewService()
 	networkMonitorService.SetProcessIconResolver(func(path string) string {
 		if icon := fileSearchService.ResolveFileIcon(path); icon != nil {
@@ -248,6 +251,25 @@ func main() {
 
 	maintenanceCtx, stopMaintenance := context.WithCancel(context.Background())
 
+	openNotepadFiles := func(args []string, cwd string) {
+		files := notepad.ExtractOpenFileArgs(args, cwd)
+		if len(files) == 0 {
+			return
+		}
+		opened := 0
+		for _, p := range files {
+			if _, err := notepadService.OpenFile(p); err != nil {
+				log.Printf("open notepad file %s: %v", p, err)
+				continue
+			}
+			opened++
+		}
+		if opened > 0 {
+			_ = toolWindowService.Open("notepad")
+		}
+	}
+	shellManager.SetSecondInstanceHandler(openNotepadFiles)
+
 	mygo.App.SetName("Fancun")
 	mygo.App.SetVersion(appVersion)
 	mygo.App.SetLocale("zh-Hans")
@@ -279,6 +301,7 @@ func main() {
 		fileSearchService.Close()
 		clipboardService.StopWatcher()
 		captureService.Flush()
+		notepadService.Close()
 		appdb.CloseAll()
 		if err := logService.Stop(); err != nil {
 			log.Printf("stop app log: %v", err)
@@ -465,6 +488,12 @@ func main() {
 				CopyText: writeClipboardText,
 			})
 			return content, bind, refresh, cleanup, true
+		case "notepad":
+			content, bind, refresh, cleanup := notepadui.NewView(notepadui.Deps{
+				Notepad:  notepadService,
+				CopyText: writeClipboardText,
+			})
+			return content, bind, refresh, cleanup, true
 		default:
 			return nil, nil, nil, nil, false
 		}
@@ -494,6 +523,7 @@ func main() {
 		pinnedImageService.Attach()
 		toolWindowService.Attach()
 		shellManager.Attach(trayIcon)
+		openNotepadFiles(os.Args[1:], "")
 		if err := shellManager.ApplyAutostart(initialSettings.General.RunOnStartup); err != nil {
 			log.Printf("apply autostart: %v", err)
 		}

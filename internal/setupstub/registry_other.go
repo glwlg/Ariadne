@@ -7,3 +7,7 @@ func setAutostart(productName string, exePath string) error {
 }
 
 func cleanupAutostart(productName string) {}
+
+func registerNotepadShellAssoc(productName string, exePath string, iconPath string) {}
+
+func cleanupNotepadShellAssoc(productName string) {}

@@ -6,8 +6,24 @@ import (
 	"fmt"
 	"strings"
 
+	"fancun/internal/notepad"
+
 	"golang.org/x/sys/windows/registry"
 )
+
+func registerNotepadShellAssoc(productName string, exePath string, iconPath string) {
+	if !strings.EqualFold(strings.TrimSpace(productName), "Fancun") {
+		return
+	}
+	_ = notepad.RegisterShellIntegration(exePath, iconPath, true, true)
+}
+
+func cleanupNotepadShellAssoc(productName string) {
+	if !strings.EqualFold(strings.TrimSpace(productName), "Fancun") {
+		return
+	}
+	_ = notepad.UnregisterShellIntegration(true, true)
+}
 
 func setAutostart(productName string, exePath string) error {
 	key, _, err := registry.CreateKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Run`, registry.SET_VALUE)
