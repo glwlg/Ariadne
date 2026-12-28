@@ -7,13 +7,11 @@ import (
 
 	"fancun/internal/launcherwindow"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
-	"github.com/wailsapp/wails/v3/pkg/events"
+	"github.com/egoist/mygo"
 )
 
 const (
-	navigateEvent = "fancun:navigate"
-	autostartID   = "com.glwlg.fancun"
+	autostartID = "com.glwlg.fancun"
 )
 
 type Status struct {
@@ -37,11 +35,36 @@ type Status struct {
 	LastError                    string
 }
 
+type mygoShortcutRegistry struct {
+	mod *mygo.GlobalShortcutModule
+}
+
+func (r mygoShortcutRegistry) Register(accelerator string, callback func()) error {
+	if r.mod == nil {
+		return fmt.Errorf("global shortcut manager is unavailable")
+	}
+	return r.mod.Register(accelerator, callback)
+}
+
+func (r mygoShortcutRegistry) Unregister(accelerator string) error {
+	if r.mod == nil {
+		return nil
+	}
+	r.mod.Unregister(accelerator)
+	return nil
+}
+
+func (r mygoShortcutRegistry) IsRegistered(accelerator string) bool {
+	if r.mod == nil {
+		return false
+	}
+	return r.mod.IsRegistered(accelerator)
+}
+
 type Manager struct {
 	mu                           sync.RWMutex
-	app                          *application.App
-	window                       application.Window
-	tray                         *application.SystemTray
+	attached                     bool
+	tray                         *mygo.Tray
 	shortcutRegistry             shortcutRegistry
 	toggleHotkey                 *ManagedHotkeyRegistration
 	screenshotHotkey             *ManagedHotkeyRegistration
@@ -60,6 +83,7 @@ type Manager struct {
 	toolOpener                   func(string) bool
 	screenshotOpener             func() bool
 	pinClipboardOpener           func() bool
+	quitFn                       func()
 }
 
 func NewManager(toggleHotkeyText string, screenshotHotkeyText string, pinClipboardHotkeyText string, toolOpener func(string) bool, screenshotOpener func() bool, pinClipboardOpener func() bool) *Manager {
@@ -73,38 +97,30 @@ func NewManager(toggleHotkeyText string, screenshotHotkeyText string, pinClipboa
 	}
 }
 
-func (m *Manager) SingleInstanceOptions() *application.SingleInstanceOptions {
+// ConfigureSingleInstance acquires the MyGo single-instance lock before App.Run.
+// Returns true if this process owns the lock, or false if another instance is already running.
+func (m *Manager) ConfigureSingleInstance() bool {
 	m.mu.Lock()
 	m.singleInstanceConfigured = true
 	m.mu.Unlock()
-
-	return &application.SingleInstanceOptions{
-		UniqueID:               "com.glwlg.fancun",
-		OnSecondInstanceLaunch: func(application.SecondInstanceData) {},
+	if !mygo.App.RequestSingleInstanceLock() {
+		return false
 	}
+	mygo.App.OnSecondInstance(m.handleSecondInstance)
+	return true
 }
 
-func (m *Manager) Attach(app *application.App, window application.Window, icon []byte) {
+func (m *Manager) handleSecondInstance(_ []string, _ string) {
+	// Keep second-instance launches in background, matching existing Fancun policy.
+}
+
+func (m *Manager) Attach(icon []byte) {
 	m.mu.Lock()
-	m.app = app
-	m.window = window
+	m.attached = true
 	m.mu.Unlock()
 
-	if window != nil {
-		window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
-			m.mu.RLock()
-			quitting := m.quitting
-			m.mu.RUnlock()
-			if quitting {
-				return
-			}
-			event.Cancel()
-			window.Hide()
-		})
-	}
-
 	m.configureTray(icon)
-	m.attachShortcutRegistry(app.GlobalShortcut)
+	m.attachShortcutRegistry(mygoShortcutRegistry{mod: mygo.GlobalShortcut})
 }
 
 func (m *Manager) attachShortcutRegistry(registry shortcutRegistry) {
@@ -128,15 +144,21 @@ func (m *Manager) Stop() error {
 	screenshotHotkey := m.screenshotHotkey
 	screenshotHotkeyHook := m.screenshotHotkeyHook
 	pinClipboardHotkey := m.pinClipboardHotkey
+	tray := m.tray
 	m.toggleHotkey = nil
 	m.screenshotHotkey = nil
 	m.screenshotHotkeyHook = nil
 	m.pinClipboardHotkey = nil
+	m.tray = nil
+	m.trayConfigured = false
 	m.globalHotkeyRegistered = false
 	m.screenshotHotkeyRegistered = false
 	m.pinClipboardHotkeyRegistered = false
 	m.mu.Unlock()
 
+	if tray != nil {
+		tray.Destroy()
+	}
 	if screenshotHotkeyHook != nil {
 		screenshotHotkeyHook.stop()
 	}
@@ -240,36 +262,26 @@ func (m *Manager) ApplyHotkeys(toggleHotkeyText string, screenshotHotkeyText str
 
 func (m *Manager) Quit() {
 	m.mu.Lock()
-	app := m.app
 	m.quitting = true
+	quitFn := m.quitFn
+	attached := m.attached
 	m.mu.Unlock()
 	_ = m.Stop()
-	if app != nil {
-		app.Quit()
+	if quitFn != nil {
+		quitFn()
+		return
+	}
+	if attached && mygo.App.IsReady() {
+		mygo.App.Quit()
 	}
 }
 
 func (m *Manager) ApplyAutostart(enabled bool) error {
-	m.mu.RLock()
-	app := m.app
-	m.mu.RUnlock()
-	if app == nil || app.Autostart == nil {
-		return nil
-	}
-
-	var err error
-	if enabled {
-		err = app.Autostart.EnableWithOptions(application.AutostartOptions{
-			Identifier: autostartID,
-			Arguments:  []string{"--hidden"},
-		})
-	} else {
-		err = app.Autostart.Disable()
-	}
-	if err != nil {
+	if err := setAutostartEnabled(autostartID, enabled); err != nil {
 		m.setError(fmt.Sprintf("autostart: %v", err))
+		return err
 	}
-	return err
+	return nil
 }
 
 func (m *Manager) Status() Status {
@@ -289,59 +301,55 @@ func (m *Manager) Status() Status {
 		AutostartIdentifier:          autostartID,
 		LastError:                    m.lastError,
 	}
-	app := m.app
 	m.mu.RUnlock()
 
-	if app != nil && app.Autostart != nil {
-		autostart, err := app.Autostart.Status()
-		if err == nil {
-			status.AutostartSupported = true
-			status.AutostartEnabled = autostart.Enabled
-			status.AutostartPath = autostart.Path
+	autostart, err := queryAutostartStatus(autostartID)
+	if err == nil {
+		status.AutostartSupported = autostart.Supported
+		status.AutostartEnabled = autostart.Enabled
+		status.AutostartPath = autostart.Path
+		if autostart.Supported && autostart.Enabled {
 			audit := auditAutostartRegistration(autostartID, autostart.Path)
 			status.AutostartValueName = audit.ValueName
 			status.AutostartCommand = audit.Command
 			status.AutostartCommandValid = audit.CommandValid
 			status.AutostartHiddenArgPresent = audit.HiddenArgPresent
 			status.AutostartNotes = audit.Notes
-		} else if status.LastError == "" {
-			status.LastError = "autostart status: " + err.Error()
 		}
+	} else if status.LastError == "" {
+		status.LastError = "autostart status: " + err.Error()
 	}
 	return status
 }
 
 func (m *Manager) configureTray(icon []byte) {
-	m.mu.RLock()
-	app := m.app
-	m.mu.RUnlock()
-	if app == nil {
+	menu := mygo.NewMenu([]*mygo.MenuItem{
+		{Label: "打开启动器", Click: func(*mygo.MenuItem, *mygo.Window) { m.ShowLauncher() }},
+		{Label: "剪贴板历史", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("clipboard") }},
+		{Label: "截图历史", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("capture") }},
+		{Label: "API 测试", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("api-testing") }},
+		{Label: "Hosts 管理", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("hosts") }},
+		{Label: "iPhone 投屏", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("airplay") }},
+		{Label: "网络监控", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("network-monitor") }},
+		{Label: "网速小窗", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("network-mini") }},
+		{Label: "JSON 对比", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("json-compare") }},
+		{Label: "工作流", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("workflow") }},
+		{Label: "设置", Click: func(*mygo.MenuItem, *mygo.Window) { m.OpenSettings() }},
+		mygo.Separator(),
+		{Label: "退出 Fancun", Click: func(*mygo.MenuItem, *mygo.Window) { m.Quit() }},
+	})
+
+	tray, err := mygo.NewTray(mygo.TrayOptions{
+		ID:      autostartID,
+		Icon:    icon,
+		ToolTip: "Fancun",
+		Menu:    menu,
+	})
+	if err != nil {
+		m.setError(fmt.Sprintf("tray: %v", err))
 		return
 	}
-
-	menu := application.NewMenu()
-	menu.Add("打开启动器").OnClick(func(*application.Context) { m.ShowLauncher() })
-
-	menu.Add("剪贴板历史").OnClick(func(*application.Context) { m.openView("clipboard") })
-	menu.Add("截图历史").OnClick(func(*application.Context) { m.openView("capture") })
-	menu.Add("Hosts 管理").OnClick(func(*application.Context) { m.openView("hosts") })
-	menu.Add("iPhone 投屏").OnClick(func(*application.Context) { m.openView("airplay") })
-	menu.Add("网络监控").OnClick(func(*application.Context) { m.openView("network-monitor") })
-	menu.Add("网速小窗").OnClick(func(*application.Context) { m.openView("network-mini") })
-	menu.Add("JSON 对比").OnClick(func(*application.Context) { m.openView("json-compare") })
-	menu.Add("工作流").OnClick(func(*application.Context) { m.openView("workflow") })
-	menu.Add("设置").OnClick(func(*application.Context) { m.OpenSettings() })
-	menu.AddSeparator()
-	menu.Add("退出 Fancun").OnClick(func(*application.Context) { m.Quit() })
-
-	tray := app.SystemTray.New()
-	tray.SetMenu(menu)
-	tray.SetTooltip("Fancun")
-	if len(icon) > 0 {
-		tray.SetIcon(icon)
-	}
 	tray.OnClick(func() { m.openView("launcher") })
-	tray.OnRightClick(func() { tray.OpenMenu() })
 
 	m.mu.Lock()
 	m.tray = tray
@@ -482,30 +490,8 @@ func (m *Manager) openPinClipboard() {
 }
 
 func (m *Manager) openView(view string) {
-	if m.toolOpener != nil && m.toolOpener(view) {
-		return
-	}
-	m.mu.RLock()
-	app := m.app
-	window := m.window
-	m.mu.RUnlock()
-	if window == nil {
-		return
-	}
-
-	window.Restore()
-	window.SetAlwaysOnTop(false)
-	if view == "launcher" {
-		launcherwindow.ApplyCollapsed(window, primaryScreen(app))
-	} else {
-		width, height := viewSize(view)
-		window.SetSize(width, height)
-		window.Center()
-	}
-	window.Show().Focus()
-	window.EmitEvent(navigateEvent, view)
-	if view == "launcher" {
-		window.EmitEvent("fancun:focus-launcher", map[string]any{"selectAll": true})
+	if m.toolOpener != nil {
+		m.toolOpener(view)
 	}
 }
 
@@ -536,11 +522,4 @@ func viewSize(view string) (int, int) {
 	default:
 		return 1120, 720
 	}
-}
-
-func primaryScreen(app *application.App) *application.Screen {
-	if app == nil || app.Screen == nil {
-		return nil
-	}
-	return app.Screen.GetPrimary()
 }

@@ -10,8 +10,6 @@ import (
 
 	"fancun/internal/nativecapture"
 	"fancun/internal/networkmonitor"
-
-	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 type nativeNetworkMini interface {
@@ -56,7 +54,6 @@ func (s *Service) syncNativeNetworkMini() error {
 func (s *Service) updateNativeNetworkMini() (nativecapture.NetworkMiniReply, error) {
 	s.mu.RLock()
 	config := s.networkMiniConfig
-	app := s.app
 	visible := nativeNetworkMiniVisible(config, s.captureFocusPaused, s.fullscreenActive)
 	s.mu.RUnlock()
 	if !visible && !s.nativeMiniWasVisible {
@@ -67,7 +64,7 @@ func (s *Service) updateNativeNetworkMini() (nativecapture.NetworkMiniReply, err
 	}
 	state := nativecapture.NetworkMiniState{Visible: visible}
 	if visible {
-		screen := screenForNetworkMini(app, config)
+		screen := screenForNetworkMini(config)
 		if screen == nil || screen.Bounds.Width <= 0 || screen.Bounds.Height <= 0 ||
 			screen.PhysicalBounds.Width <= 0 || screen.PhysicalBounds.Height <= 0 {
 			return nativecapture.NetworkMiniReply{}, errors.New("屏幕信息尚未就绪")
@@ -108,10 +105,10 @@ func nativeNetworkMiniVisible(config networkMiniConfig, capturePaused bool, full
 	return config.Visible && !capturePaused && !(config.AutoHideFullscreen && fullscreen)
 }
 
-// Wails screen layout is in logical coordinates; SetWindowPos in the per-monitor
+// Screen layout is in logical DIP coordinates; SetWindowPos in the per-monitor
 // DPI-aware WPF host takes physical pixels. Scale relative to each monitor's
 // origin, including monitors with negative origins and different DPI.
-func nativeNetworkMiniFrame(screen *application.Screen, anchor string) nativecapture.NetworkMiniState {
+func nativeNetworkMiniFrame(screen *screenInfo, anchor string) nativecapture.NetworkMiniState {
 	frame := networkMiniFrame(screen, anchor, networkMiniWidth, networkMiniHeight)
 	x, y := networkMiniAbsolutePosition(screen, frame)
 	logical := screen.Bounds

@@ -10,8 +10,6 @@ import (
 
 	"fancun/internal/capturehistory"
 	"fancun/internal/clipboardhistory"
-
-	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 const testOnePixelPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lkD1JwAAAABJRU5ErkJggg=="
@@ -94,12 +92,12 @@ func TestPinnedImageWindowUsesExactImageSize(t *testing.T) {
 func TestSetWindowOpenerInvokesCustomNativeOpener(t *testing.T) {
 	service := NewService(nil, nil)
 	called := ""
-	service.SetWindowOpener(func(_ *application.App, pin PinnedImage) error {
+	service.SetWindowOpener(func(pin PinnedImage) error {
 		called = pin.ID
 		return nil
 	})
-	if err := service.openWindowWithApp(&application.App{}, PinnedImage{ID: "pin-1"}); err != nil {
-		t.Fatalf("expected custom native opener to succeed: %v", err)
+	if res := service.openPinned(PinnedImage{ID: "pin-1"}); !res.OK {
+		t.Fatalf("expected custom native opener to succeed: %#v", res)
 	}
 	if called != "pin-1" {
 		t.Fatalf("expected pin-1 to be opened natively, got %q", called)
@@ -244,7 +242,7 @@ func TestOpenFailureRemovesPinnedImage(t *testing.T) {
 
 func TestAttachWarmupCancelsPromptlyOnStop(t *testing.T) {
 	service := NewService(nil, nil)
-	service.Attach(nil)
+	service.Attach()
 
 	sDone := make(chan struct{})
 	start := time.Now()

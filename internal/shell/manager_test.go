@@ -1,10 +1,6 @@
 package shell
 
-import (
-	"testing"
-
-	"github.com/wailsapp/wails/v3/pkg/application"
-)
+import "testing"
 
 func TestSecondInstanceLaunchDoesNotOpenWindow(t *testing.T) {
 	opened := []string{}
@@ -13,18 +9,13 @@ func TestSecondInstanceLaunchDoesNotOpenWindow(t *testing.T) {
 		return true
 	}, nil, nil)
 
-	options := manager.SingleInstanceOptions()
-	if options.OnSecondInstanceLaunch == nil {
-		t.Fatal("expected second instance callback")
-	}
-
-	options.OnSecondInstanceLaunch(application.SecondInstanceData{Args: []string{"fancun.exe"}})
+	manager.handleSecondInstance([]string{"fancun.exe"}, "")
 	if len(opened) > 0 {
 		t.Fatalf("second instance launch should stay in background, opened %v", opened)
 	}
 }
 
-func TestManagerUsesWailsRegistryForDynamicGlobalShortcuts(t *testing.T) {
+func TestManagerUsesRegistryForDynamicGlobalShortcuts(t *testing.T) {
 	registry := newFakeShortcutRegistry()
 	opened := []string{}
 	screenshots := 0
@@ -84,7 +75,7 @@ func TestManagerUsesWailsRegistryForDynamicGlobalShortcuts(t *testing.T) {
 	}
 }
 
-func TestManagerRetriesShortcutRejectedDuringWailsStartup(t *testing.T) {
+func TestManagerRetriesShortcutRejectedDuringStartup(t *testing.T) {
 	registry := newFakeShortcutRegistry()
 	manager := NewManager("alt+q", "alt+a", "alt+v", nil, nil, nil)
 	manager.attachShortcutRegistry(registry)

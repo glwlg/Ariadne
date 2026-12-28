@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,8 +17,7 @@ import (
 	"fancun/internal/networkmonitor"
 	"fancun/internal/toolregistry"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
-	"github.com/wailsapp/wails/v3/pkg/events"
+	"github.com/egoist/mygo"
 )
 
 const (
@@ -25,7 +26,6 @@ const (
 	launcherResizeFocusGrace = 180 * time.Millisecond
 	launcherBlurSettleDelay  = 50 * time.Millisecond
 	networkMiniView          = "network-mini"
-	networkMiniContextMenu   = "network-mini-menu"
 	networkMiniDefaultAnchor = "taskbar-left"
 	networkMiniMargin        = 6
 	networkMiniFillRatio     = 82
@@ -78,6 +78,24 @@ type NetworkMiniScreenStatus struct {
 	WorkHeight int    `json:"workHeight"`
 }
 
+type screenInfo struct {
+	ID               string
+	Name             string
+	IsPrimary        bool
+	Bounds           mygo.Rectangle
+	WorkArea         mygo.Rectangle
+	PhysicalBounds   mygo.Rectangle
+	PhysicalWorkArea mygo.Rectangle
+	ScaleFactor      float64
+}
+
+type windowPlacementKind int
+
+const (
+	placementCentered windowPlacementKind = iota
+	placementXY
+)
+
 type networkMiniConfig struct {
 	Anchor             string `json:"anchor"`
 	ScreenMode         string `json:"screenMode,omitempty"`
@@ -89,20 +107,22 @@ type networkMiniConfig struct {
 type FullscreenDetector func() (bool, error)
 
 type LauncherHost struct {
-	CreateWindow func(app *application.App, name string, hidden bool) application.Window
+	CreateWindow func(hidden bool) *mygo.Window
 	OnShow       func(reset bool)
 	OnHide       func()
 }
 
-type ToolWindowContentFactory func(view string) (application.Content, func(), bool)
+type ToolWindowContentFactory func(view string) (content mygo.Content, bindWindow func(*mygo.Window), refresh func(), cleanup func(), ok bool)
 
 type Service struct {
 	mu                   sync.RWMutex
-	app                  *application.App
+	attached             bool
 	launcherHost         LauncherHost
+	launcherWindow       *mygo.Window
 	toolContentFactory   ToolWindowContentFactory
 	toolRefreshers       map[string]func()
-	toolWindows          map[string]application.Window
+	toolCleanups         map[string]func()
+	toolWindows          map[string]*mygo.Window
 	memoryReclaimTimer   *time.Timer
 	windowIcon           []byte
 	networkMiniPath      string
@@ -133,8 +153,8 @@ type Service struct {
 	launcherNow          func() time.Time
 	captureForegroundFn  func() uintptr
 	restoreForegroundFn  func(uintptr)
-	launcherForegroundFn func(application.Window) bool
-	windowHWNDGetter     func(application.Window) uintptr
+	launcherForegroundFn func(*mygo.Window) bool
+	windowHWNDGetter     func(*mygo.Window) uintptr
 }
 
 func NewService() *Service {
@@ -149,6 +169,9 @@ func NewServiceWithOptions(networkMiniPath string, detector FullscreenDetector) 
 		networkMiniPath:      networkMiniPath,
 		networkMiniConfig:    defaultNetworkMiniConfig(),
 		fullscreenDetector:   detector,
+		toolRefreshers:       make(map[string]func()),
+		toolCleanups:         make(map[string]func()),
+		toolWindows:          make(map[string]*mygo.Window),
 		launcherNow:          time.Now,
 		captureForegroundFn:  captureForegroundWindowHWND,
 		restoreForegroundFn:  restoreForegroundWindowHWND,
@@ -159,49 +182,34 @@ func NewServiceWithOptions(networkMiniPath string, detector FullscreenDetector) 
 	return service
 }
 
-func (s *Service) Attach(app *application.App) {
+func (s *Service) Attach() {
 	s.mu.Lock()
-	s.app = app
+	s.attached = true
 	s.startNetworkMiniMonitorLocked()
 	restoreNetworkMini := s.networkMiniConfig.Visible
 	s.mu.Unlock()
-	s.registerNetworkMiniContextMenu(app)
 	if restoreNetworkMini {
 		s.restoreVisibleNetworkMiniAfterStartup()
 	}
 }
 
-func (s *Service) registerNetworkMiniContextMenu(app *application.App) {
-	menu := application.NewContextMenu(networkMiniContextMenu)
-	menu.Add("查看进程网络").OnClick(func(*application.Context) {
-		s.Open("network-monitor")
-	})
-	menu.AddSeparator()
-	menu.Add("关闭网速小窗").OnClick(func(*application.Context) {
-		s.CloseNetworkMini()
-	})
-	app.ContextMenu.Add(networkMiniContextMenu, menu)
-	menu.Update()
-}
-
 func (s *Service) SetCaptureFocusSuspended(suspended bool) {
 	s.mu.Lock()
 	s.captureFocusPaused = suspended
-	app := s.app
 	s.mu.Unlock()
 	if s.usesNativeNetworkMini() {
 		_ = s.syncNativeNetworkMini()
 		return
 	}
 	if suspended {
-		s.hideNetworkMiniForCapture(app)
+		s.hideNetworkMiniForCapture()
 		return
 	}
-	s.restoreNetworkMiniAfterCapture(app)
+	s.restoreNetworkMiniAfterCapture()
 }
 
-func (s *Service) hideNetworkMiniForCapture(app *application.App) {
-	window, ok := networkMiniWindow(app)
+func (s *Service) hideNetworkMiniForCapture() {
+	window, ok := s.networkMiniWindow()
 	if !ok {
 		return
 	}
@@ -221,7 +229,7 @@ func (s *Service) hideNetworkMiniForCapture(app *application.App) {
 	s.mu.Unlock()
 }
 
-func (s *Service) restoreNetworkMiniAfterCapture(app *application.App) {
+func (s *Service) restoreNetworkMiniAfterCapture() {
 	s.mu.Lock()
 	shouldRestore := s.captureMiniHidden
 	s.captureMiniHidden = false
@@ -230,12 +238,13 @@ func (s *Service) restoreNetworkMiniAfterCapture(app *application.App) {
 	if !shouldRestore {
 		return
 	}
-	window, ok := networkMiniWindow(app)
+	window, ok := s.networkMiniWindow()
 	if !ok {
 		return
 	}
-	s.applyNetworkMiniPlacement(window, app)
-	window.SetAlwaysOnTop(true).Show()
+	s.applyNetworkMiniPlacement(window)
+	window.SetAlwaysOnTop(true)
+	window.Show()
 	s.refreshNetworkMiniTaskbarLayerNow()
 }
 
@@ -267,6 +276,9 @@ func (s *Service) SetToolWindowContentFactory(factory ToolWindowContentFactory) 
 	if s.toolRefreshers == nil {
 		s.toolRefreshers = make(map[string]func())
 	}
+	if s.toolCleanups == nil {
+		s.toolCleanups = make(map[string]func())
+	}
 	s.mu.Unlock()
 }
 
@@ -276,12 +288,9 @@ func (s *Service) NoteLauncherResize() {
 
 func (s *Service) HideLauncher(restoreFocus bool) {
 	s.mu.RLock()
-	app := s.app
+	existing := s.launcherWindow
 	s.mu.RUnlock()
-	if app == nil {
-		return
-	}
-	if existing, ok := app.Window.Get(launcherWindowName); ok {
+	if existing != nil && !existing.IsDestroyed() {
 		s.hideLauncherWindow(existing, restoreFocus)
 	}
 }
@@ -309,17 +318,20 @@ func (s *Service) warmLauncher() {
 	defer s.launcherInitMu.Unlock()
 
 	s.mu.RLock()
-	app := s.app
+	attached := s.attached
 	stopping := s.launcherStopping
+	existing := s.launcherWindow
 	s.mu.RUnlock()
-	if app == nil || stopping {
+	if !attached || stopping {
 		return
 	}
-	if _, ok := app.Window.Get(launcherWindowName); ok {
+	if existing != nil && !existing.IsDestroyed() {
 		return
 	}
-	window := s.createLauncherWindow(app, true)
-	window.Hide()
+	window := s.createLauncherWindow(true)
+	if window != nil {
+		window.Hide()
+	}
 }
 
 func (s *Service) ShowLauncher() OpenResult {
@@ -327,13 +339,14 @@ func (s *Service) ShowLauncher() OpenResult {
 	defer s.launcherInitMu.Unlock()
 
 	s.mu.RLock()
-	app := s.app
+	attached := s.attached
 	stopping := s.launcherStopping
+	existing := s.launcherWindow
 	s.mu.RUnlock()
-	if app == nil || stopping {
+	if !attached || stopping {
 		return OpenResult{OK: false, Message: "Fancun 窗口服务尚未就绪", View: "launcher"}
 	}
-	if existing, ok := app.Window.Get(launcherWindowName); ok {
+	if existing != nil && !existing.IsDestroyed() {
 		if shouldToggleHideLauncher(existing.IsVisible(), existing.IsFocused(), s.isLauncherForeground(existing)) {
 			s.hideLauncherWindow(existing, true)
 			return OpenResult{OK: true, Message: "启动器已隐藏", View: "launcher"}
@@ -341,63 +354,78 @@ func (s *Service) ShowLauncher() OpenResult {
 		s.captureAndNoteLauncherShown(existing)
 		existing.Restore()
 		existing.SetAlwaysOnTop(false)
-		launcherwindow.ApplyPlacement(existing, primaryScreenFor(app))
-		existing.Show().Focus()
+		launcherwindow.ApplyPlacement(existing, primaryMyGoDisplay())
+		existing.Show()
+		existing.Focus()
 		s.notifyLauncherShown(existing, false)
 		return OpenResult{OK: true, Message: "启动器已打开", View: "launcher"}
 	}
 
 	s.captureAndNoteLauncherShown(nil)
-	window := s.createLauncherWindow(app, false)
+	window := s.createLauncherWindow(false)
 	if window == nil {
 		return OpenResult{OK: false, Message: "启动器窗口宿主尚未就绪", View: "launcher"}
 	}
-	launcherwindow.ApplyCollapsed(window, primaryScreenFor(app))
-	window.Show().Focus()
+	launcherwindow.ApplyCollapsed(window, primaryMyGoDisplay())
+	window.Show()
+	window.Focus()
 	s.notifyLauncherShown(window, false)
 	return OpenResult{OK: true, Message: "启动器已打开", View: "launcher"}
 }
 
-func (s *Service) createLauncherWindow(app *application.App, hidden bool) application.Window {
+func (s *Service) createLauncherWindow(hidden bool) *mygo.Window {
 	s.mu.RLock()
 	customCreate := s.launcherHost.CreateWindow
 	s.mu.RUnlock()
 	if customCreate == nil {
 		return nil
 	}
-	window := customCreate(app, launcherWindowName, hidden)
+	window := customCreate(hidden)
+	if window == nil {
+		return nil
+	}
+	s.mu.Lock()
+	s.launcherWindow = window
+	s.mu.Unlock()
 	s.bindLauncherHooks(window)
 	return window
 }
 
-func primaryScreenFor(app *application.App) *application.Screen {
-	if app == nil || app.Screen == nil {
-		return nil
+func primaryMyGoDisplay() mygo.Display {
+	if !mygo.App.IsReady() {
+		return mygo.Display{}
 	}
-	return app.Screen.GetPrimary()
+	return mygo.Screen.PrimaryDisplay()
 }
 
-func (s *Service) bindLauncherHooks(window application.Window) {
+func (s *Service) bindLauncherHooks(window *mygo.Window) {
 	if window == nil {
 		return
 	}
-	window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
+	window.OnClose(func(event *mygo.CloseEvent) {
 		if s.isLauncherStopping() {
 			return
 		}
-		event.Cancel()
+		event.PreventDefault()
 		s.hideLauncherWindow(window, true)
 	})
-	window.OnWindowEvent(events.Common.WindowDidResize, func(*application.WindowEvent) {
+	window.OnClosed(func() {
+		s.mu.Lock()
+		if s.launcherWindow == window {
+			s.launcherWindow = nil
+		}
+		s.mu.Unlock()
+	})
+	window.OnResize(func() {
 		s.noteLauncherResize()
 	})
-	window.OnWindowEvent(events.Common.WindowFocus, func(*application.WindowEvent) {
+	window.OnFocus(func() {
 		s.cancelLauncherBlurTimer()
 	})
-	window.OnWindowEvent(events.Common.WindowLostFocus, func(*application.WindowEvent) {
+	window.OnBlur(func() {
 		s.scheduleLauncherBlurCheck(window)
 	})
-	window.OnWindowEvent(events.Common.WindowHide, func(*application.WindowEvent) {
+	window.OnHide(func() {
 		s.handleLauncherHidden()
 	})
 }
@@ -431,7 +459,7 @@ func (s *Service) restoreForeground(hwnd uintptr) {
 	restoreForegroundWindowHWND(hwnd)
 }
 
-func (s *Service) isLauncherForeground(window application.Window) bool {
+func (s *Service) isLauncherForeground(window *mygo.Window) bool {
 	if window == nil {
 		return false
 	}
@@ -441,7 +469,7 @@ func (s *Service) isLauncherForeground(window application.Window) bool {
 	return isLauncherOrChildForeground(window)
 }
 
-func (s *Service) windowHWND(window application.Window) uintptr {
+func (s *Service) windowHWND(window *mygo.Window) uintptr {
 	if window == nil {
 		return 0
 	}
@@ -451,7 +479,7 @@ func (s *Service) windowHWND(window application.Window) uintptr {
 	return windowHWND(window)
 }
 
-func (s *Service) captureAndNoteLauncherShown(existing application.Window) {
+func (s *Service) captureAndNoteLauncherShown(existing *mygo.Window) {
 	launcherHWND := s.windowHWND(existing)
 	fg := s.captureForeground()
 	s.mu.Lock()
@@ -521,7 +549,7 @@ func (s *Service) shouldHideLauncherOnBlurLocked(now time.Time, visible bool, fo
 	return true, 0
 }
 
-func (s *Service) scheduleLauncherBlurCheck(window application.Window) {
+func (s *Service) scheduleLauncherBlurCheck(window *mygo.Window) {
 	if window == nil {
 		return
 	}
@@ -542,9 +570,9 @@ func (s *Service) scheduleLauncherBlurCheck(window application.Window) {
 	s.mu.Unlock()
 }
 
-func (s *Service) runLauncherBlurCheck(window application.Window, token uint64) {
-	visible := window != nil && window.IsVisible()
-	focused := window != nil && window.IsFocused()
+func (s *Service) runLauncherBlurCheck(window *mygo.Window, token uint64) {
+	visible := window != nil && !window.IsDestroyed() && window.IsVisible()
+	focused := window != nil && !window.IsDestroyed() && window.IsFocused()
 	isForeground := s.isLauncherForeground(window)
 
 	s.mu.Lock()
@@ -570,7 +598,7 @@ func (s *Service) runLauncherBlurCheck(window application.Window, token uint64) 
 	}
 }
 
-func (s *Service) hideLauncherWindow(window application.Window, restoreFocus bool) {
+func (s *Service) hideLauncherWindow(window *mygo.Window, restoreFocus bool) {
 	var prev uintptr
 	s.mu.Lock()
 	s.cancelLauncherBlurTimerLocked()
@@ -580,7 +608,7 @@ func (s *Service) hideLauncherWindow(window application.Window, restoreFocus boo
 	s.launcherPrevHWND = 0
 	s.mu.Unlock()
 
-	if window != nil {
+	if window != nil && !window.IsDestroyed() {
 		window.SetAlwaysOnTop(false)
 		window.Hide()
 	}
@@ -590,7 +618,7 @@ func (s *Service) hideLauncherWindow(window application.Window, restoreFocus boo
 	}
 }
 
-func (s *Service) notifyLauncherShown(window application.Window, reset bool) {
+func (s *Service) notifyLauncherShown(_ *mygo.Window, reset bool) {
 	s.mu.RLock()
 	onShow := s.launcherHost.OnShow
 	s.mu.RUnlock()
@@ -651,29 +679,16 @@ func (s *Service) OpenFromShell(view string) bool {
 	return s.Open(view).OK
 }
 
-func (s *Service) EnableTaskbarToggle(ctx context.Context, view string) OpenResult {
+func (s *Service) EnableTaskbarToggle(_ context.Context, view string) OpenResult {
 	view = normalizeView(view)
 	if !ordinaryTaskbarToggleAllowed(view) {
 		return OpenResult{OK: false, Message: "该窗口不使用任务栏最小化样式", View: view}
 	}
 
-	var window application.Window
-	if ctx != nil {
-		window, _ = ctx.Value(application.WindowKey).(application.Window)
-	}
-	if window == nil {
-		s.mu.RLock()
-		app := s.app
-		s.mu.RUnlock()
-		if app != nil {
-			if existing, ok := app.Window.Get("tool-" + view); ok {
-				window = existing
-			} else if existing, ok := app.Window.Get("main"); ok {
-				window = existing
-			}
-		}
-	}
-	if window == nil {
+	s.mu.RLock()
+	window := s.toolWindows["tool-"+view]
+	s.mu.RUnlock()
+	if window == nil || window.IsDestroyed() {
 		return OpenResult{OK: false, Message: "当前窗口不可用", View: view}
 	}
 	s.applyOrdinaryWindowPolicy(window)
@@ -683,10 +698,12 @@ func (s *Service) EnableTaskbarToggle(ctx context.Context, view string) OpenResu
 func (s *Service) NetworkMiniStatus() NetworkMiniStatus {
 	s.mu.RLock()
 	status := s.networkMiniStatusLocked()
-	app := s.app
+	attached := s.attached
 	config := s.networkMiniConfig
 	s.mu.RUnlock()
-	enrichNetworkMiniStatus(&status, app, config)
+	if attached {
+		enrichNetworkMiniStatus(&status, config)
+	}
 	return status
 }
 
@@ -770,13 +787,13 @@ func (s *Service) ResetNetworkMiniPlacement() NetworkMiniStatus {
 
 func (s *Service) CloseNetworkMini() OpenResult {
 	s.mu.Lock()
-	app := s.app
 	s.networkMiniConfig.Visible = false
 	s.networkMiniHidden = false
 	s.networkMiniError = ""
 	if err := s.saveNetworkMiniConfigLocked(); err != nil {
 		s.networkMiniError = err.Error()
 	}
+	window := s.toolWindows["tool-"+networkMiniView]
 	s.mu.Unlock()
 	if s.usesNativeNetworkMini() {
 		if err := s.syncNativeNetworkMini(); err != nil {
@@ -784,10 +801,8 @@ func (s *Service) CloseNetworkMini() OpenResult {
 		}
 		return OpenResult{OK: true, Message: "网速小窗已关闭", View: networkMiniView}
 	}
-	if app != nil {
-		if window, ok := app.Window.Get("tool-" + networkMiniView); ok {
-			window.Hide()
-		}
+	if window != nil && !window.IsDestroyed() {
+		window.Hide()
 	}
 	return OpenResult{OK: true, Message: "网速小窗已关闭", View: networkMiniView}
 }
@@ -797,10 +812,24 @@ func (s *Service) Stop() {
 	s.launcherStopping = true
 	s.cancelLauncherBlurTimerLocked()
 	s.launcherPrevHWND = 0
+	if s.memoryReclaimTimer != nil {
+		s.memoryReclaimTimer.Stop()
+		s.memoryReclaimTimer = nil
+	}
 	stop := s.monitorStop
 	done := s.monitorDone
 	s.monitorStop = nil
+	cleanups := make([]func(), 0, len(s.toolCleanups))
+	for k, fn := range s.toolCleanups {
+		if fn != nil {
+			cleanups = append(cleanups, fn)
+		}
+		delete(s.toolCleanups, k)
+	}
 	s.mu.Unlock()
+	for _, fn := range cleanups {
+		fn()
+	}
 	if stop != nil {
 		close(stop)
 		<-done
@@ -810,9 +839,9 @@ func (s *Service) Stop() {
 
 func (s *Service) open(view string) error {
 	s.mu.RLock()
-	app := s.app
+	attached := s.attached
 	s.mu.RUnlock()
-	if app == nil {
+	if !attached {
 		return errors.New("Fancun 工具窗口服务尚未就绪")
 	}
 	if view == networkMiniView && s.usesNativeNetworkMini() {
@@ -822,19 +851,23 @@ func (s *Service) open(view string) error {
 	s.clearLauncherPrevHWND()
 
 	name := "tool-" + view
-	if existing, ok := app.Window.Get(name); ok {
-		s.mu.RLock()
-		refresh := s.toolRefreshers[name]
-		s.mu.RUnlock()
+	s.mu.RLock()
+	existing := s.toolWindows[name]
+	refresh := s.toolRefreshers[name]
+	s.mu.RUnlock()
+	if existing != nil && !existing.IsDestroyed() {
 		if refresh != nil {
 			go refresh()
 		}
 		if view == networkMiniView {
-			s.applyNetworkMiniPlacement(existing, app)
-			existing.SetAlwaysOnTop(true).Show()
+			s.applyNetworkMiniPlacement(existing)
+			existing.SetAlwaysOnTop(true)
+			existing.Show()
 			s.markNetworkMiniVisible()
 		} else {
-			existing.Show().Focus()
+			existing.Restore()
+			existing.Show()
+			existing.Focus()
 			s.applyOrdinaryWindowPolicy(existing)
 		}
 		return nil
@@ -846,15 +879,18 @@ func (s *Service) open(view string) error {
 	if factory == nil {
 		return errors.New("Fancun 原生窗口工厂尚未就绪")
 	}
-	content, refresh, ok := factory(view)
+	content, bindWindow, refresh, cleanup, ok := factory(view)
 	if !ok || content == nil {
 		return fmt.Errorf("未注册原生窗口视图：%s", view)
 	}
 
 	width, height := toolSize(view)
 	config := s.networkMiniConfigSnapshot()
-	placementScreen := screenForNetworkMini(app, config)
+	placementScreen := screenForNetworkMini(config)
 	if view == networkMiniView && placementScreen == nil {
+		if cleanup != nil {
+			cleanup()
+		}
 		return errors.New("网速小窗屏幕信息尚未就绪")
 	}
 	position, x, y, screen := toolPlacement(view, width, height, placementScreen, config.Anchor)
@@ -862,69 +898,87 @@ func (s *Service) open(view string) error {
 		frame := networkMiniFrame(screen, config.Anchor, width, height)
 		width = frame.Width
 		height = frame.Height
-		x = frame.X
-		y = frame.Y
+		absX, absY := networkMiniAbsolutePosition(screen, frame)
+		x = absX
+		y = absY
 	}
-	bgType := application.BackgroundTypeSolid
-	background := application.NewRGB(248, 250, 252)
+
+	opts := mygo.WindowOptions{
+		Title:         toolTitle(view),
+		Content:       content,
+		Width:         width,
+		Height:        height,
+		MinWidth:      minWidth(view),
+		MinHeight:     minHeight(view),
+		AlwaysOnTop:   alwaysOnTop(view),
+		Frameless:     frameless(view),
+		DisableResize: disableResize(view),
+		SkipTaskbar:   hiddenOnTaskbar(view),
+	}
 	if view == networkMiniView {
-		bgType = application.BackgroundTypeTransparent
-		background = application.NewRGBA(0, 0, 0, 0)
+		opts.Transparent = true
+		opts.DisableShadow = true
+		if position == placementXY {
+			opts.Position = &mygo.Point{X: x, Y: y}
+		}
 	}
-	window := app.Window.NewFluidUIWindow(application.FluidUIWindowOptions{
-		Name:             name,
-		Title:            toolTitle(view),
-		Content:          content,
-		Width:            width,
-		Height:           height,
-		MinWidth:         minWidth(view),
-		MinHeight:        minHeight(view),
-		MaxWidth:         maxWidth(view),
-		MaxHeight:        maxHeight(view),
-		AlwaysOnTop:      alwaysOnTop(view),
-		Frameless:        frameless(view),
-		DisableResize:    disableResize(view),
-		BackgroundType:   bgType,
-		BackgroundColour: background,
-		InitialPosition:  position,
-		X:                x,
-		Y:                y,
-		Screen:           screen,
-		Windows: application.WindowsWindow{
-			Theme:                             application.Light,
-			DisableIcon:                       disableIcon(view),
-			DisableFramelessWindowDecorations: frameless(view),
-			HiddenOnTaskbar:                   hiddenOnTaskbar(view),
-		},
-	})
+
+	window := mygo.NewWindow(opts)
+	if window == nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return errors.New("创建工具窗口失败")
+	}
+	if bindWindow != nil {
+		bindWindow(window)
+	}
+	if icon := s.windowIconSnapshot(); len(icon) > 0 && !disableIcon(view) {
+		_ = window.SetIcon(icon)
+	}
+
 	s.mu.Lock()
 	if s.toolWindows == nil {
-		s.toolWindows = make(map[string]application.Window)
+		s.toolWindows = make(map[string]*mygo.Window)
+	}
+	if s.toolRefreshers == nil {
+		s.toolRefreshers = make(map[string]func())
+	}
+	if s.toolCleanups == nil {
+		s.toolCleanups = make(map[string]func())
 	}
 	s.toolWindows[name] = window
 	if refresh != nil {
-		if s.toolRefreshers == nil {
-			s.toolRefreshers = make(map[string]func())
-		}
 		s.toolRefreshers[name] = refresh
+	}
+	if cleanup != nil {
+		s.toolCleanups[name] = cleanup
 	}
 	s.mu.Unlock()
 
-	window.RegisterHook(events.Common.WindowClosing, func(*application.WindowEvent) {
+	window.OnClosed(func() {
+		var fn func()
 		s.mu.Lock()
 		if s.toolWindows[name] == window {
 			delete(s.toolWindows, name)
 			delete(s.toolRefreshers, name)
+			fn = s.toolCleanups[name]
+			delete(s.toolCleanups, name)
 		}
 		s.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
 		s.scheduleMemoryReclaim(700 * time.Millisecond)
 	})
 
 	if view == networkMiniView {
-		s.applyNetworkMiniPlacement(window, app)
+		s.applyNetworkMiniPlacement(window)
 		s.markNetworkMiniVisible()
 	} else {
-		window.Show().Focus()
+		window.Center()
+		window.Show()
+		window.Focus()
 		s.applyOrdinaryWindowPolicy(window)
 	}
 	return nil
@@ -1000,13 +1054,13 @@ func ordinaryTaskbarToggleAllowed(view string) bool {
 	return view != "" && view != networkMiniView
 }
 
-func (s *Service) applyOrdinaryWindowPolicy(window application.Window) {
+func (s *Service) applyOrdinaryWindowPolicy(window *mygo.Window) {
 	icon := s.windowIconSnapshot()
 	applyOrdinaryWindowPolicyNow(window, icon)
 	s.refreshOrdinaryWindowPolicy(window, icon)
 }
 
-func applyOrdinaryWindowPolicyNow(window application.Window, icon []byte) {
+func applyOrdinaryWindowPolicyNow(window *mygo.Window, icon []byte) {
 	if !isOrdinaryWindowAlive(window) {
 		return
 	}
@@ -1023,7 +1077,7 @@ func (s *Service) windowIconSnapshot() []byte {
 	return append([]byte(nil), s.windowIcon...)
 }
 
-func (s *Service) refreshOrdinaryWindowPolicy(window application.Window, icon []byte) {
+func (s *Service) refreshOrdinaryWindowPolicy(window *mygo.Window, icon []byte) {
 	if window == nil {
 		return
 	}
@@ -1056,16 +1110,16 @@ func ordinaryWindowPolicyRetryDelays() []time.Duration {
 	return []time.Duration{80 * time.Millisecond, 300 * time.Millisecond, 900 * time.Millisecond}
 }
 
-func toolPlacement(view string, width int, height int, screen *application.Screen, anchor string) (application.WindowStartPosition, int, int, *application.Screen) {
+func toolPlacement(view string, width int, height int, screen *screenInfo, anchor string) (windowPlacementKind, int, int, *screenInfo) {
 	if view != networkMiniView || screen == nil {
-		return application.WindowCentered, 0, 0, nil
+		return placementCentered, 0, 0, nil
 	}
 	if normalizeNetworkMiniAnchor(anchor) == "taskbar-left" {
 		frame := networkMiniTaskbarFrame(screen, width, height)
-		return application.WindowXY, frame.X, frame.Y, screen
+		return placementXY, frame.X, frame.Y, screen
 	}
 	x, y := networkMiniAnchorPosition(anchor, screen.WorkArea.Width, screen.WorkArea.Height, width, height)
-	return application.WindowXY, x, y, screen
+	return placementXY, x, y, screen
 }
 
 func networkMiniAnchorPosition(anchor string, workWidth int, workHeight int, width int, height int) (int, int) {
@@ -1096,7 +1150,7 @@ type networkMiniWindowFrame struct {
 	Height int
 }
 
-func networkMiniFrame(screen *application.Screen, anchor string, width int, height int) networkMiniWindowFrame {
+func networkMiniFrame(screen *screenInfo, anchor string, width int, height int) networkMiniWindowFrame {
 	if normalizeNetworkMiniAnchor(anchor) == "taskbar-left" {
 		return networkMiniTaskbarFrame(screen, width, height)
 	}
@@ -1104,7 +1158,7 @@ func networkMiniFrame(screen *application.Screen, anchor string, width int, heig
 	return networkMiniWindowFrame{X: x, Y: y, Width: width, Height: height}
 }
 
-func networkMiniTaskbarFrame(screen *application.Screen, width int, fallbackHeight int) networkMiniWindowFrame {
+func networkMiniTaskbarFrame(screen *screenInfo, width int, fallbackHeight int) networkMiniWindowFrame {
 	bounds := usableScreenBounds(screen)
 	work := usableWorkArea(screen, bounds)
 	taskbar := inferNetworkMiniTaskbarRect(bounds, work, fallbackHeight)
@@ -1139,9 +1193,9 @@ func networkMiniTaskbarFrame(screen *application.Screen, width int, fallbackHeig
 	}
 }
 
-func usableScreenBounds(screen *application.Screen) application.Rect {
+func usableScreenBounds(screen *screenInfo) mygo.Rectangle {
 	if screen == nil {
-		return application.Rect{Width: networkMiniWidth + networkMiniMargin*2, Height: networkMiniHeight + networkMiniMargin*2}
+		return mygo.Rectangle{Width: networkMiniWidth + networkMiniMargin*2, Height: networkMiniHeight + networkMiniMargin*2}
 	}
 	if screen.Bounds.Width > 0 && screen.Bounds.Height > 0 {
 		return screen.Bounds
@@ -1150,22 +1204,19 @@ func usableScreenBounds(screen *application.Screen) application.Rect {
 		return screen.PhysicalBounds
 	}
 	if screen.WorkArea.Width > 0 && screen.WorkArea.Height > 0 {
-		return application.Rect{X: screen.WorkArea.X, Y: screen.WorkArea.Y, Width: screen.WorkArea.Width, Height: screen.WorkArea.Height + networkMiniHeight}
+		return mygo.Rectangle{X: screen.WorkArea.X, Y: screen.WorkArea.Y, Width: screen.WorkArea.Width, Height: screen.WorkArea.Height + networkMiniHeight}
 	}
-	if screen.Size.Width > 0 && screen.Size.Height > 0 {
-		return application.Rect{Width: screen.Size.Width, Height: screen.Size.Height}
-	}
-	return application.Rect{Width: networkMiniWidth + networkMiniMargin*2, Height: networkMiniHeight + networkMiniMargin*2}
+	return mygo.Rectangle{Width: networkMiniWidth + networkMiniMargin*2, Height: networkMiniHeight + networkMiniMargin*2}
 }
 
-func usableWorkArea(screen *application.Screen, bounds application.Rect) application.Rect {
+func usableWorkArea(screen *screenInfo, bounds mygo.Rectangle) mygo.Rectangle {
 	if screen != nil && screen.WorkArea.Width > 0 && screen.WorkArea.Height > 0 {
 		return screen.WorkArea
 	}
 	return bounds
 }
 
-func inferNetworkMiniTaskbarRect(bounds application.Rect, work application.Rect, fallbackHeight int) application.Rect {
+func inferNetworkMiniTaskbarRect(bounds mygo.Rectangle, work mygo.Rectangle, fallbackHeight int) mygo.Rectangle {
 	topBand := maxInt(0, work.Y-bounds.Y)
 	bottomBand := maxInt(0, rectBottom(bounds)-rectBottom(work))
 	leftBand := maxInt(0, work.X-bounds.X)
@@ -1173,25 +1224,25 @@ func inferNetworkMiniTaskbarRect(bounds application.Rect, work application.Rect,
 	largest := maxInt(maxInt(topBand, bottomBand), maxInt(leftBand, rightBand))
 	if largest <= 0 {
 		height := minInt(maxInt(fallbackHeight, 1), maxInt(bounds.Height, 1))
-		return application.Rect{X: bounds.X, Y: rectBottom(bounds) - height, Width: bounds.Width, Height: height}
+		return mygo.Rectangle{X: bounds.X, Y: rectBottom(bounds) - height, Width: bounds.Width, Height: height}
 	}
 	switch largest {
 	case bottomBand:
-		return application.Rect{X: bounds.X, Y: rectBottom(work), Width: bounds.Width, Height: bottomBand}
+		return mygo.Rectangle{X: bounds.X, Y: rectBottom(work), Width: bounds.Width, Height: bottomBand}
 	case topBand:
-		return application.Rect{X: bounds.X, Y: bounds.Y, Width: bounds.Width, Height: topBand}
+		return mygo.Rectangle{X: bounds.X, Y: bounds.Y, Width: bounds.Width, Height: topBand}
 	case leftBand:
-		return application.Rect{X: bounds.X, Y: bounds.Y, Width: leftBand, Height: bounds.Height}
+		return mygo.Rectangle{X: bounds.X, Y: bounds.Y, Width: leftBand, Height: bounds.Height}
 	default:
-		return application.Rect{X: rectRight(work), Y: bounds.Y, Width: rightBand, Height: bounds.Height}
+		return mygo.Rectangle{X: rectRight(work), Y: bounds.Y, Width: rightBand, Height: bounds.Height}
 	}
 }
 
-func rectRight(rect application.Rect) int {
+func rectRight(rect mygo.Rectangle) int {
 	return rect.X + rect.Width
 }
 
-func rectBottom(rect application.Rect) int {
+func rectBottom(rect mygo.Rectangle) int {
 	return rect.Y + rect.Height
 }
 
@@ -1351,13 +1402,13 @@ func (s *Service) runNetworkMiniMonitor(stop <-chan struct{}) {
 
 func (s *Service) tickNetworkMiniAutoHide() {
 	s.mu.RLock()
-	app := s.app
+	attached := s.attached
 	config := s.networkMiniConfig
 	detector := s.fullscreenDetector
 	capturePaused := s.captureFocusPaused
 	s.mu.RUnlock()
 
-	if app == nil {
+	if !attached {
 		return
 	}
 	nativeMode := s.usesNativeNetworkMini()
@@ -1374,7 +1425,7 @@ func (s *Service) tickNetworkMiniAutoHide() {
 			}
 			return
 		}
-		if window, ok := app.Window.Get("tool-" + networkMiniView); !ok || !window.IsVisible() {
+		if window, ok := s.networkMiniWindow(); !ok || !window.IsVisible() {
 			s.mu.Lock()
 			s.networkMiniHidden = false
 			s.mu.Unlock()
@@ -1406,7 +1457,7 @@ func (s *Service) tickNetworkMiniAutoHide() {
 		return
 	}
 
-	window, ok := app.Window.Get("tool-" + networkMiniView)
+	window, ok := s.networkMiniWindow()
 	if !ok {
 		s.mu.Lock()
 		s.networkMiniHidden = false
@@ -1425,15 +1476,16 @@ func (s *Service) tickNetworkMiniAutoHide() {
 		s.mu.Unlock()
 		return
 	case networkMiniCaptureShow:
-		s.applyNetworkMiniPlacement(window, app)
-		window.SetAlwaysOnTop(true).Show()
+		s.applyNetworkMiniPlacement(window)
+		window.SetAlwaysOnTop(true)
+		window.Show()
 		s.mu.Lock()
 		s.networkMiniHidden = false
 		s.mu.Unlock()
 		return
 	}
 	if window.IsVisible() {
-		s.refreshVisibleNetworkMini(window, app)
+		s.refreshVisibleNetworkMini(window)
 	}
 }
 
@@ -1467,19 +1519,20 @@ func (s *Service) networkMiniCaptureAction(fullscreen bool, autoHideEnabled bool
 
 func (s *Service) restoreAutoHiddenNetworkMini() {
 	s.mu.RLock()
-	app := s.app
+	attached := s.attached
 	wasAutoHidden := s.networkMiniHidden
 	s.mu.RUnlock()
-	if app == nil || !wasAutoHidden || s.captureFocusSuspended() {
+	if !attached || !wasAutoHidden || s.captureFocusSuspended() {
 		return
 	}
 	if s.usesNativeNetworkMini() {
 		_ = s.syncNativeNetworkMini()
 		return
 	}
-	if window, ok := app.Window.Get("tool-" + networkMiniView); ok {
-		s.applyNetworkMiniPlacement(window, app)
-		window.SetAlwaysOnTop(true).Show()
+	if window, ok := s.networkMiniWindow(); ok {
+		s.applyNetworkMiniPlacement(window)
+		window.SetAlwaysOnTop(true)
+		window.Show()
 	}
 	s.mu.Lock()
 	s.networkMiniHidden = false
@@ -1488,26 +1541,26 @@ func (s *Service) restoreAutoHiddenNetworkMini() {
 
 func (s *Service) applyNetworkMiniPlacementToExisting() {
 	s.mu.RLock()
-	app := s.app
+	attached := s.attached
 	s.mu.RUnlock()
-	if app == nil {
+	if !attached {
 		return
 	}
 	if s.usesNativeNetworkMini() {
 		_ = s.syncNativeNetworkMini()
 		return
 	}
-	if window, ok := app.Window.Get("tool-" + networkMiniView); ok {
-		s.applyNetworkMiniPlacement(window, app)
+	if window, ok := s.networkMiniWindow(); ok {
+		s.applyNetworkMiniPlacement(window)
 	}
 }
 
-func (s *Service) applyNetworkMiniPlacement(window application.Window, app *application.App) {
-	if window == nil || app == nil {
+func (s *Service) applyNetworkMiniPlacement(window *mygo.Window) {
+	if window == nil || window.IsDestroyed() {
 		return
 	}
 	config := s.networkMiniConfigSnapshot()
-	screen := screenForNetworkMini(app, config)
+	screen := screenForNetworkMini(config)
 	if screen == nil {
 		return
 	}
@@ -1516,16 +1569,16 @@ func (s *Service) applyNetworkMiniPlacement(window application.Window, app *appl
 	x, y := networkMiniAbsolutePosition(screen, frame)
 	window.SetPosition(x, y)
 	applyNetworkMiniTaskbarOwner(window)
-	s.markNetworkMiniLayoutRefreshed(app)
+	s.markNetworkMiniLayoutRefreshed()
 	s.markNetworkMiniLayerRefreshed()
 }
 
-func (s *Service) refreshVisibleNetworkMini(window application.Window, app *application.App) {
+func (s *Service) refreshVisibleNetworkMini(window *mygo.Window) {
 	if s.captureFocusSuspended() {
 		return
 	}
-	if s.shouldReapplyNetworkMiniPlacement(app) {
-		s.applyNetworkMiniPlacement(window, app)
+	if s.shouldReapplyNetworkMiniPlacement() {
+		s.applyNetworkMiniPlacement(window)
 		return
 	}
 	if s.shouldRefreshNetworkMiniLayerNow(networkMiniTaskbarForegroundActive()) {
@@ -1537,10 +1590,7 @@ func (s *Service) refreshNetworkMiniTaskbarLayerNow() {
 	if s.captureFocusSuspended() {
 		return
 	}
-	s.mu.RLock()
-	app := s.app
-	s.mu.RUnlock()
-	window, ok := networkMiniWindow(app)
+	window, ok := s.networkMiniWindow()
 	if !ok || !window.IsVisible() {
 		return
 	}
@@ -1548,18 +1598,22 @@ func (s *Service) refreshNetworkMiniTaskbarLayerNow() {
 	s.markNetworkMiniLayerRefreshed()
 }
 
-func networkMiniWindow(app *application.App) (application.Window, bool) {
-	if app == nil {
+func (s *Service) networkMiniWindow() (*mygo.Window, bool) {
+	s.mu.RLock()
+	window := s.toolWindows["tool-"+networkMiniView]
+	s.mu.RUnlock()
+	if window == nil || window.IsDestroyed() {
 		return nil, false
 	}
-	return app.Window.Get("tool-" + networkMiniView)
+	return window, true
 }
 
-func (s *Service) shouldReapplyNetworkMiniPlacement(app *application.App) bool {
-	if app == nil || app.Screen == nil {
+func (s *Service) shouldReapplyNetworkMiniPlacement() bool {
+	screens, primary := currentScreens()
+	if len(screens) == 0 && primary == nil {
 		return false
 	}
-	return s.shouldReapplyNetworkMiniPlacementForLayout(networkMiniScreenLayoutSignature(app.Screen.GetAll(), app.Screen.GetPrimary()))
+	return s.shouldReapplyNetworkMiniPlacementForLayout(networkMiniScreenLayoutSignature(screens, primary))
 }
 
 func (s *Service) shouldReapplyNetworkMiniPlacementForLayout(layout string) bool {
@@ -1572,11 +1626,9 @@ func (s *Service) shouldReapplyNetworkMiniPlacementForLayout(layout string) bool
 	return previous != "" && previous != layout
 }
 
-func (s *Service) markNetworkMiniLayoutRefreshed(app *application.App) {
-	if app == nil || app.Screen == nil {
-		return
-	}
-	layout := networkMiniScreenLayoutSignature(app.Screen.GetAll(), app.Screen.GetPrimary())
+func (s *Service) markNetworkMiniLayoutRefreshed() {
+	screens, primary := currentScreens()
+	layout := networkMiniScreenLayoutSignature(screens, primary)
 	if layout == "" {
 		return
 	}
@@ -1638,13 +1690,13 @@ func (s *Service) restoreVisibleNetworkMiniAfterStartup() {
 	}()
 }
 
-func networkMiniAbsolutePosition(screen *application.Screen, frame networkMiniWindowFrame) (int, int) {
+func networkMiniAbsolutePosition(screen *screenInfo, frame networkMiniWindowFrame) (int, int) {
 	bounds := usableScreenBounds(screen)
 	work := usableWorkArea(screen, bounds)
 	return work.X + frame.X, work.Y + frame.Y
 }
 
-func networkMiniScreenLayoutSignature(screens []*application.Screen, primary *application.Screen) string {
+func networkMiniScreenLayoutSignature(screens []*screenInfo, primary *screenInfo) string {
 	if len(screens) == 0 && primary == nil {
 		return ""
 	}
@@ -1690,12 +1742,61 @@ func (s *Service) markNetworkMiniVisible() {
 	}
 }
 
-func screenForNetworkMini(app *application.App, config networkMiniConfig) *application.Screen {
-	if app == nil || app.Screen == nil {
+func currentScreens() ([]*screenInfo, *screenInfo) {
+	if !mygo.App.IsReady() {
+		return nil, nil
+	}
+	displays := mygo.Screen.Displays()
+	if len(displays) == 0 {
+		return nil, nil
+	}
+	screens := make([]*screenInfo, 0, len(displays))
+	var primary *screenInfo
+	for _, d := range displays {
+		info := screenInfoFromDisplay(d)
+		screens = append(screens, info)
+		if info.IsPrimary && primary == nil {
+			primary = info
+		}
+	}
+	if primary == nil && len(screens) > 0 {
+		primary = screens[0]
+	}
+	return screens, primary
+}
+
+func screenInfoFromDisplay(d mygo.Display) *screenInfo {
+	scale := d.ScaleFactor
+	if scale <= 0 {
+		scale = 1
+	}
+	scaleRect := func(r mygo.Rectangle) mygo.Rectangle {
+		return mygo.Rectangle{
+			X:      int(math.Round(float64(r.X) * scale)),
+			Y:      int(math.Round(float64(r.Y) * scale)),
+			Width:  int(math.Round(float64(r.Width) * scale)),
+			Height: int(math.Round(float64(r.Height) * scale)),
+		}
+	}
+	return &screenInfo{
+		ID:               strconv.FormatInt(d.ID, 10),
+		Name:             d.Label,
+		IsPrimary:        d.Primary,
+		Bounds:           d.Bounds,
+		WorkArea:         d.WorkArea,
+		PhysicalBounds:   scaleRect(d.Bounds),
+		PhysicalWorkArea: scaleRect(d.WorkArea),
+		ScaleFactor:      scale,
+	}
+}
+
+func screenForNetworkMini(config networkMiniConfig) *screenInfo {
+	screens, primary := currentScreens()
+	if len(screens) == 0 && primary == nil {
 		return nil
 	}
 	cursor, cursorOK := networkMiniCursorPoint()
-	return selectNetworkMiniScreen(config, app.Screen.GetAll(), app.Screen.GetPrimary(), cursor, cursorOK)
+	return selectNetworkMiniScreen(config, screens, primary, cursor, cursorOK)
 }
 
 func defaultNetworkMiniConfigPath() string {
@@ -1727,7 +1828,7 @@ func normalizeNetworkMiniScreenMode(mode string) string {
 	}
 }
 
-func selectNetworkMiniScreen(config networkMiniConfig, screens []*application.Screen, primary *application.Screen, cursor application.Point, cursorOK bool) *application.Screen {
+func selectNetworkMiniScreen(config networkMiniConfig, screens []*screenInfo, primary *screenInfo, cursor mygo.Point, cursorOK bool) *screenInfo {
 	mode := normalizeNetworkMiniScreenMode(config.ScreenMode)
 	if mode == "" {
 		mode = "cursor"
@@ -1751,7 +1852,7 @@ func selectNetworkMiniScreen(config networkMiniConfig, screens []*application.Sc
 	return nil
 }
 
-func screenByID(screens []*application.Screen, id string) *application.Screen {
+func screenByID(screens []*screenInfo, id string) *screenInfo {
 	if id == "" {
 		return nil
 	}
@@ -1763,8 +1864,8 @@ func screenByID(screens []*application.Screen, id string) *application.Screen {
 	return nil
 }
 
-func screenNearestPhysicalPoint(screens []*application.Screen, point application.Point) *application.Screen {
-	var nearest *application.Screen
+func screenNearestPhysicalPoint(screens []*screenInfo, point mygo.Point) *screenInfo {
+	var nearest *screenInfo
 	bestDistance := 0
 	for _, screen := range screens {
 		if screen == nil {
@@ -1786,7 +1887,7 @@ func screenNearestPhysicalPoint(screens []*application.Screen, point application
 	return nearest
 }
 
-func pointDistanceToRectSquared(point application.Point, rect application.Rect) int {
+func pointDistanceToRectSquared(point mygo.Point, rect mygo.Rectangle) int {
 	if rect.Width <= 0 || rect.Height <= 0 {
 		return 1<<31 - 1
 	}
@@ -1808,12 +1909,14 @@ func pointDistanceToRectSquared(point application.Point, rect application.Rect) 
 	return dx*dx + dy*dy
 }
 
-func enrichNetworkMiniStatus(status *NetworkMiniStatus, app *application.App, config networkMiniConfig) {
-	if status == nil || app == nil || app.Screen == nil {
+func enrichNetworkMiniStatus(status *NetworkMiniStatus, config networkMiniConfig) {
+	if status == nil {
 		return
 	}
-	screens := app.Screen.GetAll()
-	primary := app.Screen.GetPrimary()
+	screens, primary := currentScreens()
+	if len(screens) == 0 && primary == nil {
+		return
+	}
 	cursor, cursorOK := networkMiniCursorPoint()
 	selected := selectNetworkMiniScreen(config, screens, primary, cursor, cursorOK)
 	status.ScreenCount = len(screens)
@@ -1831,7 +1934,7 @@ func enrichNetworkMiniStatus(status *NetworkMiniStatus, app *application.App, co
 	}
 }
 
-func networkMiniScreenStatus(screen *application.Screen) NetworkMiniScreenStatus {
+func networkMiniScreenStatus(screen *screenInfo) NetworkMiniScreenStatus {
 	return NetworkMiniScreenStatus{
 		ID:         screen.ID,
 		Name:       networkMiniScreenName(screen),
@@ -1847,7 +1950,7 @@ func networkMiniScreenStatus(screen *application.Screen) NetworkMiniScreenStatus
 	}
 }
 
-func networkMiniScreenName(screen *application.Screen) string {
+func networkMiniScreenName(screen *screenInfo) string {
 	if screen == nil {
 		return ""
 	}
@@ -1863,7 +1966,7 @@ func networkMiniScreenName(screen *application.Screen) string {
 	return "屏幕"
 }
 
-func networkMiniScreenLabel(mode string, screen *application.Screen) string {
+func networkMiniScreenLabel(mode string, screen *screenInfo) string {
 	name := networkMiniScreenName(screen)
 	switch normalizeNetworkMiniScreenMode(mode) {
 	case "primary":

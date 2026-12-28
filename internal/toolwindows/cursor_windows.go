@@ -3,11 +3,15 @@
 package toolwindows
 
 import (
-	"github.com/wailsapp/wails/v3/pkg/application"
-	"github.com/wailsapp/wails/v3/pkg/w32"
+	"unsafe"
+
+	"github.com/egoist/mygo"
 )
 
-func networkMiniCursorPoint() (application.Point, bool) {
-	x, y, ok := w32.GetCursorPos()
-	return application.Point{X: x, Y: y}, ok
+var procGetCursorPosToolWindows = user32ToolWindows.NewProc("GetCursorPos")
+
+func networkMiniCursorPoint() (mygo.Point, bool) {
+	var pt networkMiniTaskbarWatchPoint
+	ret, _, _ := procGetCursorPosToolWindows.Call(uintptr(unsafe.Pointer(&pt)))
+	return mygo.Point{X: int(pt.X), Y: int(pt.Y)}, ret != 0
 }

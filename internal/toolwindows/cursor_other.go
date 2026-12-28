@@ -2,8 +2,8 @@
 
 package toolwindows
 
-import "github.com/wailsapp/wails/v3/pkg/application"
+import "github.com/egoist/mygo"
 
-func networkMiniCursorPoint() (application.Point, bool) {
-	return application.Point{}, false
+func networkMiniCursorPoint() (mygo.Point, bool) {
+	return mygo.Point{}, false
 }

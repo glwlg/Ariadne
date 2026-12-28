@@ -3,13 +3,13 @@ package launcherwindow
 import (
 	"testing"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/egoist/mygo"
 )
 
 func TestReservedRelativePositionUsesExpandedLauncherHeight(t *testing.T) {
-	screen := &application.Screen{WorkArea: application.Rect{Width: 1920, Height: 1040}}
+	display := mygo.Display{WorkArea: mygo.Rectangle{Width: 1920, Height: 1040}}
 
-	x, y, ok := ReservedRelativePosition(screen)
+	x, y, ok := ReservedRelativePosition(display)
 
 	if !ok {
 		t.Fatal("expected reserved launcher position")
@@ -19,10 +19,23 @@ func TestReservedRelativePositionUsesExpandedLauncherHeight(t *testing.T) {
 	}
 }
 
-func TestReservedRelativePositionClampsSmallScreens(t *testing.T) {
-	screen := &application.Screen{WorkArea: application.Rect{Width: 700, Height: 400}}
+func TestReservedPositionOffsetsByWorkAreaOrigin(t *testing.T) {
+	display := mygo.Display{WorkArea: mygo.Rectangle{X: 1920, Y: 40, Width: 1920, Height: 1040}}
 
-	x, y, ok := ReservedRelativePosition(screen)
+	x, y, ok := ReservedPosition(display)
+
+	if !ok {
+		t.Fatal("expected reserved absolute position")
+	}
+	if x != 2340 || y != 240 {
+		t.Fatalf("unexpected absolute reserved position: %d,%d", x, y)
+	}
+}
+
+func TestReservedRelativePositionClampsSmallScreens(t *testing.T) {
+	display := mygo.Display{WorkArea: mygo.Rectangle{Width: 700, Height: 400}}
+
+	x, y, ok := ReservedRelativePosition(display)
 
 	if !ok {
 		t.Fatal("expected reserved launcher position")

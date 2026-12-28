@@ -2,49 +2,50 @@
 
 package toolwindows
 
-import (
-	"github.com/wailsapp/wails/v3/pkg/application"
-	"github.com/wailsapp/wails/v3/pkg/w32"
-)
+import "github.com/egoist/mygo"
 
 var (
-	procIsChildToolWindows     = user32ToolWindows.NewProc("IsChild")
-	procGetAncestorToolWindows = user32ToolWindows.NewProc("GetAncestor")
+	procIsChildToolWindows             = user32ToolWindows.NewProc("IsChild")
+	procGetAncestorToolWindows         = user32ToolWindows.NewProc("GetAncestor")
+	procGetForegroundWindowToolWindows = user32ToolWindows.NewProc("GetForegroundWindow")
+	procIsWindowToolWindows            = user32ToolWindows.NewProc("IsWindow")
+	procSetForegroundWindowToolWindows = user32ToolWindows.NewProc("SetForegroundWindow")
 )
 
 const gaRootOwner = 3
 
-func windowHWND(window application.Window) uintptr {
-	if window == nil {
+func windowHWND(window *mygo.Window) uintptr {
+	if window == nil || window.IsDestroyed() {
 		return 0
 	}
-	native := window.NativeWindow()
-	if native == nil {
-		return 0
-	}
-	return uintptr(w32.HWND(native))
+	return window.NativeHandle()
 }
 
 func captureForegroundWindowHWND() uintptr {
-	return uintptr(w32.GetForegroundWindow())
+	hwnd, _, _ := procGetForegroundWindowToolWindows.Call()
+	return hwnd
 }
 
 func isValidWindowHWND(hwnd uintptr) bool {
-	return hwnd != 0 && w32.IsWindow(w32.HWND(hwnd))
+	if hwnd == 0 {
+		return false
+	}
+	ret, _, _ := procIsWindowToolWindows.Call(hwnd)
+	return ret != 0
 }
 
 func restoreForegroundWindowHWND(hwnd uintptr) {
 	if isValidWindowHWND(hwnd) {
-		w32.SetForegroundWindow(w32.HWND(hwnd))
+		procSetForegroundWindowToolWindows.Call(hwnd)
 	}
 }
 
-func isLauncherOrChildForeground(window application.Window) bool {
+func isLauncherOrChildForeground(window *mygo.Window) bool {
 	hwnd := windowHWND(window)
 	if hwnd == 0 {
 		return false
 	}
-	fg := uintptr(w32.GetForegroundWindow())
+	fg := captureForegroundWindowHWND()
 	if fg == 0 {
 		return false
 	}

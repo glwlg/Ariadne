@@ -31,7 +31,7 @@ import (
 	"fancun/internal/pinnedimage"
 	"fancun/internal/qrscan"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/egoist/mygo"
 )
 
 type CaptureSink interface {
@@ -163,7 +163,7 @@ var mobilePhonePattern = regexp.MustCompile(`1[3-9]\d{9}`)
 
 type Service struct {
 	mu       sync.RWMutex
-	app      *application.App
+	attached bool
 	captures CaptureSink
 	pins     PinService
 	ocr      OCRProvider
@@ -204,10 +204,10 @@ func (s *Service) SetFocusSuspension(suspend func(bool)) {
 	s.suspend = suspend
 }
 
-func (s *Service) Attach(app *application.App) {
+func (s *Service) Attach() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.app = app
+	s.attached = true
 }
 
 func (s *Service) ApplyScreenshotPolicy(policy ScreenshotPolicy) {
@@ -231,9 +231,9 @@ func (s *Service) Open() OpenResult {
 	s.suspendFocus(true)
 	defer s.suspendFocus(false)
 	s.mu.RLock()
-	app := s.app
+	attached := s.attached
 	s.mu.RUnlock()
-	if app == nil {
+	if !attached {
 		return OpenResult{OK: false, Message: "截图覆盖层服务尚未就绪"}
 	}
 	if !s.tryBeginOpen() {
@@ -246,7 +246,7 @@ func (s *Service) Open() OpenResult {
 		return OpenResult{OK: false, Message: "虚拟屏幕尺寸无效"}
 	}
 
-	sessions, err := s.overlaySessionsForCapturedDisplays(app, displayNativeBounds(bounds, capturehistory.MonitorBounds()), false)
+	sessions, err := s.overlaySessionsForCapturedDisplays(displayNativeBounds(bounds, capturehistory.MonitorBounds()), false)
 	if err != nil {
 		return OpenResult{OK: false, Message: err.Error()}
 	}
@@ -262,7 +262,7 @@ func (s *Service) Open() OpenResult {
 	s.mu.Unlock()
 
 	for _, session := range sessions {
-		if err := s.openOverlayWindow(app, session.Session); err != nil {
+		if err := s.openOverlayWindow(session.Session); err != nil {
 			s.finishSession(session.ID)
 			return OpenResult{OK: false, Message: err.Error()}
 		}
@@ -1112,10 +1112,10 @@ func (s *Service) openPinnedSelection(captureID string, selection image.Rectangl
 	physX, physY := selection.Min.X, selection.Min.Y
 	dipX, dipY := physX, physY
 	s.mu.RLock()
-	app := s.app
+	attached := s.attached
 	s.mu.RUnlock()
-	if app != nil {
-		point := displayPointForNative(app, application.Point{X: physX, Y: physY})
+	if attached {
+		point := displayPointForNative(mygo.Point{X: physX, Y: physY})
 		dipX, dipY = point.X, point.Y
 	}
 	if physical, ok := s.pins.(PhysicalPositionedPinService); ok {
@@ -1629,32 +1629,18 @@ func (s *Service) finishSession(id string) {
 		delete(s.sessions, id)
 		s.deleteRedactionCacheForSessionLocked(id)
 	}
-	app := s.app
 	s.mu.Unlock()
-	if app != nil {
-		for _, name := range toClose {
-			if window, exists := app.Window.Get(name); exists {
-				window.Close()
-			}
-		}
-	}
-	if ok && app != nil {
-		if restoreMain {
-			restoreWindowNames = appendUnique(restoreWindowNames, "main")
-		}
-		restoreCaptureWindows(app, restoreWindowNames)
-	}
 }
 
-func (s *Service) openOverlayWindow(app *application.App, session Session) error {
+func (s *Service) openOverlayWindow(session Session) error {
 	return errors.New("原生截图宿主未就绪，请检查 Fancun.CaptureHost.exe")
 }
 
-func (s *Service) overlaySessionsForDisplays(app *application.App, data []byte, bounds capturehistory.ScreenBounds, restoreMain bool) ([]overlaySession, error) {
-	return s.overlaySessionsForDisplayBounds(app, data, bounds, displayNativeBounds(bounds, capturehistory.MonitorBounds()), restoreMain)
+func (s *Service) overlaySessionsForDisplays(data []byte, bounds capturehistory.ScreenBounds, restoreMain bool) ([]overlaySession, error) {
+	return s.overlaySessionsForDisplayBounds(data, bounds, displayNativeBounds(bounds, capturehistory.MonitorBounds()), restoreMain)
 }
 
-func (s *Service) overlaySessionsForCapturedDisplays(app *application.App, displays []capturehistory.ScreenBounds, restoreMain bool) ([]overlaySession, error) {
+func (s *Service) overlaySessionsForCapturedDisplays(displays []capturehistory.ScreenBounds, restoreMain bool) ([]overlaySession, error) {
 	groupID := newSessionID()
 	createdAt := time.Now().Unix()
 	sessions := make([]overlaySession, 0, len(displays))
@@ -1670,7 +1656,7 @@ func (s *Service) overlaySessionsForCapturedDisplays(app *application.App, displ
 		session := overlaySession{
 			Session: Session{
 				ID:        id,
-				Bounds:    displayBoundsForNative(app, native),
+				Bounds:    displayBoundsForNative(native),
 				Native:    native,
 				ImageURL:  captureOverlayImageURL(id),
 				CreatedAt: createdAt,
@@ -1685,7 +1671,7 @@ func (s *Service) overlaySessionsForCapturedDisplays(app *application.App, displ
 	return sessions, nil
 }
 
-func (s *Service) overlaySessionsForDisplayBounds(app *application.App, data []byte, bounds capturehistory.ScreenBounds, displays []capturehistory.ScreenBounds, restoreMain bool) ([]overlaySession, error) {
+func (s *Service) overlaySessionsForDisplayBounds(data []byte, bounds capturehistory.ScreenBounds, displays []capturehistory.ScreenBounds, restoreMain bool) ([]overlaySession, error) {
 	groupID := newSessionID()
 	createdAt := time.Now().Unix()
 	sessions := make([]overlaySession, 0, len(displays))
@@ -1698,7 +1684,7 @@ func (s *Service) overlaySessionsForDisplayBounds(app *application.App, data []b
 		session := overlaySession{
 			Session: Session{
 				ID:        id,
-				Bounds:    displayBoundsForNative(app, display),
+				Bounds:    displayBoundsForNative(display),
 				Native:    display,
 				ImageURL:  captureOverlayImageURL(id),
 				CreatedAt: createdAt,
@@ -1802,44 +1788,6 @@ func cropPNG(source []byte, selection image.Rectangle, bounds capturehistory.Scr
 		return nil, err
 	}
 	return out.Bytes(), nil
-}
-
-func hideCaptureWindows(app *application.App) []string {
-	if app == nil {
-		return nil
-	}
-	names := []string{}
-	for _, window := range app.Window.GetAll() {
-		if window == nil || !captureWindowShouldHide(window.Name()) || !window.IsVisible() {
-			continue
-		}
-		window.Hide()
-		names = appendUnique(names, window.Name())
-	}
-	if len(names) > 0 {
-		time.Sleep(120 * time.Millisecond)
-	}
-	return names
-}
-
-func restoreCaptureWindows(app *application.App, names []string) {
-	if app == nil || len(names) == 0 {
-		return
-	}
-	var mainWindow application.Window
-	for _, name := range names {
-		window, ok := app.Window.Get(name)
-		if !ok || window == nil {
-			continue
-		}
-		window.Show()
-		if name == "main" {
-			mainWindow = window
-		}
-	}
-	if mainWindow != nil {
-		mainWindow.Focus()
-	}
 }
 
 func captureWindowShouldHide(name string) bool {
@@ -1995,39 +1943,69 @@ func sessionNativeBounds(session overlaySession) capturehistory.ScreenBounds {
 	return session.Bounds
 }
 
-func displayBoundsForNative(app *application.App, bounds capturehistory.ScreenBounds) capturehistory.ScreenBounds {
-	if app == nil || app.Screen == nil || len(app.Screen.GetAll()) == 0 {
+func displayBoundsForNative(bounds capturehistory.ScreenBounds) capturehistory.ScreenBounds {
+	if !mygo.App.IsReady() {
 		return bounds
 	}
-	rect := app.Screen.PhysicalToDipRect(screenBoundsToApplicationRect(bounds))
-	if rect.Width <= 0 || rect.Height <= 0 {
+	displays := mygo.Screen.Displays()
+	if len(displays) == 0 {
 		return bounds
 	}
-	return screenBoundsFromApplicationRect(rect)
+	topLeft := physicalToDIPPoint(displays, mygo.Point{X: bounds.X, Y: bounds.Y})
+	bottomRight := physicalToDIPPoint(displays, mygo.Point{X: bounds.X + bounds.Width, Y: bounds.Y + bounds.Height})
+	w := bottomRight.X - topLeft.X
+	h := bottomRight.Y - topLeft.Y
+	if w <= 0 || h <= 0 {
+		return bounds
+	}
+	return capturehistory.ScreenBounds{X: topLeft.X, Y: topLeft.Y, Width: w, Height: h}
 }
 
-func displayPointForNative(app *application.App, point application.Point) application.Point {
-	if app == nil || app.Screen == nil || len(app.Screen.GetAll()) == 0 {
+func displayPointForNative(point mygo.Point) mygo.Point {
+	if !mygo.App.IsReady() {
 		return point
 	}
-	return app.Screen.PhysicalToDipPoint(point)
-}
-
-func screenBoundsToApplicationRect(bounds capturehistory.ScreenBounds) application.Rect {
-	return application.Rect{
-		X:      bounds.X,
-		Y:      bounds.Y,
-		Width:  bounds.Width,
-		Height: bounds.Height,
+	displays := mygo.Screen.Displays()
+	if len(displays) == 0 {
+		return point
 	}
+	return physicalToDIPPoint(displays, point)
 }
 
-func screenBoundsFromApplicationRect(rect application.Rect) capturehistory.ScreenBounds {
-	return capturehistory.ScreenBounds{
-		X:      rect.X,
-		Y:      rect.Y,
-		Width:  rect.Width,
-		Height: rect.Height,
+func physicalToDIPPoint(displays []mygo.Display, point mygo.Point) mygo.Point {
+	var best *mygo.Display
+	bestDist := math.MaxFloat64
+	for i := range displays {
+		d := &displays[i]
+		scale := d.ScaleFactor
+		if scale <= 0 {
+			scale = 1
+		}
+		physX := float64(d.Bounds.X) * scale
+		physY := float64(d.Bounds.Y) * scale
+		physW := float64(d.Bounds.Width) * scale
+		physH := float64(d.Bounds.Height) * scale
+		if float64(point.X) >= physX && float64(point.X) < physX+physW && float64(point.Y) >= physY && float64(point.Y) < physY+physH {
+			best = d
+			break
+		}
+		dx := math.Max(math.Max(physX-float64(point.X), 0), float64(point.X)-(physX+physW))
+		dy := math.Max(math.Max(physY-float64(point.Y), 0), float64(point.Y)-(physY+physH))
+		if dist := dx*dx + dy*dy; dist < bestDist {
+			bestDist = dist
+			best = d
+		}
+	}
+	if best == nil {
+		return point
+	}
+	scale := best.ScaleFactor
+	if scale <= 0 {
+		scale = 1
+	}
+	return mygo.Point{
+		X: int(math.Round(float64(point.X) / scale)),
+		Y: int(math.Round(float64(point.Y) / scale)),
 	}
 }
 

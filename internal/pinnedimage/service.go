@@ -3,7 +3,6 @@ package pinnedimage
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"html"
 	"strings"
@@ -14,7 +13,6 @@ import (
 	"fancun/internal/clipboardhistory"
 
 	goqrcode "github.com/skip2/go-qrcode"
-	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 type CaptureSource interface {
@@ -64,22 +62,24 @@ type OpenResult struct {
 
 type Service struct {
 	mu           sync.RWMutex
-	app          *application.App
 	captures     CaptureSource
 	clipboards   ClipboardSource
 	items        map[string]PinnedImage
 	openWindow   func(PinnedImage) error
-	windowOpener func(*application.App, PinnedImage) error
-	warmWindow   application.Window
-	warming      bool
-	warmStop     chan struct{}
-	warmDone     chan struct{}
+	windowOpener func(PinnedImage) error
+	moveWindow   func(id string, deltaX int, deltaY int) (int, int, error)
 	closed       bool
 }
 
-func (s *Service) SetWindowOpener(opener func(*application.App, PinnedImage) error) {
+func (s *Service) SetWindowOpener(opener func(PinnedImage) error) {
 	s.mu.Lock()
 	s.windowOpener = opener
+	s.mu.Unlock()
+}
+
+func (s *Service) SetWindowMover(mover func(id string, deltaX int, deltaY int) (int, int, error)) {
+	s.mu.Lock()
+	s.moveWindow = mover
 	s.mu.Unlock()
 }
 
@@ -91,38 +91,16 @@ func NewService(captures CaptureSource, clipboards ClipboardSource) *Service {
 	}
 }
 
-func (s *Service) Attach(app *application.App) {
+func (s *Service) Attach() {
 	s.mu.Lock()
-	prevStop := s.warmStop
-	prevDone := s.warmDone
-	s.warmStop = nil
-	s.warmDone = nil
-	s.app = app
 	s.closed = false
-	if prevStop != nil {
-		close(prevStop)
-	}
 	s.mu.Unlock()
-	if prevDone != nil {
-		<-prevDone
-	}
 }
 
 func (s *Service) Stop() {
 	s.mu.Lock()
 	s.closed = true
-	stop := s.warmStop
-	done := s.warmDone
-	s.warmStop = nil
-	s.warmDone = nil
-	s.warming = false
 	s.mu.Unlock()
-	if stop != nil {
-		close(stop)
-	}
-	if done != nil {
-		<-done
-	}
 }
 
 func (s *Service) Close() {
@@ -263,23 +241,19 @@ func (s *Service) MovePinned(id string, deltaX int, deltaY int) OpenResult {
 		return OpenResult{OK: true, Message: "贴图位置未变化", PinID: id}
 	}
 	s.mu.RLock()
-	app := s.app
+	mover := s.moveWindow
 	_, exists := s.items[id]
 	s.mu.RUnlock()
 	if !exists {
 		return OpenResult{OK: false, Message: "贴图已失效", PinID: id}
 	}
-	if app == nil {
+	if mover == nil {
 		return OpenResult{OK: false, Message: "贴图窗口服务尚未就绪", PinID: id}
 	}
-	window, ok := app.Window.Get("pinned-image-" + id)
-	if !ok {
-		return OpenResult{OK: false, Message: "贴图窗口不存在", PinID: id}
+	nextX, nextY, err := mover(id, deltaX, deltaY)
+	if err != nil {
+		return OpenResult{OK: false, Message: err.Error(), PinID: id}
 	}
-	x, y := window.Position()
-	nextX := x + deltaX
-	nextY := y + deltaY
-	window.SetPosition(nextX, nextY)
 	s.mu.Lock()
 	if pin, ok := s.items[id]; ok {
 		pin.WindowX = nextX
@@ -317,13 +291,16 @@ func (s *Service) openPinned(pin PinnedImage) OpenResult {
 	s.mu.Lock()
 	s.items[pin.ID] = pin
 	opener := s.openWindow
-	app := s.app
+	if opener == nil {
+		opener = s.windowOpener
+	}
 	s.mu.Unlock()
 
 	if opener == nil {
-		opener = func(next PinnedImage) error {
-			return s.openWindowWithApp(app, next)
-		}
+		s.mu.Lock()
+		delete(s.items, pin.ID)
+		s.mu.Unlock()
+		return OpenResult{OK: false, Message: "贴图原生窗口宿主尚未就绪"}
 	}
 	if err := opener(pin); err != nil {
 		s.mu.Lock()
@@ -339,27 +316,6 @@ func (s *Service) openPinned(pin PinnedImage) OpenResult {
 		Width:   pin.WindowW,
 		Height:  pin.WindowH,
 	}
-}
-
-func (s *Service) openWindowWithApp(app *application.App, pin PinnedImage) error {
-	if app == nil {
-		return errors.New("贴图窗口服务尚未就绪")
-	}
-	name := "pinned-image-" + pin.ID
-	if app.Window != nil {
-		if existing, ok := app.Window.Get(name); ok {
-			existing.Show().SetAlwaysOnTop(true)
-			existing.Focus()
-			return nil
-		}
-	}
-	s.mu.RLock()
-	opener := s.windowOpener
-	s.mu.RUnlock()
-	if opener == nil {
-		return errors.New("贴图原生窗口宿主尚未就绪")
-	}
-	return opener(app, pin)
 }
 
 func newPinnedImage(source string, sourceID string, title string, imagePath string, dataURL string, width int, height int, bytes int64, canCopy bool, copyAction string) PinnedImage {

@@ -10,6 +10,7 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
+	"io"
 	"math"
 	"net/url"
 	"strconv"
@@ -400,8 +401,8 @@ func executeJSON(query string) []contracts.SearchResult {
 	if query == "" {
 		return []contracts.SearchResult{messageResult("json-help", "输入 JSON 以格式化", "json <json-text>", "返回格式化和压缩结果。", "info")}
 	}
-	var parsed any
-	if err := jsonv2.Unmarshal([]byte(query), &parsed); err != nil {
+	parsed, err := decodeJSONPreservingNumbers(query)
+	if err != nil {
 		return []contracts.SearchResult{messageResult("json-error", "JSON 解析错误", query, err.Error(), "error")}
 	}
 	formatted, err := jsonv2.Marshal(parsed, jsonv2.Deterministic(true), jsontext.WithIndent("    "))
@@ -417,6 +418,75 @@ func executeJSON(query string) []contracts.SearchResult {
 	return []contracts.SearchResult{
 		copyResult("json-format", "格式化结果: "+clip(formattedText, 96), "JSON", formattedText, "格式化 JSON", []string{"JSON"}),
 		copyResult("json-minify", "压缩结果: "+clip(minifiedText, 96), "JSON", minifiedText, "压缩 JSON", []string{"JSON"}),
+	}
+}
+
+func decodeJSONPreservingNumbers(input string) (any, error) {
+	dec := jsontext.NewDecoder(strings.NewReader(input))
+	val, err := decodeJSONTokenValue(dec)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := dec.ReadToken(); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("unexpected trailing JSON token")
+		}
+		return nil, err
+	}
+	return val, nil
+}
+
+func decodeJSONTokenValue(dec *jsontext.Decoder) (any, error) {
+	switch dec.PeekKind() {
+	case '{':
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		obj := make(map[string]any)
+		for dec.PeekKind() != '}' {
+			keyTok, err := dec.ReadToken()
+			if err != nil {
+				return nil, err
+			}
+			key := keyTok.String()
+			val, err := decodeJSONTokenValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			obj[key] = val
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		return obj, nil
+	case '[':
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		arr := make([]any, 0)
+		for dec.PeekKind() != ']' {
+			val, err := decodeJSONTokenValue(dec)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, val)
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return nil, err
+		}
+		return arr, nil
+	case '"':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return nil, err
+		}
+		return tok.String(), nil
+	default:
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return nil, err
+		}
+		return raw.Clone(), nil
 	}
 }
 

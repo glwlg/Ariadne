@@ -8,7 +8,7 @@ import (
 
 	"fancun/internal/networkmonitor"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/egoist/mygo"
 )
 
 func TestNormalizeViewAcceptsKnownToolViews(t *testing.T) {
@@ -131,14 +131,14 @@ func TestTaskbarToggleOnlyAppliesToOrdinaryToolWindows(t *testing.T) {
 }
 
 func TestNetworkMiniPlacementDefaultsToTaskbarLeft(t *testing.T) {
-	screen := &application.Screen{
-		Bounds:   application.Rect{Width: 1920, Height: 1080},
-		WorkArea: application.Rect{Width: 1920, Height: 1040},
+	screen := &screenInfo{
+		Bounds:   mygo.Rectangle{Width: 1920, Height: 1080},
+		WorkArea: mygo.Rectangle{Width: 1920, Height: 1040},
 	}
 
 	position, x, y, target := toolPlacement("network-mini", networkMiniWidth, networkMiniHeight, screen, "taskbar-left")
 
-	if position != application.WindowXY || target != screen {
+	if position != placementXY || target != screen {
 		t.Fatalf("expected network mini to use screen-relative XY placement, got position=%v target=%#v", position, target)
 	}
 	if x != networkMiniMargin || y != 1043 {
@@ -149,33 +149,33 @@ func TestNetworkMiniPlacementDefaultsToTaskbarLeft(t *testing.T) {
 func TestNetworkMiniTaskbarPlacementUsesWorkAreaRelativeCoordinates(t *testing.T) {
 	tests := []struct {
 		name     string
-		screen   *application.Screen
+		screen   *screenInfo
 		expected networkMiniWindowFrame
 		absolute [2]int
 	}{
 		{
 			name: "top taskbar",
-			screen: &application.Screen{
-				Bounds:   application.Rect{X: 0, Y: 0, Width: 1920, Height: 1080},
-				WorkArea: application.Rect{X: 0, Y: 40, Width: 1920, Height: 1040},
+			screen: &screenInfo{
+				Bounds:   mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
+				WorkArea: mygo.Rectangle{X: 0, Y: 40, Width: 1920, Height: 1040},
 			},
 			expected: networkMiniWindowFrame{X: networkMiniMargin, Y: -37, Width: networkMiniWidth, Height: 33},
 			absolute: [2]int{networkMiniMargin, 3},
 		},
 		{
 			name: "left taskbar",
-			screen: &application.Screen{
-				Bounds:   application.Rect{X: 0, Y: 0, Width: 1920, Height: 1080},
-				WorkArea: application.Rect{X: 40, Y: 0, Width: 1880, Height: 1080},
+			screen: &screenInfo{
+				Bounds:   mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
+				WorkArea: mygo.Rectangle{X: 40, Y: 0, Width: 1880, Height: 1080},
 			},
 			expected: networkMiniWindowFrame{X: -40, Y: networkMiniMargin, Width: networkMiniWidth, Height: 33},
 			absolute: [2]int{0, networkMiniMargin},
 		},
 		{
 			name: "secondary screen bottom taskbar",
-			screen: &application.Screen{
-				Bounds:   application.Rect{X: 1920, Y: 0, Width: 1280, Height: 720},
-				WorkArea: application.Rect{X: 1920, Y: 0, Width: 1280, Height: 680},
+			screen: &screenInfo{
+				Bounds:   mygo.Rectangle{X: 1920, Y: 0, Width: 1280, Height: 720},
+				WorkArea: mygo.Rectangle{X: 1920, Y: 0, Width: 1280, Height: 680},
 			},
 			expected: networkMiniWindowFrame{X: networkMiniMargin, Y: 683, Width: networkMiniWidth, Height: 33},
 			absolute: [2]int{1926, 683},
@@ -199,7 +199,7 @@ func TestNetworkMiniTaskbarPlacementUsesWorkAreaRelativeCoordinates(t *testing.T
 func TestNetworkMiniPlacementFallsBackWhenScreenUnavailable(t *testing.T) {
 	position, x, y, target := toolPlacement("network-mini", 318, 168, nil, "bottom-right")
 
-	if position != application.WindowCentered || x != 0 || y != 0 || target != nil {
+	if position != placementCentered || x != 0 || y != 0 || target != nil {
 		t.Fatalf("expected centered fallback, got position=%v x=%d y=%d target=%#v", position, x, y, target)
 	}
 }
@@ -363,50 +363,50 @@ func TestNetworkMiniTaskbarClassNames(t *testing.T) {
 }
 
 func TestNetworkMiniLayoutSignatureTracksResolutionAndWorkAreaChanges(t *testing.T) {
-	original := &application.Screen{
+	original := &screenInfo{
 		ID:               "primary",
 		IsPrimary:        true,
-		Bounds:           application.Rect{X: 0, Y: 0, Width: 1920, Height: 1080},
-		WorkArea:         application.Rect{X: 0, Y: 0, Width: 1920, Height: 1040},
-		PhysicalBounds:   application.Rect{X: 0, Y: 0, Width: 1920, Height: 1080},
-		PhysicalWorkArea: application.Rect{X: 0, Y: 0, Width: 1920, Height: 1040},
+		Bounds:           mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
+		WorkArea:         mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1040},
+		PhysicalBounds:   mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
+		PhysicalWorkArea: mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1040},
 	}
-	same := &application.Screen{
+	same := &screenInfo{
 		ID:               "primary",
 		IsPrimary:        true,
-		Bounds:           application.Rect{X: 0, Y: 0, Width: 1920, Height: 1080},
-		WorkArea:         application.Rect{X: 0, Y: 0, Width: 1920, Height: 1040},
-		PhysicalBounds:   application.Rect{X: 0, Y: 0, Width: 1920, Height: 1080},
-		PhysicalWorkArea: application.Rect{X: 0, Y: 0, Width: 1920, Height: 1040},
+		Bounds:           mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
+		WorkArea:         mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1040},
+		PhysicalBounds:   mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
+		PhysicalWorkArea: mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1040},
 	}
-	resized := &application.Screen{
+	resized := &screenInfo{
 		ID:               "primary",
 		IsPrimary:        true,
-		Bounds:           application.Rect{X: 0, Y: 0, Width: 1536, Height: 864},
-		WorkArea:         application.Rect{X: 0, Y: 0, Width: 1536, Height: 824},
-		PhysicalBounds:   application.Rect{X: 0, Y: 0, Width: 1536, Height: 864},
-		PhysicalWorkArea: application.Rect{X: 0, Y: 0, Width: 1536, Height: 824},
+		Bounds:           mygo.Rectangle{X: 0, Y: 0, Width: 1536, Height: 864},
+		WorkArea:         mygo.Rectangle{X: 0, Y: 0, Width: 1536, Height: 824},
+		PhysicalBounds:   mygo.Rectangle{X: 0, Y: 0, Width: 1536, Height: 864},
+		PhysicalWorkArea: mygo.Rectangle{X: 0, Y: 0, Width: 1536, Height: 824},
 	}
-	workAreaMoved := &application.Screen{
+	workAreaMoved := &screenInfo{
 		ID:               "primary",
 		IsPrimary:        true,
-		Bounds:           application.Rect{X: 0, Y: 0, Width: 1920, Height: 1080},
-		WorkArea:         application.Rect{X: 0, Y: 40, Width: 1920, Height: 1040},
-		PhysicalBounds:   application.Rect{X: 0, Y: 0, Width: 1920, Height: 1080},
-		PhysicalWorkArea: application.Rect{X: 0, Y: 40, Width: 1920, Height: 1040},
+		Bounds:           mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
+		WorkArea:         mygo.Rectangle{X: 0, Y: 40, Width: 1920, Height: 1040},
+		PhysicalBounds:   mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
+		PhysicalWorkArea: mygo.Rectangle{X: 0, Y: 40, Width: 1920, Height: 1040},
 	}
 
-	layout := networkMiniScreenLayoutSignature([]*application.Screen{original}, original)
+	layout := networkMiniScreenLayoutSignature([]*screenInfo{original}, original)
 	if layout == "" {
 		t.Fatal("expected populated screen layout signature")
 	}
-	if layout != networkMiniScreenLayoutSignature([]*application.Screen{same}, same) {
+	if layout != networkMiniScreenLayoutSignature([]*screenInfo{same}, same) {
 		t.Fatal("same screen geometry should keep the same layout signature")
 	}
-	if layout == networkMiniScreenLayoutSignature([]*application.Screen{resized}, resized) {
+	if layout == networkMiniScreenLayoutSignature([]*screenInfo{resized}, resized) {
 		t.Fatal("resolution changes should change the layout signature")
 	}
-	if layout == networkMiniScreenLayoutSignature([]*application.Screen{workAreaMoved}, workAreaMoved) {
+	if layout == networkMiniScreenLayoutSignature([]*screenInfo{workAreaMoved}, workAreaMoved) {
 		t.Fatal("taskbar/work-area changes should change the layout signature")
 	}
 }
@@ -528,23 +528,23 @@ func TestNetworkMiniRejectsSpecificScreenModeWithoutID(t *testing.T) {
 }
 
 func TestNetworkMiniSelectsCursorScreenAcrossMonitors(t *testing.T) {
-	primary := &application.Screen{
+	primary := &screenInfo{
 		ID:             "primary",
 		Name:           "Primary",
 		IsPrimary:      true,
-		PhysicalBounds: application.Rect{X: 0, Y: 0, Width: 1920, Height: 1080},
+		PhysicalBounds: mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
 	}
-	secondary := &application.Screen{
+	secondary := &screenInfo{
 		ID:             "secondary",
 		Name:           "Secondary",
-		PhysicalBounds: application.Rect{X: 1920, Y: 0, Width: 1280, Height: 1024},
+		PhysicalBounds: mygo.Rectangle{X: 1920, Y: 0, Width: 1280, Height: 1024},
 	}
 
 	selected := selectNetworkMiniScreen(
 		networkMiniConfig{ScreenMode: "cursor"},
-		[]*application.Screen{primary, secondary},
+		[]*screenInfo{primary, secondary},
 		primary,
-		application.Point{X: 2200, Y: 240},
+		mygo.Point{X: 2200, Y: 240},
 		true,
 	)
 	if selected != secondary {
@@ -553,9 +553,9 @@ func TestNetworkMiniSelectsCursorScreenAcrossMonitors(t *testing.T) {
 
 	selected = selectNetworkMiniScreen(
 		networkMiniConfig{ScreenMode: "cursor"},
-		[]*application.Screen{primary, secondary},
+		[]*screenInfo{primary, secondary},
 		primary,
-		application.Point{},
+		mygo.Point{},
 		false,
 	)
 	if selected != primary {
@@ -564,23 +564,23 @@ func TestNetworkMiniSelectsCursorScreenAcrossMonitors(t *testing.T) {
 }
 
 func TestNetworkMiniSpecificScreenFallsBackWhenMissing(t *testing.T) {
-	primary := &application.Screen{
+	primary := &screenInfo{
 		ID:             "primary",
 		Name:           "Primary",
 		IsPrimary:      true,
-		PhysicalBounds: application.Rect{X: 0, Y: 0, Width: 1920, Height: 1080},
+		PhysicalBounds: mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
 	}
-	secondary := &application.Screen{
+	secondary := &screenInfo{
 		ID:             "secondary",
 		Name:           "Secondary",
-		PhysicalBounds: application.Rect{X: 1920, Y: 0, Width: 1280, Height: 1024},
+		PhysicalBounds: mygo.Rectangle{X: 1920, Y: 0, Width: 1280, Height: 1024},
 	}
 
 	selected := selectNetworkMiniScreen(
 		networkMiniConfig{ScreenMode: "screen", ScreenID: "removed-monitor"},
-		[]*application.Screen{primary, secondary},
+		[]*screenInfo{primary, secondary},
 		primary,
-		application.Point{X: 2300, Y: 200},
+		mygo.Point{X: 2300, Y: 200},
 		true,
 	)
 	if selected != primary {
@@ -710,7 +710,7 @@ func TestTickNetworkMiniAutoHideSkipsDetectorWhenHiddenOrAutoHideDisabled(t *tes
 		return networkmonitor.TrafficSnapshot{}
 	})
 	service.mu.Lock()
-	service.app = &application.App{}
+	service.attached = true
 	service.networkMiniConfig.Visible = false
 	service.networkMiniConfig.AutoHideFullscreen = true
 	service.mu.Unlock()

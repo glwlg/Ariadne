@@ -3,14 +3,13 @@
 package toolwindows
 
 import (
-	"crypto/sha1"
 	"fmt"
 	"runtime"
 	"sync"
+	"syscall"
 	"unsafe"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
-	"github.com/wailsapp/wails/v3/pkg/w32"
+	"github.com/egoist/mygo"
 	"golang.org/x/sys/windows"
 )
 
@@ -24,6 +23,11 @@ var (
 	procDispatchMessageToolWindows     = user32ToolWindows.NewProc("DispatchMessageW")
 	procPostThreadMessageToolWindows   = user32ToolWindows.NewProc("PostThreadMessageW")
 	procGetCurrentThreadIDToolWindows  = kernel32ToolWindows.NewProc("GetCurrentThreadId")
+	procGetWindowLongPtrWToolWindows   = user32ToolWindows.NewProc("GetWindowLongPtrW")
+	procSetWindowLongPtrWToolWindows   = user32ToolWindows.NewProc("SetWindowLongPtrW")
+	procSetWindowPosToolWindows        = user32ToolWindows.NewProc("SetWindowPos")
+	procGetClassNameWToolWindows       = user32ToolWindows.NewProc("GetClassNameW")
+	procFindWindowWToolWindows         = user32ToolWindows.NewProc("FindWindowW")
 	networkMiniTaskbarForegroundHooks  sync.Map
 	networkMiniTaskbarForegroundHookCB = windows.NewCallback(networkMiniTaskbarForegroundWinEventProc)
 )
@@ -33,6 +37,34 @@ const (
 	networkMiniWinEventOutOfContext  = 0x0000
 	networkMiniWinEventSkipOwnProc   = 0x0002
 	networkMiniWMQuit                = 0x0012
+
+	twGwlStyle       = ^uintptr(15) // -16
+	twGwlExStyle     = ^uintptr(19) // -20
+	twGwlpHwndParent = ^uintptr(7)  // -8
+
+	twHwndTopmost   = ^uintptr(0) // -1
+	twHwndNoTopmost = ^uintptr(1) // -2
+
+	twWsVisible          uint = 0x10000000
+	twWsPopup            uint = 0x80000000
+	twWsCaption          uint = 0x00C00000
+	twWsSysMenu          uint = 0x00080000
+	twWsThickFrame       uint = 0x00040000
+	twWsMinimizeBox      uint = 0x00020000
+	twWsMaximizeBox      uint = 0x00010000
+	twWsOverlappedWindow uint = 0x00CF0000
+
+	twWsExTopmost    uint = 0x00000008
+	twWsExToolWindow uint = 0x00000080
+	twWsExAppWindow  uint = 0x00040000
+	twWsExNoActivate uint = 0x08000000
+
+	twSwpNoSize        uint = 0x0001
+	twSwpNoMove        uint = 0x0002
+	twSwpNoActivate    uint = 0x0010
+	twSwpFrameChanged  uint = 0x0020
+	twSwpShowWindow    uint = 0x0040
+	twSwpNoOwnerZOrder uint = 0x0200
 )
 
 type networkMiniTaskbarWatchPoint struct {
@@ -49,16 +81,16 @@ type networkMiniTaskbarWatchMessage struct {
 	Pt      networkMiniTaskbarWatchPoint
 }
 
-func applyNetworkMiniTaskbarOwner(window application.Window) {
+func applyNetworkMiniTaskbarOwner(window *mygo.Window) {
 	setNetworkMiniTaskbarLayer(window, true)
 }
 
-func refreshNetworkMiniTaskbarLayer(window application.Window) {
+func refreshNetworkMiniTaskbarLayer(window *mygo.Window) {
 	setNetworkMiniTaskbarLayer(window, false)
 }
 
 func networkMiniTaskbarForegroundActive() bool {
-	return isNetworkMiniTaskbarWindow(w32.GetForegroundWindow())
+	return isNetworkMiniTaskbarWindow(captureForegroundWindowHWND())
 }
 
 func watchNetworkMiniTaskbarForeground(stop <-chan struct{}, onTaskbarForeground func()) error {
@@ -117,168 +149,107 @@ func networkMiniTaskbarForegroundWinEventProc(hook uintptr, event uint32, hwnd u
 	return 0
 }
 
-func isOrdinaryWindowAlive(window application.Window) bool {
-	if window == nil {
-		return false
-	}
-	native := window.NativeWindow()
-	if native == nil {
-		return false
-	}
-	return w32.IsWindow(w32.HWND(native))
+func isOrdinaryWindowAlive(window *mygo.Window) bool {
+	hwnd := windowHWND(window)
+	return isValidWindowHWND(hwnd)
 }
 
-func enableOrdinaryWindowTaskbarToggle(window application.Window) {
-	if !isOrdinaryWindowAlive(window) {
+func enableOrdinaryWindowTaskbarToggle(window *mygo.Window) {
+	hwnd := windowHWND(window)
+	if !isValidWindowHWND(hwnd) {
 		return
 	}
-	hwnd := w32.HWND(window.NativeWindow())
 	frameChanged := false
 
-	style := w32.GetWindowLongPtr(hwnd, w32.GWL_STYLE)
+	style, _, _ := procGetWindowLongPtrWToolWindows.Call(hwnd, twGwlStyle)
 	targetStyle := ordinaryWindowTaskbarStyle(style)
 	if targetStyle != style {
-		w32.SetWindowLongPtr(hwnd, w32.GWL_STYLE, targetStyle)
+		procSetWindowLongPtrWToolWindows.Call(hwnd, twGwlStyle, targetStyle)
 		frameChanged = true
 	}
 
-	exStyle := w32.GetWindowLongPtr(hwnd, w32.GWL_EXSTYLE)
+	exStyle, _, _ := procGetWindowLongPtrWToolWindows.Call(hwnd, twGwlExStyle)
 	targetExStyle := ordinaryWindowTaskbarExStyle(exStyle)
 	if targetExStyle != exStyle {
-		w32.SetWindowLongPtr(hwnd, w32.GWL_EXSTYLE, targetExStyle)
+		procSetWindowLongPtrWToolWindows.Call(hwnd, twGwlExStyle, targetExStyle)
 		frameChanged = true
 	}
 
-	w32.SetWindowLongPtr(hwnd, w32.GWLP_HWNDPARENT, 0)
-	w32.SetWindowPos(hwnd, w32.HWND_NOTOPMOST, 0, 0, 0, 0, ordinaryWindowTaskbarSetWindowPosFlags(frameChanged))
+	procSetWindowLongPtrWToolWindows.Call(hwnd, twGwlpHwndParent, 0)
+	procSetWindowPosToolWindows.Call(hwnd, twHwndNoTopmost, 0, 0, 0, 0, uintptr(ordinaryWindowTaskbarSetWindowPosFlags(frameChanged)))
 }
 
-type ordinaryWindowIconCache struct {
-	mu        sync.Mutex
-	hasHash   bool
-	hash      [20]byte
-	smallIcon w32.HICON
-	largeIcon w32.HICON
-}
+func releaseOrdinaryWindowIcons() {}
 
-var cachedOrdinaryWindowIcons ordinaryWindowIconCache
-
-func (c *ordinaryWindowIconCache) getOrCreate(icon []byte) (w32.HICON, w32.HICON) {
-	sum := sha1.Sum(icon)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.hasHash && c.hash == sum && (c.smallIcon != 0 || c.largeIcon != 0) {
-		return c.smallIcon, c.largeIcon
-	}
-	c.destroyLocked()
-	if smallIcon, err := w32.CreateSmallHIconFromImage(icon); err == nil && smallIcon != 0 {
-		c.smallIcon = smallIcon
-	}
-	if largeIcon, err := w32.CreateLargeHIconFromImage(icon); err == nil && largeIcon != 0 {
-		c.largeIcon = largeIcon
-	}
-	c.hash = sum
-	c.hasHash = true
-	return c.smallIcon, c.largeIcon
-}
-
-func (c *ordinaryWindowIconCache) release() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.destroyLocked()
-}
-
-func (c *ordinaryWindowIconCache) destroyLocked() {
-	if c.smallIcon != 0 {
-		w32.DestroyIcon(c.smallIcon)
-		c.smallIcon = 0
-	}
-	if c.largeIcon != 0 {
-		w32.DestroyIcon(c.largeIcon)
-		c.largeIcon = 0
-	}
-	c.hasHash = false
-}
-
-func releaseOrdinaryWindowIcons() {
-	cachedOrdinaryWindowIcons.release()
-}
-
-func setOrdinaryWindowIcon(window application.Window, icon []byte) {
+func setOrdinaryWindowIcon(window *mygo.Window, icon []byte) {
 	if len(icon) == 0 || !isOrdinaryWindowAlive(window) {
 		return
 	}
-	hwnd := w32.HWND(window.NativeWindow())
-	smallIcon, largeIcon := cachedOrdinaryWindowIcons.getOrCreate(icon)
-	if smallIcon != 0 {
-		w32.SendMessage(hwnd, w32.WM_SETICON, w32.ICON_SMALL, uintptr(smallIcon))
-		w32.SendMessage(hwnd, w32.WM_SETICON, w32.ICON_SMALL2, uintptr(smallIcon))
-	}
-	if largeIcon != 0 {
-		w32.SendMessage(hwnd, w32.WM_SETICON, w32.ICON_BIG, uintptr(largeIcon))
-	}
+	_ = window.SetIcon(icon)
 }
 
 func ordinaryWindowTaskbarStyle(style uintptr) uintptr {
-	return (style &^ uintptr(w32.WS_POPUP)) | uintptr(w32.WS_OVERLAPPEDWINDOW|w32.WS_VISIBLE)
+	return (style &^ uintptr(twWsPopup)) | uintptr(twWsOverlappedWindow|twWsVisible)
 }
 
 func ordinaryWindowTaskbarExStyle(exStyle uintptr) uintptr {
-	exStyle |= uintptr(w32.WS_EX_APPWINDOW)
-	exStyle &^= uintptr(w32.WS_EX_TOOLWINDOW | w32.WS_EX_NOACTIVATE | w32.WS_EX_TOPMOST)
+	exStyle |= uintptr(twWsExAppWindow)
+	exStyle &^= uintptr(twWsExToolWindow | twWsExNoActivate | twWsExTopmost)
 	return exStyle
 }
 
 func ordinaryWindowTaskbarSetWindowPosFlags(frameChanged bool) uint {
-	flags := uint(w32.SWP_NOMOVE | w32.SWP_NOSIZE | w32.SWP_NOOWNERZORDER | w32.SWP_SHOWWINDOW)
+	flags := twSwpNoMove | twSwpNoSize | twSwpNoOwnerZOrder | twSwpShowWindow
 	if frameChanged {
-		flags |= w32.SWP_FRAMECHANGED
+		flags |= twSwpFrameChanged
 	}
 	return flags
 }
 
-func setNetworkMiniTaskbarLayer(window application.Window, show bool) {
+func setNetworkMiniTaskbarLayer(window *mygo.Window, show bool) {
 	setNetworkMiniTaskbarLayerMode(window, true, show)
 }
 
-func setNetworkMiniTaskbarLayerMode(window application.Window, topmost bool, show bool) {
-	if window == nil {
+func setNetworkMiniTaskbarLayerMode(window *mygo.Window, topmost bool, show bool) {
+	hwnd := windowHWND(window)
+	if !isValidWindowHWND(hwnd) {
 		return
 	}
-	native := window.NativeWindow()
-	if native == nil {
-		return
-	}
-	hwnd := w32.HWND(native)
-	flags := uint(w32.SWP_NOMOVE | w32.SWP_NOSIZE | w32.SWP_NOACTIVATE)
+	flags := twSwpNoMove | twSwpNoSize | twSwpNoActivate
 	if show {
-		flags |= w32.SWP_SHOWWINDOW
+		flags |= twSwpShowWindow
 	}
-	exStyle := w32.GetWindowLongPtr(hwnd, w32.GWL_EXSTYLE)
-	targetExStyle := exStyle | uintptr(w32.WS_EX_TOOLWINDOW|w32.WS_EX_NOACTIVATE)
-	targetExStyle &^= uintptr(w32.WS_EX_APPWINDOW)
-	insertAfter := w32.HWND_NOTOPMOST
+	exStyle, _, _ := procGetWindowLongPtrWToolWindows.Call(hwnd, twGwlExStyle)
+	targetExStyle := exStyle | uintptr(twWsExToolWindow|twWsExNoActivate)
+	targetExStyle &^= uintptr(twWsExAppWindow)
+	insertAfter := twHwndNoTopmost
 	if topmost {
-		targetExStyle |= uintptr(w32.WS_EX_TOPMOST)
-		insertAfter = w32.HWND_TOPMOST
+		targetExStyle |= uintptr(twWsExTopmost)
+		insertAfter = twHwndTopmost
 	} else {
-		targetExStyle &^= uintptr(w32.WS_EX_TOPMOST)
+		targetExStyle &^= uintptr(twWsExTopmost)
 	}
 	if targetExStyle != exStyle {
-		w32.SetWindowLongPtr(hwnd, w32.GWL_EXSTYLE, targetExStyle)
-		flags |= w32.SWP_FRAMECHANGED
+		procSetWindowLongPtrWToolWindows.Call(hwnd, twGwlExStyle, targetExStyle)
+		flags |= twSwpFrameChanged
 	}
-	w32.SetWindowLongPtr(hwnd, w32.GWLP_HWNDPARENT, 0)
-	w32.SetWindowPos(hwnd, insertAfter, 0, 0, 0, 0, flags)
+	procSetWindowLongPtrWToolWindows.Call(hwnd, twGwlpHwndParent, 0)
+	procSetWindowPosToolWindows.Call(hwnd, insertAfter, 0, 0, 0, 0, uintptr(flags))
 }
 
-func isNetworkMiniTaskbarWindow(hwnd w32.HWND) bool {
+func isNetworkMiniTaskbarWindow(hwnd uintptr) bool {
 	if hwnd == 0 {
 		return false
 	}
-	if isNetworkMiniTaskbarClassName(w32.GetClassName(hwnd)) {
+	var buf [256]uint16
+	n, _, _ := procGetClassNameWToolWindows.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n > 0 && isNetworkMiniTaskbarClassName(syscall.UTF16ToString(buf[:n])) {
 		return true
 	}
-	taskbar := w32.FindWindowW(w32.MustStringToUTF16Ptr("Shell_TrayWnd"), nil)
+	className, err := syscall.UTF16PtrFromString("Shell_TrayWnd")
+	if err != nil {
+		return false
+	}
+	taskbar, _, _ := procFindWindowWToolWindows.Call(uintptr(unsafe.Pointer(className)), 0)
 	return taskbar != 0 && hwnd == taskbar
 }

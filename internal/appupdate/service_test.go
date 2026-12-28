@@ -5,30 +5,27 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/wailsapp/wails/v3/pkg/updater"
-	githubprovider "github.com/wailsapp/wails/v3/pkg/updater/providers/github"
 )
 
 type fakeUpdater struct {
 	current     string
-	state       updater.State
-	release     *updater.Release
+	state       State
+	release     *Release
 	checkErr    error
 	downloaded  string
 	downloadErr error
 	downloads   int
 }
 
-func (f *fakeUpdater) Check(context.Context) (*updater.Release, error) {
+func (f *fakeUpdater) Check(context.Context) (*Release, error) {
 	if f.checkErr != nil {
 		return nil, f.checkErr
 	}
 	if f.release == nil {
-		f.state = updater.StateUpToDate
+		f.state = StateUpToDate
 		return nil, nil
 	}
-	f.state = updater.StateAvailable
+	f.state = StateAvailable
 	return f.release, nil
 }
 
@@ -37,31 +34,24 @@ func (f *fakeUpdater) DownloadAndInstall(context.Context) error {
 	if f.downloadErr != nil {
 		return f.downloadErr
 	}
-	f.state = updater.StateReady
+	f.state = StateReady
 	return nil
 }
 
 func (f *fakeUpdater) DownloadedPath() string { return f.downloaded }
-func (f *fakeUpdater) State() updater.State   { return f.state }
+func (f *fakeUpdater) State() State           { return f.state }
 func (f *fakeUpdater) CurrentVersion() string { return f.current }
-
-type fakeUpdaterHost struct{}
-
-func (fakeUpdaterHost) Emit(string, ...any) bool                              { return true }
-func (fakeUpdaterHost) OnEvent(string, func(any)) func()                      { return func() {} }
-func (fakeUpdaterHost) OpenWindow(updater.WindowOptions) updater.WindowHandle { return nil }
-func (fakeUpdaterHost) Quit()                                                 {}
 
 func TestCheckForUpdatesExposesInstallerRelease(t *testing.T) {
 	client := &fakeUpdater{
 		current: "1.0.0",
-		state:   updater.StateIdle,
-		release: &updater.Release{
+		state:   StateIdle,
+		release: &Release{
 			Version:      "1.1.0",
 			Name:         "Fancun 1.1.0",
 			Notes:        "修复与改进",
-			Verification: &updater.Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
-			Artifact: updater.Artifact{
+			Verification: &Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
+			Artifact: Artifact{
 				Filename: "FancunSetup-1.1.0-windows-x64.exe",
 				Filetype: "exe",
 			},
@@ -82,10 +72,10 @@ func TestCheckForUpdatesExposesInstallerRelease(t *testing.T) {
 func TestCheckRejectsInstallerWithoutSHA256Verification(t *testing.T) {
 	client := &fakeUpdater{
 		current: "1.0.0",
-		state:   updater.StateIdle,
-		release: &updater.Release{
+		state:   StateIdle,
+		release: &Release{
 			Version:  "1.1.0",
-			Artifact: updater.Artifact{Filename: "FancunSetup-1.1.0-windows-x64.exe", Filetype: "exe"},
+			Artifact: Artifact{Filename: "FancunSetup-1.1.0-windows-x64.exe", Filetype: "exe"},
 		},
 	}
 
@@ -99,22 +89,22 @@ func TestCheckRejectsInstallerWithoutSHA256Verification(t *testing.T) {
 func TestRejectedCheckClearsPreviouslyAvailableRelease(t *testing.T) {
 	client := &fakeUpdater{
 		current: "1.0.0",
-		state:   updater.StateIdle,
-		release: &updater.Release{
+		state:   StateIdle,
+		release: &Release{
 			Version:      "1.1.0",
-			Verification: &updater.Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
-			Artifact:     updater.Artifact{Filename: "FancunSetup-1.1.0-windows-x64.exe", Filetype: "exe"},
+			Verification: &Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
+			Artifact:     Artifact{Filename: "FancunSetup-1.1.0-windows-x64.exe", Filetype: "exe"},
 		},
 	}
 	service := NewService("1.0.0", client, nil)
 	if result := service.CheckForUpdates(); !result.OK || !result.Status.UpdateAvailable {
 		t.Fatalf("initial verified check failed: %#v", result)
 	}
-	client.release = &updater.Release{
+	client.release = &Release{
 		Version:  "1.2.0",
-		Artifact: updater.Artifact{Filename: "FancunSetup-1.2.0-windows-x64.exe", Filetype: "exe"},
+		Artifact: Artifact{Filename: "FancunSetup-1.2.0-windows-x64.exe", Filetype: "exe"},
 	}
-	client.state = updater.StateIdle
+	client.state = StateIdle
 
 	result := service.CheckForUpdates()
 
@@ -130,12 +120,12 @@ func TestDownloadAndLaunchInstallerUsesVerifiedStagedSetup(t *testing.T) {
 	}
 	client := &fakeUpdater{
 		current:    "1.0.0",
-		state:      updater.StateIdle,
+		state:      StateIdle,
 		downloaded: setupPath,
-		release: &updater.Release{
+		release: &Release{
 			Version:      "1.1.0",
-			Verification: &updater.Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
-			Artifact:     updater.Artifact{Filename: filepath.Base(setupPath), Filetype: "exe"},
+			Verification: &Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
+			Artifact:     Artifact{Filename: filepath.Base(setupPath), Filetype: "exe"},
 		},
 	}
 	launched := ""
@@ -158,19 +148,19 @@ func TestDownloadAndLaunchInstallerUsesVerifiedStagedSetup(t *testing.T) {
 }
 
 func TestSetupAssetMatcherSelectsOnlyWindowsInstaller(t *testing.T) {
-	assets := []githubprovider.ReleaseAsset{
+	assets := []ReleaseAsset{
 		{Name: "fancun-1.1.0-windows-x64.zip"},
 		{Name: "SHA256SUMS"},
 		{Name: "FancunSetup-1.1.0-linux-amd64.exe"},
 		{Name: "FancunSetup-1.1.0-windows-x64.exe"},
 	}
 
-	index := setupAssetMatcher(updater.CheckRequest{Platform: "windows", Arch: "amd64"}, assets)
+	index := setupAssetMatcher(CheckRequest{Platform: "windows", Arch: "amd64"}, assets)
 
 	if index != 3 {
 		t.Fatalf("expected Windows setup asset index 3, got %d", index)
 	}
-	if got := setupAssetMatcher(updater.CheckRequest{Platform: "linux", Arch: "amd64"}, assets); got != -1 {
+	if got := setupAssetMatcher(CheckRequest{Platform: "linux", Arch: "amd64"}, assets); got != -1 {
 		t.Fatalf("expected unsupported platform to have no installer, got %d", got)
 	}
 }
@@ -195,12 +185,12 @@ func TestDownloadRejectsUnexpectedStagedExecutable(t *testing.T) {
 	}
 	client := &fakeUpdater{
 		current:    "1.0.0",
-		state:      updater.StateIdle,
+		state:      StateIdle,
 		downloaded: badPath,
-		release: &updater.Release{
+		release: &Release{
 			Version:      "1.1.0",
-			Verification: &updater.Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
-			Artifact:     updater.Artifact{Filename: "FancunSetup-1.1.0-windows-x64.exe", Filetype: "exe"},
+			Verification: &Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
+			Artifact:     Artifact{Filename: "FancunSetup-1.1.0-windows-x64.exe", Filetype: "exe"},
 		},
 	}
 	launched := false
@@ -226,12 +216,12 @@ func TestDownloadRejectsInstallerThatDoesNotMatchCheckedRelease(t *testing.T) {
 	}
 	client := &fakeUpdater{
 		current:    "1.0.0",
-		state:      updater.StateIdle,
+		state:      StateIdle,
 		downloaded: stagedPath,
-		release: &updater.Release{
+		release: &Release{
 			Version:      "1.1.0",
-			Verification: &updater.Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
-			Artifact:     updater.Artifact{Filename: "FancunSetup-1.1.0-windows-x64.exe", Filetype: "exe"},
+			Verification: &Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
+			Artifact:     Artifact{Filename: "FancunSetup-1.1.0-windows-x64.exe", Filetype: "exe"},
 		},
 	}
 	launched := false
@@ -251,7 +241,7 @@ func TestDownloadRejectsInstallerThatDoesNotMatchCheckedRelease(t *testing.T) {
 }
 
 func TestConfigureKeepsDevelopmentBuildOffline(t *testing.T) {
-	service, err := Configure(nil, "dev")
+	service, err := Configure("dev")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,20 +250,19 @@ func TestConfigureKeepsDevelopmentBuildOffline(t *testing.T) {
 	}
 }
 
-func TestConfigureInitializesWailsUpdaterForSemanticVersion(t *testing.T) {
-	client := updater.New(fakeUpdaterHost{})
-	service, err := Configure(client, "1.0.0")
+func TestConfigureInitializesUpdaterForSemanticVersion(t *testing.T) {
+	service, err := Configure("1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	status := service.Status()
-	if !status.Enabled || !status.CanCheck || status.State != string(updater.StateIdle) {
-		t.Fatalf("expected configured Wails updater, got %#v", status)
+	if !status.Enabled || !status.CanCheck || status.State != string(StateIdle) {
+		t.Fatalf("expected configured updater, got %#v", status)
 	}
 }
 
 func TestConcurrentUpdateOperationIsRejected(t *testing.T) {
-	client := &fakeUpdater{current: "1.0.0", state: updater.StateIdle}
+	client := &fakeUpdater{current: "1.0.0", state: StateIdle}
 	service := NewService("1.0.0", client, nil)
 	service.operationMu.Lock()
 	defer service.operationMu.Unlock()
@@ -288,11 +277,11 @@ func TestConcurrentUpdateOperationIsRejected(t *testing.T) {
 func TestInstallStopsWhenPreUpdateCheckpointFails(t *testing.T) {
 	client := &fakeUpdater{
 		current: "1.0.0",
-		state:   updater.StateIdle,
-		release: &updater.Release{
+		state:   StateIdle,
+		release: &Release{
 			Version:      "1.1.0",
-			Verification: &updater.Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
-			Artifact:     updater.Artifact{Filename: "FancunSetup-1.1.0-windows-x64.exe", Filetype: "exe"},
+			Verification: &Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
+			Artifact:     Artifact{Filename: "FancunSetup-1.1.0-windows-x64.exe", Filetype: "exe"},
 		},
 	}
 	service := NewServiceWithPreparation("1.0.0", client, func(string) error {

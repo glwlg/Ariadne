@@ -28,23 +28,24 @@ import (
 	"fancun/internal/contracts"
 
 	"fancun/internal/filesearch"
-	"fancun/internal/fluidlauncher"
-	airplayui "fancun/internal/fluidtools/airplay"
-	apitestingui "fancun/internal/fluidtools/apitesting"
-	captureui "fancun/internal/fluidtools/capture"
-	clipboardui "fancun/internal/fluidtools/clipboard"
-	hostsui "fancun/internal/fluidtools/hosts"
-	"fancun/internal/fluidtools/jsoncmp"
-	"fancun/internal/fluidtools/netmon"
-	pinnedui "fancun/internal/fluidtools/pinned"
-	settingsui "fancun/internal/fluidtools/settings"
-	workflowui "fancun/internal/fluidtools/workflow"
-
 	"fancun/internal/hosts"
 	"fancun/internal/imageindex"
 	"fancun/internal/jsoncompare"
 	"fancun/internal/launchers"
+	"fancun/internal/launcherwindow"
 	"fancun/internal/migration"
+	"fancun/internal/mygolauncher"
+	airplayui "fancun/internal/mygotools/airplay"
+	apitestingui "fancun/internal/mygotools/apitesting"
+	captureui "fancun/internal/mygotools/capture"
+	clipboardui "fancun/internal/mygotools/clipboard"
+	hostsui "fancun/internal/mygotools/hosts"
+	"fancun/internal/mygotools/jsoncmp"
+	"fancun/internal/mygotools/netmon"
+	pinnedui "fancun/internal/mygotools/pinned"
+	settingsui "fancun/internal/mygotools/settings"
+	workflowui "fancun/internal/mygotools/workflow"
+	"fancun/internal/mygoui"
 	"fancun/internal/nativecapture"
 	"fancun/internal/networkmonitor"
 	"fancun/internal/ocr"
@@ -57,11 +58,10 @@ import (
 	"fancun/internal/secrets"
 	"fancun/internal/settings"
 	"fancun/internal/shell"
-
 	"fancun/internal/toolwindows"
 	"fancun/internal/workflows"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/egoist/mygo"
 )
 
 //go:embed assets/logo.png
@@ -128,6 +128,14 @@ func main() {
 	}
 	appService := apps.NewService()
 	fileSearchService := filesearch.NewService()
+	appService.SetIconHandlers(
+		func(path string) *contracts.IconAsset {
+			return fileSearchService.LookupCachedFileIcon(path, false)
+		},
+		func(path string) *contracts.IconAsset {
+			return fileSearchService.PreloadFileIcon(path, false)
+		},
+	)
 	launcherService := launchers.NewService()
 	captureService := capturehistory.NewService()
 	clipboardService := clipboardhistory.NewService(captureService)
@@ -239,40 +247,42 @@ func main() {
 	)
 
 	maintenanceCtx, stopMaintenance := context.WithCancel(context.Background())
-	app := application.New(application.Options{
-		Name:        "Fancun",
-		Description: "Fancun desktop productivity tools",
-		Icon:        appIcon,
-		Windows: application.WindowsOptions{
-			DisableQuitOnLastWindowClosed: true,
-		},
-		SingleInstance: shellManager.SingleInstanceOptions(),
-		OnShutdown: func() {
-			log.Println("Fancun shutting down")
-			stopMaintenance()
-			if result := airplayService.Stop(); !result.OK {
-				log.Printf("stop airplay: %s", result.Message)
+
+	mygo.App.SetName("Fancun")
+	mygo.App.SetVersion(appVersion)
+	mygo.App.SetLocale("zh-Hans")
+	if !shellManager.ConfigureSingleInstance() {
+		log.Println("Fancun single-instance lock already held; exiting")
+		return
+	}
+	// Stay resident in the system tray when all windows are closed or hidden.
+	mygo.App.OnWindowAllClosed(func() {})
+	mygo.App.OnQuit(func() {
+		log.Println("Fancun shutting down")
+		stopMaintenance()
+		if result := airplayService.Stop(); !result.OK {
+			log.Printf("stop airplay: %s", result.Message)
+		}
+		if err := shellManager.Stop(); err != nil {
+			log.Printf("stop shell: %v", err)
+		}
+		toolWindowService.Stop()
+		pinnedImageService.Stop()
+		if nativeCaptureManager != nil {
+			if err := nativeCaptureManager.Stop(); err != nil {
+				log.Printf("stop native capture host: %v", err)
 			}
-			if err := shellManager.Stop(); err != nil {
-				log.Printf("stop shell: %v", err)
-			}
-			toolWindowService.Stop()
-			pinnedImageService.Stop()
-			if nativeCaptureManager != nil {
-				if err := nativeCaptureManager.Stop(); err != nil {
-					log.Printf("stop native capture host: %v", err)
-				}
-			}
-			fileSearchService.Close()
-			clipboardService.StopWatcher()
-			captureService.Flush()
-			appdb.CloseAll()
-			if err := logService.Stop(); err != nil {
-				log.Printf("stop app log: %v", err)
-			}
-		},
+		}
+		fileSearchService.Close()
+		clipboardService.StopWatcher()
+		captureService.Flush()
+		appdb.CloseAll()
+		if err := logService.Stop(); err != nil {
+			log.Printf("stop app log: %v", err)
+		}
 	})
-	appUpdateService, err := appupdate.Configure(app.Updater, appVersion, func() error {
+
+	appUpdateService, err := appupdate.Configure(appVersion, func() error {
 		checkpoint := releaseService.CreateRollbackCheckpoint(release.BackupRequest{Reason: "pre_app_update:" + appVersion})
 		if !checkpoint.OK {
 			return fmt.Errorf("%s", checkpoint.Message)
@@ -282,26 +292,21 @@ func main() {
 	if err != nil {
 		log.Printf("configure updater: %v", err)
 	}
-	captureOverlayService.Attach(app)
+
 	readClipboardText := func() string {
-		if app.Clipboard == nil {
+		if !mygo.App.IsReady() {
 			return ""
 		}
-		text, _ := app.Clipboard.Text()
-		return text
+		return mygo.Clipboard.ReadText()
 	}
 	writeClipboardText := func(text string) bool {
-		if app.Clipboard == nil {
+		if !mygo.App.IsReady() {
 			return false
 		}
-		return app.Clipboard.SetText(text)
+		mygo.Clipboard.WriteText(text)
+		return true
 	}
-	search.RegisterProgressHandler(searchService, func(progress search.Progress) {
-		app.Event.Emit("fancun:search-progress", progress)
-	})
-	clipboardhistory.RegisterChangeHandler(clipboardService, func() {
-		app.Event.Emit("fancun:clipboard-updated")
-	})
+
 	capturehistory.RegisterDeleteHandler(captureService, func(ids []string) {
 		for _, id := range ids {
 			imageIndexService.RemoveBySource(imageindex.SourceCaptureHistory, id)
@@ -312,19 +317,19 @@ func main() {
 			imageIndexService.RemoveBySource(imageindex.SourceClipboardHistory, id)
 		}
 	})
-	pinnedImageService.SetWindowOpener(func(app *application.App, pin pinnedimage.PinnedImage) error {
-		pinnedui.OpenWindow(app, pinnedui.Deps{
+	pinnedImageService.SetWindowOpener(func(pin pinnedimage.PinnedImage) error {
+		pinnedui.OpenWindow(pinnedui.Deps{
 			Pinned:   pinnedImageService,
 			OCR:      ocrService,
 			CopyText: writeClipboardText,
 		}, pin)
 		return nil
 	})
-	pinnedImageService.Attach(app)
-	launcherController := fluidlauncher.NewController(fluidlauncher.Deps{
+
+	launcherController := mygolauncher.NewController(mygolauncher.Deps{
 		Search:     searchService,
 		FileSearch: fileSearchService,
-		ActionDeps: fluidlauncher.ActionDeps{
+		ActionDeps: mygolauncher.ActionDeps{
 			Platform:       platformService,
 			Capture:        captureService,
 			Clipboard:      clipboardService,
@@ -355,16 +360,21 @@ func main() {
 		OnDidResize: func() {
 			toolWindowService.NoteLauncherResize()
 		},
+		PlaceWindow: func(win *mygo.Window, expanded bool) {
+			w, h := launcherwindow.Size(expanded)
+			win.SetSize(w, h)
+			launcherwindow.ApplyPlacement(win, mygo.Screen.PrimaryDisplay())
+		},
 	})
 	toolWindowService.SetLauncherHost(toolwindows.LauncherHost{
 		CreateWindow: launcherController.CreateWindow,
 		OnShow:       launcherController.OnShow,
 		OnHide:       launcherController.OnHide,
 	})
-	toolWindowService.SetToolWindowContentFactory(func(view string) (application.Content, func(), bool) {
+	toolWindowService.SetToolWindowContentFactory(func(view string) (mygo.Content, func(*mygo.Window), func(), func(), bool) {
 		switch view {
 		case "network-monitor":
-			content, refresh := netmon.NewContent(netmon.Deps{
+			content, bind, refresh, cleanup := netmon.NewView(netmon.Deps{
 				Monitor:    networkMonitorService,
 				FileSearch: fileSearchService,
 				OpenMini:   func() bool { return toolWindowService.Open("network-mini").OK },
@@ -373,27 +383,27 @@ func main() {
 					return toolWindowService.NetworkMiniStatus().Visible
 				},
 			})
-			return content, refresh, true
+			return content, bind, refresh, cleanup, true
 		case "network-mini":
-			content, refresh := netmon.NewMiniContent(netmon.Deps{
+			content, bind, refresh, cleanup := netmon.NewMiniView(netmon.Deps{
 				Monitor:    networkMonitorService,
 				FileSearch: fileSearchService,
 			})
-			return content, refresh, true
+			return content, bind, refresh, cleanup, true
 		case "airplay":
-			content, refresh := airplayui.NewContent(airplayui.Deps{
+			content, bind, refresh, cleanup := airplayui.NewView(airplayui.Deps{
 				AirPlay:  airplayService,
 				CopyText: writeClipboardText,
 			})
-			return content, refresh, true
+			return content, bind, refresh, cleanup, true
 		case "json-compare":
-			content, refresh := jsoncmp.NewContent(jsoncmp.Deps{
+			content, bind, refresh, cleanup := jsoncmp.NewView(jsoncmp.Deps{
 				Compare:  jsonCompareService,
 				CopyText: writeClipboardText,
 			})
-			return content, refresh, true
+			return content, bind, refresh, cleanup, true
 		case "capture":
-			content, refresh := captureui.NewContent(captureui.Deps{
+			content, bind, refresh, cleanup := captureui.NewView(captureui.Deps{
 				Capture:            captureService,
 				Pinned:             pinnedImageService,
 				OCR:                ocrService,
@@ -409,30 +419,30 @@ func main() {
 					})
 				},
 			})
-			return content, refresh, true
+			return content, bind, refresh, cleanup, true
 		case "clipboard":
-			content, refresh := clipboardui.NewContent(clipboardui.Deps{
+			content, bind, refresh, cleanup := clipboardui.NewView(clipboardui.Deps{
 				Clipboard: clipboardService,
 				Pinned:    pinnedImageService,
 				OCR:       ocrService,
 				CopyText:  writeClipboardText,
 			})
-			return content, refresh, true
+			return content, bind, refresh, cleanup, true
 		case "hosts":
-			content, refresh := hostsui.NewContent(hostsui.Deps{
+			content, bind, refresh, cleanup := hostsui.NewView(hostsui.Deps{
 				Hosts:    hostsService,
 				CopyText: writeClipboardText,
 			})
-			return content, refresh, true
+			return content, bind, refresh, cleanup, true
 		case "workflow":
-			content, refresh := workflowui.NewContent(workflowui.Deps{
+			content, bind, refresh, cleanup := workflowui.NewView(workflowui.Deps{
 				Workflows:     workflowService,
 				ReadClipboard: readClipboardText,
 				CopyText:      writeClipboardText,
 			})
-			return content, refresh, true
+			return content, bind, refresh, cleanup, true
 		case "settings":
-			content, refresh := settingsui.NewContent(settingsui.Deps{
+			content, bind, refresh, cleanup := settingsui.NewView(settingsui.Deps{
 				Settings:    settingsService,
 				Secrets:     secretsService,
 				Plugins:     pluginService,
@@ -445,20 +455,20 @@ func main() {
 				OCR:         ocrService,
 				CopyText:    writeClipboardText,
 			})
-			return content, refresh, true
+			return content, bind, refresh, cleanup, true
 		case "api-testing":
-			content, refresh := apitestingui.NewContent(apitestingui.Deps{
+			content, bind, refresh, cleanup := apitestingui.NewView(apitestingui.Deps{
 				API:      apiTestingService,
 				CopyText: writeClipboardText,
 			})
-			return content, refresh, true
+			return content, bind, refresh, cleanup, true
 		default:
-			return nil, nil, false
+			return nil, nil, nil, nil, false
 		}
 	})
-	toolWindowService.Attach(app)
 
 	settings.RegisterChangeHandler(settingsService, func(next settings.AppSettings) {
+		mygoui.SetThemeMode(next.General.Theme)
 		shellManager.ApplyHotkeys(next.Hotkeys.ToggleWindow, next.Hotkeys.Screenshot, next.Hotkeys.PinClipboard)
 		if err := shellManager.ApplyAutostart(next.General.RunOnStartup); err != nil {
 			log.Printf("apply autostart: %v", err)
@@ -474,48 +484,56 @@ func main() {
 	applyFileSearchRuntime(fileSearchService, initialSettings.Search)
 	applyCaptureOverlayRuntime(captureOverlayService, initialSettings.Screenshot)
 	applyOCRAIRuntime(ocrService, initialSettings.AI)
-	shellManager.Attach(app, nil, trayIcon)
-	if err := shellManager.ApplyAutostart(settingsService.GetSettings().General.RunOnStartup); err != nil {
-		log.Printf("apply autostart: %v", err)
-	}
-	if nativeCaptureManager != nil {
-		go func() {
-			if err := nativeCaptureManager.Start(); err != nil {
-				log.Printf("start native capture host: %v", err)
-			}
-		}()
-	}
-	deferStartupMaintenance(func() {
-		latest := settingsService.GetSettings()
-		applyOCRAIRuntime(ocrService, latest.AI)
-		clipboardService.ApplyWatcherSettings(latest.History.PrivacyMode, latest.History.ClipboardEnabled)
-		// Run user-visible readiness tasks concurrently ahead of retention & thumbnail backfill.
-		go appService.Shortcuts()
-		go toolwindows.WarmLauncher(toolWindowService)
-		go fileSearchService.StartIndexing()
 
-		applyRetentionPolicies(captureService, clipboardService, imageIndexService, latest.History)
-		capturehistory.BackfillThumbnails(captureService)
-		clipboardhistory.BackfillThumbnails(clipboardService)
-		captureService.PruneOrphanFiles(10 * time.Minute)
-		clipboardService.PruneOrphanFiles(10 * time.Minute)
-		searchService.PruneUsage(2000, 180*24*time.Hour)
-		if err := appdb.Maintain(settingsService.ConfigPath()); err != nil {
-			log.Printf("sqlite startup maintain: %v", err)
+	mygo.App.WhenReady(func() {
+		mygoui.SetThemeMode(initialSettings.General.Theme)
+		captureOverlayService.Attach()
+		pinnedImageService.Attach()
+		toolWindowService.Attach()
+		shellManager.Attach(trayIcon)
+		if err := shellManager.ApplyAutostart(initialSettings.General.RunOnStartup); err != nil {
+			log.Printf("apply autostart: %v", err)
 		}
-		startPeriodicMaintenance(maintenanceCtx, 6*time.Hour, func() {
-			current := settingsService.GetSettings()
-			applyRetentionPolicies(captureService, clipboardService, imageIndexService, current.History)
+		if nativeCaptureManager != nil {
+			go func() {
+				if err := nativeCaptureManager.Start(); err != nil {
+					log.Printf("start native capture host: %v", err)
+				}
+			}()
+		}
+		deferStartupMaintenance(func() {
+			latest := settingsService.GetSettings()
+			applyOCRAIRuntime(ocrService, latest.AI)
+			clipboardService.ApplyWatcherSettings(latest.History.PrivacyMode, latest.History.ClipboardEnabled)
+			// Run user-visible readiness tasks concurrently ahead of retention & thumbnail backfill.
+			go appService.Shortcuts()
+			go toolwindows.WarmLauncher(toolWindowService)
+			go fileSearchService.StartIndexing()
+			go appService.Warmup()
+
+			applyRetentionPolicies(captureService, clipboardService, imageIndexService, latest.History)
+			capturehistory.BackfillThumbnails(captureService)
+			clipboardhistory.BackfillThumbnails(clipboardService)
 			captureService.PruneOrphanFiles(10 * time.Minute)
 			clipboardService.PruneOrphanFiles(10 * time.Minute)
 			searchService.PruneUsage(2000, 180*24*time.Hour)
 			if err := appdb.Maintain(settingsService.ConfigPath()); err != nil {
-				log.Printf("sqlite periodic maintain: %v", err)
+				log.Printf("sqlite startup maintain: %v", err)
 			}
+			startPeriodicMaintenance(maintenanceCtx, 6*time.Hour, func() {
+				current := settingsService.GetSettings()
+				applyRetentionPolicies(captureService, clipboardService, imageIndexService, current.History)
+				captureService.PruneOrphanFiles(10 * time.Minute)
+				clipboardService.PruneOrphanFiles(10 * time.Minute)
+				searchService.PruneUsage(2000, 180*24*time.Hour)
+				if err := appdb.Maintain(settingsService.ConfigPath()); err != nil {
+					log.Printf("sqlite periodic maintain: %v", err)
+				}
+			})
 		})
 	})
 
-	if err := app.Run(); err != nil {
+	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
 }

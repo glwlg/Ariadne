@@ -2,11 +2,11 @@
 
 package toolwindows
 
-import "github.com/wailsapp/wails/v3/pkg/application"
+import "github.com/egoist/mygo"
 
-func applyNetworkMiniTaskbarOwner(window application.Window) {}
+func applyNetworkMiniTaskbarOwner(window *mygo.Window) {}
 
-func refreshNetworkMiniTaskbarLayer(window application.Window) {}
+func refreshNetworkMiniTaskbarLayer(window *mygo.Window) {}
 
 func networkMiniTaskbarForegroundActive() bool { return false }
 
@@ -15,10 +15,10 @@ func watchNetworkMiniTaskbarForeground(stop <-chan struct{}, onTaskbarForeground
 	return nil
 }
 
-func isOrdinaryWindowAlive(window application.Window) bool { return window != nil }
+func isOrdinaryWindowAlive(window *mygo.Window) bool { return window != nil && !window.IsDestroyed() }
 
 func releaseOrdinaryWindowIcons() {}
 
-func enableOrdinaryWindowTaskbarToggle(window application.Window) {}
+func enableOrdinaryWindowTaskbarToggle(window *mygo.Window) {}
 
-func setOrdinaryWindowIcon(window application.Window, icon []byte) {}
+func setOrdinaryWindowIcon(window *mygo.Window, icon []byte) {}

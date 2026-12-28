@@ -9,7 +9,7 @@ import (
 	"fancun/internal/nativecapture"
 	"fancun/internal/networkmonitor"
 
-	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/egoist/mygo"
 )
 
 func TestNativeNetworkMiniVisibilityRespectsCloseCaptureAndFullscreen(t *testing.T) {
@@ -30,10 +30,10 @@ func TestNativeNetworkMiniVisibilityRespectsCloseCaptureAndFullscreen(t *testing
 }
 
 func TestNativeNetworkMiniPlacementUsesPhysicalPixelsOnScaledSecondaryMonitor(t *testing.T) {
-	screen := &application.Screen{
-		Bounds:         application.Rect{X: -1280, Y: -100, Width: 1280, Height: 720},
-		WorkArea:       application.Rect{X: -1280, Y: -100, Width: 1280, Height: 680},
-		PhysicalBounds: application.Rect{X: -1920, Y: -150, Width: 1920, Height: 1080},
+	screen := &screenInfo{
+		Bounds:         mygo.Rectangle{X: -1280, Y: -100, Width: 1280, Height: 720},
+		WorkArea:       mygo.Rectangle{X: -1280, Y: -100, Width: 1280, Height: 680},
+		PhysicalBounds: mygo.Rectangle{X: -1920, Y: -150, Width: 1920, Height: 1080},
 	}
 	frame := nativeNetworkMiniFrame(screen, "top-left")
 	if frame.X != -1911 || frame.Y != -141 || frame.Width != networkMiniWidth*3/2 || frame.Height != networkMiniHeight*3/2 {

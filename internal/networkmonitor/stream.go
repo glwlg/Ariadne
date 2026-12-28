@@ -4,8 +4,6 @@ import (
 	"context"
 	"strings"
 	"time"
-
-	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 const (
@@ -28,12 +26,6 @@ type telemetryStream interface {
 	Context() context.Context
 	ReceiveJSON(value any) error
 	SendJSON(value any) error
-}
-
-func HandleTelemetryStream(service *Service, connection *application.StreamConn) {
-	if service != nil {
-		service.serveTelemetryStream(connection)
-	}
 }
 
 func (s *Service) serveTelemetryStream(connection telemetryStream) {

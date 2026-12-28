@@ -1,6 +1,6 @@
 package launcherwindow
 
-import "github.com/wailsapp/wails/v3/pkg/application"
+import "github.com/egoist/mygo"
 
 const (
 	Width           = 1080
@@ -15,25 +15,25 @@ func Size(expanded bool) (int, int) {
 	return Width, CollapsedHeight
 }
 
-func ReservedRelativePosition(screen *application.Screen) (int, int, bool) {
-	if screen == nil {
+func usableWorkRect(display mygo.Display) (mygo.Rectangle, bool) {
+	if display.WorkArea.Width > 0 && display.WorkArea.Height > 0 {
+		return display.WorkArea, true
+	}
+	if display.Bounds.Width > 0 && display.Bounds.Height > 0 {
+		return display.Bounds, true
+	}
+	return mygo.Rectangle{}, false
+}
+
+// ReservedRelativePosition computes the top-left offset relative to the display work area
+// reserving vertical room for ExpandedHeight so expanding never shifts the input bar.
+func ReservedRelativePosition(display mygo.Display) (int, int, bool) {
+	work, ok := usableWorkRect(display)
+	if !ok {
 		return 0, 0, false
 	}
-	workWidth := screen.WorkArea.Width
-	workHeight := screen.WorkArea.Height
-	if workWidth <= 0 || workHeight <= 0 {
-		workWidth = screen.Bounds.Width
-		workHeight = screen.Bounds.Height
-	}
-	if workWidth <= 0 || workHeight <= 0 {
-		workWidth = screen.Size.Width
-		workHeight = screen.Size.Height
-	}
-	if workWidth <= 0 || workHeight <= 0 {
-		return 0, 0, false
-	}
-	x := (workWidth - Width) / 2
-	y := (workHeight - ExpandedHeight) / 2
+	x := (work.Width - Width) / 2
+	y := (work.Height - ExpandedHeight) / 2
 	if x < 0 {
 		x = 0
 	}
@@ -43,36 +43,45 @@ func ReservedRelativePosition(screen *application.Screen) (int, int, bool) {
 	return x, y, true
 }
 
-func InitialPlacement(screen *application.Screen) (application.WindowStartPosition, int, int, *application.Screen) {
-	x, y, ok := ReservedRelativePosition(screen)
+// ReservedPosition computes the absolute DIP screen coordinates for the launcher on display.
+func ReservedPosition(display mygo.Display) (int, int, bool) {
+	work, ok := usableWorkRect(display)
 	if !ok {
-		return application.WindowCentered, 0, 0, nil
+		return 0, 0, false
 	}
-	return application.WindowXY, x, y, screen
+	rx, ry, ok := ReservedRelativePosition(display)
+	if !ok {
+		return 0, 0, false
+	}
+	return work.X + rx, work.Y + ry, true
 }
 
-func ApplyPlacement(window application.Window, screen *application.Screen) {
-	if window == nil {
+func ApplyPlacement(window *mygo.Window, fallback mygo.Display) {
+	if window == nil || window.IsDestroyed() {
 		return
 	}
-	if current, err := window.GetScreen(); err == nil {
-		if x, y, ok := ReservedRelativePosition(current); ok {
-			window.SetRelativePosition(x, y)
-			return
+	if mygo.App.IsReady() {
+		bounds := window.Bounds()
+		if bounds.Width > 0 && bounds.Height > 0 {
+			if current := mygo.Screen.DisplayMatching(bounds); current.Bounds.Width > 0 && current.Bounds.Height > 0 {
+				if x, y, ok := ReservedPosition(current); ok {
+					window.SetPosition(x, y)
+					return
+				}
+			}
 		}
 	}
-	if x, y, ok := ReservedRelativePosition(screen); ok {
-		window.SetScreen(screen)
-		window.SetRelativePosition(x, y)
+	if x, y, ok := ReservedPosition(fallback); ok {
+		window.SetPosition(x, y)
 		return
 	}
 	window.Center()
 }
 
-func ApplyCollapsed(window application.Window, screen *application.Screen) {
-	if window == nil {
+func ApplyCollapsed(window *mygo.Window, fallback mygo.Display) {
+	if window == nil || window.IsDestroyed() {
 		return
 	}
 	window.SetSize(Width, CollapsedHeight)
-	ApplyPlacement(window, screen)
+	ApplyPlacement(window, fallback)
 }

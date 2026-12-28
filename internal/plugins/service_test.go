@@ -193,6 +193,28 @@ func TestJSONPluginMatchesLegacyDumpSemantics(t *testing.T) {
 	}
 }
 
+func TestJSONPluginPreservesLargeIntegerWithoutScientificNotation(t *testing.T) {
+	service := NewService()
+	bigInt := "123122312312312312312321312312312312312312321"
+	results := service.Search(`json {"qwe":` + bigInt + `,"snowflake":1827364519283746519}`)
+	if len(results) < 2 {
+		t.Fatalf("expected format and minify results, got %#v", results)
+	}
+	joined := joinResultText(results)
+	for _, want := range []string{
+		`"qwe": ` + bigInt,
+		`"snowflake": 1827364519283746519`,
+		`{"qwe":` + bigInt + `,"snowflake":1827364519283746519}`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected exact integer %q in results:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "e+") || strings.Contains(joined, "E+") {
+		t.Fatalf("did not expect scientific notation in results:\n%s", joined)
+	}
+}
+
 func TestBase64PluginMatchesLegacyUTF8DecodeSemantics(t *testing.T) {
 	service := NewService()
 	textResults := service.Search("base64 5L2g5aW9")

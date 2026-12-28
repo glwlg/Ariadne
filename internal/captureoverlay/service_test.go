@@ -369,7 +369,7 @@ func TestOverlaySessionsSplitAndCropPerDisplay(t *testing.T) {
 		{X: -100, Y: 0, Width: 100, Height: 80},
 	}
 
-	sessions, err := service.overlaySessionsForDisplayBounds(nil, raw, virtual, displayNativeBounds(virtual, displays), true)
+	sessions, err := service.overlaySessionsForDisplayBounds(raw, virtual, displayNativeBounds(virtual, displays), true)
 	if err != nil {
 		t.Fatalf("expected display sessions: %v", err)
 	}
@@ -432,7 +432,7 @@ func TestOverlaySessionsCaptureEachDisplayDirectly(t *testing.T) {
 		captureOverlayRegionPNG = originalCapture
 	}()
 
-	sessions, err := service.overlaySessionsForCapturedDisplays(nil, displays, true)
+	sessions, err := service.overlaySessionsForCapturedDisplays(displays, true)
 	if err != nil {
 		t.Fatalf("expected captured display sessions: %v", err)
 	}
@@ -1041,7 +1041,7 @@ func TestOverlaySessionsReuseVirtualPNGForSingleDisplay(t *testing.T) {
 	virtual := capturehistory.ScreenBounds{X: 0, Y: 0, Width: 1280, Height: 720}
 	raw := []byte("already-encoded-png")
 
-	sessions, err := service.overlaySessionsForDisplayBounds(nil, raw, virtual, []capturehistory.ScreenBounds{virtual}, false)
+	sessions, err := service.overlaySessionsForDisplayBounds(raw, virtual, []capturehistory.ScreenBounds{virtual}, false)
 	if err != nil {
 		t.Fatalf("expected single-display session to reuse existing PNG: %v", err)
 	}
@@ -1084,7 +1084,7 @@ func BenchmarkOverlaySessionsForSingleDisplay(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		sessions, err := service.overlaySessionsForDisplayBounds(nil, raw, virtual, displays, false)
+		sessions, err := service.overlaySessionsForDisplayBounds(raw, virtual, displays, false)
 		if err != nil {
 			b.Fatalf("expected display sessions: %v", err)
 		}

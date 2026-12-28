@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/Masterminds/semver/v3"
-	"github.com/wailsapp/wails/v3/pkg/updater"
 )
 
 const (
@@ -19,10 +18,10 @@ const (
 )
 
 type updaterClient interface {
-	Check(context.Context) (*updater.Release, error)
+	Check(context.Context) (*Release, error)
 	DownloadAndInstall(context.Context) error
 	DownloadedPath() string
-	State() updater.State
+	State() State
 	CurrentVersion() string
 }
 
@@ -58,16 +57,13 @@ type Service struct {
 	updater           updaterClient
 	launch            installerLauncher
 	prepare           func() error
-	available         *updater.Release
+	available         *Release
 	installerLaunched bool
 	message           string
 	lastError         string
 }
 
-func New(currentVersion string, client *updater.Updater) *Service {
-	if client == nil {
-		return NewService(currentVersion, nil, launchInstaller)
-	}
+func New(currentVersion string, client updaterClient) *Service {
 	return NewService(currentVersion, client, launchInstaller)
 }
 
@@ -94,7 +90,7 @@ func (s *Service) Status() Status {
 	lastError := s.lastError
 	s.mu.RUnlock()
 
-	state := updater.StateUnconfigured
+	state := StateUnconfigured
 	if client != nil {
 		state = client.State()
 		if currentVersion == "" {
@@ -113,7 +109,7 @@ func (s *Service) Status() Status {
 	}
 	if available != nil {
 		status.UpdateAvailable = true
-		status.CanInstall = enabled && state == updater.StateAvailable
+		status.CanInstall = enabled && state == StateAvailable
 		status.AvailableVersion = available.Version
 		status.ReleaseName = available.Name
 		status.ReleaseNotes = available.Notes
@@ -235,9 +231,9 @@ func updateVersionEnabled(version string) bool {
 	return err == nil
 }
 
-func busyState(state updater.State) bool {
+func busyState(state State) bool {
 	switch state {
-	case updater.StateChecking, updater.StateDownloading, updater.StateVerifying, updater.StateInstalling:
+	case StateChecking, StateDownloading, StateVerifying, StateInstalling:
 		return true
 	default:
 		return false
@@ -249,7 +245,7 @@ func isSetupArtifact(name string) bool {
 	return strings.HasPrefix(name, "fancunsetup-") && strings.HasSuffix(name, "-windows-x64.exe")
 }
 
-func hasSHA256Verification(release *updater.Release) bool {
+func hasSHA256Verification(release *Release) bool {
 	if release == nil || release.Verification == nil {
 		return false
 	}
