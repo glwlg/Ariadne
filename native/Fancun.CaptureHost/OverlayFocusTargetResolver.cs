@@ -69,4 +69,10 @@ internal static class OverlayFocusTargetResolver
         }
         return !isWindowActive || !isOverlayKeyboardFocusWithin;
     }
+
+    public static bool ShouldRestorePreCaptureForeground(string? action)
+    {
+        return !string.Equals(action, "record", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(action, "scroll", StringComparison.OrdinalIgnoreCase);
+    }
 }

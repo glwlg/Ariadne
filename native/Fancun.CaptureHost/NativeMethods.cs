@@ -571,6 +571,30 @@ internal static partial class NativeMethods
         }
     }
 
+    public static IntPtr CurrentExternalForegroundWindow()
+    {
+        var hwnd = GetForegroundWindow();
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd))
+        {
+            return IntPtr.Zero;
+        }
+        _ = GetWindowThreadProcessId(hwnd, out var pid);
+        if (pid == 0 || pid == (uint)Environment.ProcessId)
+        {
+            return IntPtr.Zero;
+        }
+        return hwnd;
+    }
+
+    public static void RestoreForegroundIfVisible(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd))
+        {
+            return;
+        }
+        _ = SetForegroundWindow(hwnd);
+    }
+
     public static void RestoreAndFocusWindow(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero || !IsWindow(hwnd))

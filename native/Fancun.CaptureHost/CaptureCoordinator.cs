@@ -4,6 +4,8 @@ internal static class CaptureCoordinator
 {
     public static async Task<CaptureResponse> CaptureAsync(CaptureRequest request)
     {
+        var preCaptureForeground = NativeMethods.CurrentExternalForegroundWindow();
+
         IReadOnlyList<WindowCandidate> snapCandidates;
         try
         {
@@ -51,6 +53,10 @@ internal static class CaptureCoordinator
         windows[targetIndex].ClaimKeyboardFocus();
 
         var result = await completion.Task;
+        if (OverlayFocusTargetResolver.ShouldRestorePreCaptureForeground(result.Action))
+        {
+            NativeMethods.RestoreForegroundIfVisible(preCaptureForeground);
+        }
         foreach (var window in windows)
         {
             window.CloseFromCoordinator();

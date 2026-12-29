@@ -136,6 +136,11 @@ internal static class Program
                     isWindowActive: true,
                     isOverlayKeyboardFocusWithin: true),
                 "pointer move does not steal focus from active text annotation editor");
+            AssertEqual(true, OverlayFocusTargetResolver.ShouldRestorePreCaptureForeground("pin"), "pin restores pre-capture foreground window");
+            AssertEqual(true, OverlayFocusTargetResolver.ShouldRestorePreCaptureForeground("copy"), "copy restores pre-capture foreground window");
+            AssertEqual(true, OverlayFocusTargetResolver.ShouldRestorePreCaptureForeground(""), "cancel restores pre-capture foreground window");
+            AssertEqual(false, OverlayFocusTargetResolver.ShouldRestorePreCaptureForeground("record"), "record keeps focus for recording session");
+            AssertEqual(false, OverlayFocusTargetResolver.ShouldRestorePreCaptureForeground("scroll"), "scroll keeps focus for scroll session");
 
             AssertEqual(
                 OverlayClipboardMode.DirectNativeWrite,
