@@ -46,7 +46,7 @@ func (stubExecutor) Execute(keyword string, query string) []contracts.SearchResu
 func newTestWorkflowService(t *testing.T) *workflows.Service {
 	t.Helper()
 	dir := t.TempDir()
-	return workflows.NewServiceWithPaths(filepath.Join(dir, "workflows.json"), "", stubExecutor{})
+	return workflows.NewServiceWithPath(filepath.Join(dir, "workflows.json"), stubExecutor{})
 }
 
 func TestNewViewContractAndCleanup(t *testing.T) {

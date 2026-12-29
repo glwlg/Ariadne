@@ -201,7 +201,7 @@ func TestSearchAggregatesCaptureHistory(t *testing.T) {
 
 func TestSearchAggregatesWorkflowMacros(t *testing.T) {
 	pluginService := plugins.NewService()
-	workflowService := workflows.NewServiceWithPaths(filepath.Join(t.TempDir(), "workflows.json"), "", pluginService)
+	workflowService := workflows.NewServiceWithPath(filepath.Join(t.TempDir(), "workflows.json"), pluginService)
 	service := NewServiceWithState(NewStateStore(""), workflowService, pluginService)
 
 	response := service.Search(context.Background(), "wf clip-md5 smoke")

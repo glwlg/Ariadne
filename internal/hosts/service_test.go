@@ -20,7 +20,7 @@ func TestHostsPreviewMergesEnabledProfilesAndDetectsConflicts(t *testing.T) {
 	if err := os.WriteFile(hostsPath, []byte("127.0.0.1 localhost\n"+legacyStartMarker+"\n1.1.1.1 old.local\n"+legacyEndMarker+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	service := NewServiceWithPaths(configPath, hostsPath, "")
+	service := NewServiceWithPaths(configPath, hostsPath)
 	service.Upsert(Profile{ID: "alpha", Title: "Alpha", Content: "10.0.0.1 app.local\n10.0.0.2 app.local\n", Enabled: true, Type: localProfile})
 
 	preview := service.PreviewApply()
@@ -43,11 +43,11 @@ func TestHostsProfilesPersistAndSystemProfileIsNotRemoved(t *testing.T) {
 	if err := os.WriteFile(hostsPath, []byte("127.0.0.1 localhost\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	service := NewServiceWithPaths(configPath, hostsPath, "")
+	service := NewServiceWithPaths(configPath, hostsPath)
 	service.Upsert(Profile{ID: "dev", Title: "Dev", Content: "127.0.0.1 dev.local", Enabled: true, Type: localProfile})
 	service.Remove(systemProfileID)
 
-	reloaded := NewServiceWithPaths(configPath, hostsPath, "")
+	reloaded := NewServiceWithPaths(configPath, hostsPath)
 	status := reloaded.Status()
 	if status.Count != 2 || status.EnabledCount != 1 {
 		t.Fatalf("expected system + one enabled profile, got %#v", status)
@@ -69,7 +69,7 @@ func TestHostsRemoteFetchUpdatesProfile(t *testing.T) {
 	}))
 	defer server.Close()
 
-	service := NewServiceWithPaths(configPath, hostsPath, "")
+	service := NewServiceWithPaths(configPath, hostsPath)
 	service.Upsert(Profile{ID: "remote", Title: "Remote", Type: remoteProfile, URL: server.URL})
 	status := service.FetchRemote("remote")
 
@@ -95,7 +95,7 @@ func TestHostsApplyRequiresConfirmationBeforeWrite(t *testing.T) {
 	if err := os.WriteFile(hostsPath, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	service := NewServiceWithPaths(configPath, hostsPath, "")
+	service := NewServiceWithPaths(configPath, hostsPath)
 	service.Upsert(Profile{ID: "dev", Title: "Dev", Content: "127.0.0.1 dev.local", Enabled: true, Type: localProfile})
 
 	result := service.ApplyEnabledProfiles(false)
@@ -133,7 +133,7 @@ func TestHostsUpsertRejectsEmptyTitleWithExplicitError(t *testing.T) {
 	if err := os.WriteFile(hostsPath, []byte("127.0.0.1 localhost\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	service := NewServiceWithPaths(configPath, hostsPath, "")
+	service := NewServiceWithPaths(configPath, hostsPath)
 
 	status := service.Upsert(Profile{Title: "   ", Content: "127.0.0.1 empty.local"})
 	if status.LastSaveError == "" {
@@ -152,7 +152,7 @@ func TestHostsUpsertRejectsEmptyTitleWithExplicitError(t *testing.T) {
 	if status.LastSaveError == "" {
 		t.Fatal("expected explicit LastSaveError when clearing title on existing profile")
 	}
-	reloaded := NewServiceWithPaths(configPath, hostsPath, "")
+	reloaded := NewServiceWithPaths(configPath, hostsPath)
 	for _, profile := range reloaded.List() {
 		if profile.ID == "dev" && (profile.Title != "Dev" || profile.Content != "127.0.0.1 dev.local") {
 			t.Fatalf("existing profile was overwritten despite empty title: %#v", profile)
@@ -168,7 +168,7 @@ func TestHostsApplyCreatesBackupAndRollbackRestoresOriginal(t *testing.T) {
 	if err := os.WriteFile(hostsPath, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	service := NewServiceWithPaths(configPath, hostsPath, "")
+	service := NewServiceWithPaths(configPath, hostsPath)
 	if status := service.Status(); status.CanRollback || status.LastBackupAt != "" {
 		t.Fatalf("expected no rollback available before apply, got %#v", status)
 	}
@@ -189,7 +189,7 @@ func TestHostsApplyCreatesBackupAndRollbackRestoresOriginal(t *testing.T) {
 		t.Fatalf("expected applied rule in hosts file: %q", string(raw))
 	}
 
-	reloaded := NewServiceWithPaths(configPath, hostsPath, "")
+	reloaded := NewServiceWithPaths(configPath, hostsPath)
 	status := reloaded.Status()
 	if !status.CanRollback || status.LastBackupAt == "" {
 		t.Fatalf("expected persisted rollback availability after apply, got %#v", status)
@@ -219,7 +219,7 @@ func TestHostsFailedApplyDoesNotLeaveFalseRollbackBackup(t *testing.T) {
 	if err := os.WriteFile(hostsPath, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	service := NewServiceWithPaths(configPath, hostsPath, "")
+	service := NewServiceWithPaths(configPath, hostsPath)
 	service.Upsert(Profile{ID: "dev", Title: "Dev", Content: "127.0.0.1 dev.local", Enabled: true, Type: localProfile})
 	service.writeHosts = func(string, string) error {
 		return errors.New("用户取消了管理员授权")

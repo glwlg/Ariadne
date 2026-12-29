@@ -54,12 +54,10 @@ type Workflow struct {
 }
 
 type Status struct {
-	Path           string     `json:"path"`
-	LegacyPath     string     `json:"legacyPath"`
-	Count          int        `json:"count"`
-	LastSaveError  string     `json:"lastSaveError,omitempty"`
-	LegacyImported bool       `json:"legacyImported"`
-	Workflows      []Workflow `json:"workflows"`
+	Path          string     `json:"path"`
+	Count         int        `json:"count"`
+	LastSaveError string     `json:"lastSaveError,omitempty"`
+	Workflows     []Workflow `json:"workflows"`
 }
 
 type RunRequest struct {
@@ -109,14 +107,12 @@ type ImportResult struct {
 }
 
 type Service struct {
-	mu             sync.RWMutex
-	path           string
-	legacyPath     string
-	workflows      []Workflow
-	removed        map[string]bool
-	executor       CommandExecutor
-	lastSaveError  string
-	legacyImported bool
+	mu            sync.RWMutex
+	path          string
+	workflows     []Workflow
+	removed       map[string]bool
+	executor      CommandExecutor
+	lastSaveError string
 }
 
 type workflowExportPayload struct {
@@ -127,16 +123,15 @@ type workflowExportPayload struct {
 }
 
 func NewService(executor CommandExecutor) *Service {
-	return NewServiceWithPaths(defaultPath(), defaultLegacyPath(), executor)
+	return NewServiceWithPath(defaultPath(), executor)
 }
 
-func NewServiceWithPaths(path string, legacyPath string, executor CommandExecutor) *Service {
+func NewServiceWithPath(path string, executor CommandExecutor) *Service {
 	service := &Service{
-		path:       path,
-		legacyPath: legacyPath,
-		workflows:  defaultWorkflows(),
-		removed:    map[string]bool{},
-		executor:   executor,
+		path:      path,
+		workflows: defaultWorkflows(),
+		removed:   map[string]bool{},
+		executor:  executor,
 	}
 	service.load()
 	return service
@@ -453,12 +448,10 @@ func (s *Service) find(id string) (Workflow, bool) {
 
 func (s *Service) statusLocked() Status {
 	return Status{
-		Path:           firstNonEmpty(appdb.DatabasePathForPath(s.path), s.path),
-		LegacyPath:     s.legacyPath,
-		Count:          len(s.workflows),
-		LastSaveError:  s.lastSaveError,
-		LegacyImported: s.legacyImported,
-		Workflows:      cloneWorkflows(s.workflows),
+		Path:          firstNonEmpty(appdb.DatabasePathForPath(s.path), s.path),
+		Count:         len(s.workflows),
+		LastSaveError: s.lastSaveError,
+		Workflows:     cloneWorkflows(s.workflows),
 	}
 }
 
@@ -474,17 +467,6 @@ func (s *Service) load() {
 			removedIDs = append(removedIDs, id)
 		}
 		s.applyState(state.Workflows, removedIDs)
-		return
-	}
-
-	if legacy, imported := importLegacyWorkflows(s.legacyPath); imported {
-		s.workflows = legacy
-		s.legacyImported = true
-		s.lastSaveError = ""
-		if err := s.saveLocked(); err != nil {
-			s.lastSaveError = err.Error()
-		}
-		sortWorkflows(s.workflows)
 		return
 	}
 
@@ -809,27 +791,6 @@ func failedRun(workflow Workflow, message string, steps []StepRun) RunResult {
 	}
 }
 
-func importLegacyWorkflows(path string) ([]Workflow, bool) {
-	if path == "" {
-		return nil, false
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, false
-	}
-	var config struct {
-		Workflows []Workflow `json:"workflows"`
-	}
-	if json.Unmarshal(raw, &config) != nil {
-		return nil, false
-	}
-	normalized := normalizeWorkflows(config.Workflows)
-	if len(normalized) == 0 {
-		return nil, false
-	}
-	return normalized, true
-}
-
 func parseWorkflowImport(raw string) ([]Workflow, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -996,14 +957,6 @@ func defaultPath() string {
 		base = "."
 	}
 	return filepath.Join(base, "Fancun", "workflows.json")
-}
-
-func defaultLegacyPath() string {
-	appData := os.Getenv("APPDATA")
-	if appData == "" {
-		return ""
-	}
-	return filepath.Join(appData, "x-tools", "config.json")
 }
 
 func firstNonEmpty(values ...string) string {

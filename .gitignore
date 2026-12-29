@@ -7,7 +7,7 @@ bin/
 app_archive.zip
 *.syso
 
-# Local debugging, audits, and generated design/wiki artifacts
+# Local debugging, audits, and generated artifacts
 /.codex-tmp/
 /.codex-audit/
 /.qoder/repowiki/
@@ -18,25 +18,8 @@ app_archive.zip
 **/bin/
 **/obj/
 
-# Python-generated files retained for the archived x-tools code.
-__pycache__/
-*.py[oc]
-wheels/
-*.egg-info
-
-# Virtual environments
-.venv/
-legacy/x-tools-python/.venv/
-
-# Frontend dependencies and build output
-frontend/node_modules/
-frontend/dist/
-
 # Local git worktrees
 .worktrees/
 
 # Codex local environment configs
 .codex/environments/
-
-# Pre-replacement Ariadne generated leftovers
-experiments/ariadne/

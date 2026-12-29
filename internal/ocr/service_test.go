@@ -253,46 +253,15 @@ func TestOCRCommandEnvForcesUTF8(t *testing.T) {
 	}
 }
 
-func TestDetectStatusDoesNotUseRepoVenvUnlessOptedIn(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "pyproject.toml"), "[project]\nname='x-tools'\n")
-	writeFile(t, filepath.Join(root, "uv.lock"), "")
-	repoPython := repoPythonPath(root)
-	writeFile(t, repoPython, "")
-	chdir(t, root)
-	t.Setenv("PATH", "")
-	t.Setenv("LOCALAPPDATA", filepath.Join(root, "local"))
-	t.Setenv("APPDATA", filepath.Join(root, "roaming"))
-	t.Setenv("FANCUN_OCR_HOME", "")
-	t.Setenv("FANCUN_OCR_PYTHON", "")
-	t.Setenv("FANCUN_OCR_ALLOW_REPO_PYTHON", "")
-
-	status := NewService(nil, nil).detectStatus()
-	if status.Available || strings.EqualFold(status.PythonPath, repoPython) {
-		t.Fatalf("repo .venv should not be used by default, got %#v", status)
-	}
-
-	t.Setenv("FANCUN_OCR_ALLOW_REPO_PYTHON", "1")
-	status = NewService(nil, nil).detectStatus()
-	if !status.Available || !strings.EqualFold(status.PythonPath, repoPython) {
-		t.Fatalf("repo .venv should be used only when explicitly enabled, got %#v want %s", status, repoPython)
-	}
-}
-
 func TestDetectStatusPrefersFancunOCRRuntime(t *testing.T) {
 	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "pyproject.toml"), "[project]\nname='x-tools'\n")
-	writeFile(t, filepath.Join(root, "uv.lock"), "")
-	writeFile(t, repoPythonPath(root), "")
 	localPython := filepath.Join(root, "local", "Fancun", "ocr-python", "python.exe")
 	writeFile(t, localPython, "")
-	chdir(t, root)
 	t.Setenv("PATH", "")
 	t.Setenv("LOCALAPPDATA", filepath.Join(root, "local"))
 	t.Setenv("APPDATA", filepath.Join(root, "roaming"))
 	t.Setenv("FANCUN_OCR_HOME", "")
 	t.Setenv("FANCUN_OCR_PYTHON", "")
-	t.Setenv("FANCUN_OCR_ALLOW_REPO_PYTHON", "1")
 
 	status := NewService(nil, nil).detectStatus()
 	if !status.Available || !strings.EqualFold(status.PythonPath, localPython) {
@@ -321,27 +290,6 @@ func writeFile(t *testing.T, path string, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
-}
-
-func chdir(t *testing.T, dir string) {
-	t.Helper()
-	old, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chdir(old)
-	})
-}
-
-func repoPythonPath(root string) string {
-	if os.PathSeparator == '\\' {
-		return filepath.Join(root, ".venv", "Scripts", "python.exe")
-	}
-	return filepath.Join(root, ".venv", "bin", "python")
 }
 
 type fakeCaptures struct {

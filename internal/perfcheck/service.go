@@ -54,12 +54,6 @@ func normalizeOptions(options Options) Options {
 	if options.ReleaseZipPath == "" {
 		options.ReleaseZipPath = filepath.Join("dist", "release", "fancun-dev-windows-x64.zip")
 	}
-	if options.LegacyInstallerPath == "" {
-		options.LegacyInstallerPath = filepath.Join("..", "..", "dist", "x-tools-setup.exe")
-	}
-	if options.LegacyDistPath == "" {
-		options.LegacyDistPath = filepath.Join("..", "..", "dist", "x-tools")
-	}
 	if options.Iterations <= 0 {
 		options.Iterations = 3
 	}
@@ -73,25 +67,10 @@ func normalizeOptions(options Options) Options {
 }
 
 func packageComparison(options Options) PackageComparison {
-	exeBytes := fileBytes(options.ExePath)
-	releaseZipBytes := fileBytes(options.ReleaseZipPath)
-	legacyInstallerBytes := fileBytes(options.LegacyInstallerPath)
-	legacyDistBytes, legacyDistFiles := directoryBytes(options.LegacyDistPath)
-	result := PackageComparison{
-		ExeBytes:             exeBytes,
-		ReleaseZipBytes:      releaseZipBytes,
-		LegacyInstallerBytes: legacyInstallerBytes,
-		LegacyDistBytes:      legacyDistBytes,
-		LegacyDistFiles:      legacyDistFiles,
+	return PackageComparison{
+		ExeBytes:        fileBytes(options.ExePath),
+		ReleaseZipBytes: fileBytes(options.ReleaseZipPath),
 	}
-	if releaseZipBytes > 0 && legacyInstallerBytes > 0 {
-		result.PackageComparisonAvailable = true
-		result.ReleaseZipReductionPct = reductionPct(legacyInstallerBytes, releaseZipBytes)
-	}
-	if releaseZipBytes > 0 && legacyDistBytes > 0 {
-		result.ReleaseVsLegacyDistPct = reductionPct(legacyDistBytes, releaseZipBytes)
-	}
-	return result
 }
 
 func fileBytes(path string) int64 {
@@ -103,34 +82,6 @@ func fileBytes(path string) int64 {
 		return 0
 	}
 	return info.Size()
-}
-
-func directoryBytes(path string) (int64, int64) {
-	if path == "" {
-		return 0, 0
-	}
-	var bytes int64
-	var files int64
-	_ = filepath.WalkDir(path, func(_ string, entry os.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return nil
-		}
-		info, statErr := entry.Info()
-		if statErr != nil {
-			return nil
-		}
-		bytes += info.Size()
-		files++
-		return nil
-	})
-	return bytes, files
-}
-
-func reductionPct(before int64, after int64) float64 {
-	if before <= 0 || after < 0 {
-		return 0
-	}
-	return (1 - float64(after)/float64(before)) * 100
 }
 
 func summarize(values []int64) MetricSummary {
@@ -174,11 +125,6 @@ func budgetVerdict(report Report) BudgetVerdict {
 	} else {
 		verdict.Warnings = append(verdict.Warnings, "未获得有效 Alt+Q 唤起样本")
 	}
-	if report.Package.ReleaseZipBytes > 0 && report.Package.LegacyInstallerBytes > 0 {
-		verdict.PackageSmallerThanLegacy = report.Package.ReleaseZipBytes < report.Package.LegacyInstallerBytes
-	} else {
-		verdict.Warnings = append(verdict.Warnings, "缺少 legacy installer 或 Fancun release zip，无法对比包体积")
-	}
 	for _, sample := range report.Samples {
 		if sample.Error != "" {
 			verdict.Warnings = append(verdict.Warnings, fmt.Sprintf("样本 %d 失败: %s", sample.Iteration, sample.Error))
@@ -208,9 +154,6 @@ func verificationNotes(report Report) []string {
 	}
 	if report.Package.ReleaseZipBytes > 0 {
 		notes = append(notes, fmt.Sprintf("release_zip_bytes=%d", report.Package.ReleaseZipBytes))
-	}
-	if report.Package.LegacyInstallerBytes > 0 {
-		notes = append(notes, fmt.Sprintf("legacy_installer_bytes=%d reduction_pct=%.2f", report.Package.LegacyInstallerBytes, report.Package.ReleaseZipReductionPct))
 	}
 	return notes
 }

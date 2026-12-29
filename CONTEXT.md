@@ -71,9 +71,5 @@ The compact network monitor surface for quick traffic visibility.
 _Avoid_: Network widget, traffic badge
 
 **Settings Center**:
-The tool center for configuring Fancun behavior, credentials, diagnostics, migration, and rollback state.
+The tool center for configuring Fancun behavior, credentials, diagnostics, and rollback state.
 _Avoid_: Preferences page, config screen
-
-**Legacy x-tools**:
-The previous Python/PyQt runtime whose data can be imported and whose runtime behavior may coexist or conflict with Fancun.
-_Avoid_: x-tools mode, old app

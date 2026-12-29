@@ -107,12 +107,12 @@ Windows 系统快捷键仍由系统处理，键盘不使用全局拦截。断线
 ## 构建和打包
 
 ```powershell
-wails3 task native:uxplay
-wails3 task native:iphone-control
-wails3 task windows:build
+task native:uxplay
+task native:iphone-control
+task windows:build
 ```
 
-`windows:build` 和 `windows:mcp-build` 自动构建投屏运行库。首次构建下载经过 SHA256 校验的 MSYS2 基础环境和 UxPlay 源码，在 `.codex-tmp\uxplay-build` 内安装编译依赖；不会安装到系统的 MSYS2 目录。后续构建复用 `bin\uxplay` 中与源码版本一致的已验证运行库。
+`windows:build` 自动构建投屏运行库。首次构建下载经过 SHA256 校验的 MSYS2 基础环境和 UxPlay 源码，在 `.codex-tmp\uxplay-build` 内安装编译依赖；不会安装到系统的 MSYS2 目录。后续构建复用 `bin\uxplay` 中与源码版本一致的已验证运行库。
 
 当前固定使用 UxPlay `1.74-dev` 提交 `4e95a9ec013c52d8555d88dbc55abe346e94d56e`，以使用内置 mDNS，无需额外安装 Bonjour SDK 或 Bonjour 服务：
 
@@ -123,10 +123,10 @@ wails3 task windows:build
 - 投屏窗口使用 Fancun 标题和应用图标；每次创建视频窗口时设置，包括断开后重连。原生窗口扩展负责尺寸适配、置顶、全屏、亮屏管理以及结构化视频状态事件；元数据沿用 UxPlay 的 DMAP 解析。构建时使用真实 Direct3D11 视频窗口验证横竖屏、尺寸记忆、元数据标题、置顶、全屏、断开及重连。
 - 仅打包屏幕镜像和音频所需的 GStreamer 插件及其 DLL 依赖；构建时验证视频输出、音频输出、解析器和解码器。
 
-安装器和 MSIX 打包都要求包含 `uxplay\uxplay.exe`，并递归收集其 DLL、GStreamer 插件、扫描器、许可证和上游源码压缩包。Fancun 只启动应用目录下的 `uxplay\uxplay.exe`，不搜索系统 PATH 或自动切换到其他投屏程序。
+安装器打包要求包含 `uxplay\uxplay.exe`，并递归收集其 DLL、GStreamer 插件、扫描器、许可证和上游源码压缩包。Fancun 只启动应用目录下的 `uxplay\uxplay.exe`，不搜索系统 PATH 或自动切换到其他投屏程序。
 
 控制组件发布为自带 .NET 运行时的 `iphone-control\Fancun.iPhoneControl.exe`，
-Windows 构建、安装包和 MSIX 均包含它及 MIT 许可证。蓝牙核心固定来自
+Windows 构建和安装包均包含它及 MIT 许可证。蓝牙核心固定来自
 `abhishek-raj/windows-ble-hid` 提交 `b33a0043b3865ea8251a242eae27aa2f72816512`，
 来源、许可证与局部修改见 `native/Fancun.iPhoneControl/Vendor/BleHid/NOTICE.md`。
 
@@ -136,7 +136,7 @@ Windows 网卡筛选、窗口品牌及直接操作的完整源文件、资源文
 ## 验证
 
 ```powershell
-wails3 task windows:verify
+task windows:verify
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-iphone-control.ps1
 $env:FANCUN_TEST_UXPLAY_RUNTIME = (Resolve-Path bin\uxplay).Path
 go test ./internal/airplay -run TestBundledRuntimeSmoke -v -count=1

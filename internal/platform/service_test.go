@@ -16,7 +16,7 @@ import (
 func TestStatusReportsHonestDesktopShellCapabilities(t *testing.T) {
 	status := NewService().Status()
 
-	if status.AppName != "Fancun" || status.LegacyName != "x-tools" {
+	if status.AppName != "Fancun" {
 		t.Fatalf("unexpected app identity: %#v", status)
 	}
 	if !capability(status.Capabilities, "preview_actions").Enabled {
@@ -35,7 +35,7 @@ func TestStatusReportsHonestDesktopShellCapabilities(t *testing.T) {
 		t.Fatal("search ranking should be marked complete after usage state integration")
 	}
 	if !capability(status.Capabilities, "json_compare").Enabled {
-		t.Fatal("json compare should be marked complete after Go service and Vue center integration")
+		t.Fatal("json compare should be marked complete")
 	}
 	systemCommands := capability(status.Capabilities, "system_commands")
 	if systemCommands.Enabled != (status.Diagnostics.OS == "windows") || !strings.Contains(systemCommands.Note, "二次确认") {
@@ -121,104 +121,15 @@ func TestStatusReportsInvalidAutostartCommand(t *testing.T) {
 	}
 }
 
-func TestStatusReportsLegacyRuntimeConflict(t *testing.T) {
+func TestRetryHotkeyRegistrationUsesProvider(t *testing.T) {
 	service := NewService(
-		WithShellStatus(func() ShellStatus {
-			return ShellStatus{
-				GlobalHotkeyRegistered: false,
-				GlobalHotkey:           "alt+q",
-				LastError:              `register global hotkey "alt+q": hotkey is already registered (1409)`,
-			}
-		}),
-		WithLegacyRuntime(func(shell ShellStatus, diagnostics RuntimeDiagnostics) LegacyRuntimeStatus {
-			return LegacyRuntimeStatus{
-				ProcessRunning:       true,
-				ProcessID:            1234,
-				ProcessName:          "x-tools.exe",
-				ConfigPath:           filepath.Join(t.TempDir(), "x-tools", "config.json"),
-				HotkeyConflictLikely: legacyHotkeyConflictLikely(shell, true),
-				Notes:                []string{"旧版进程正在运行：x-tools.exe pid 1234"},
-			}
-		}),
-	)
-
-	status := service.Status()
-	legacy := status.LegacyRuntime
-	if !legacy.ProcessRunning || !legacy.HotkeyConflictLikely || legacy.ProcessName != "x-tools.exe" {
-		t.Fatalf("legacy runtime conflict should be exposed: %#v", legacy)
-	}
-	coexistence := capability(status.Capabilities, "legacy_coexistence")
-	if coexistence.Enabled {
-		t.Fatalf("legacy coexistence should be degraded during hotkey conflict: %#v", coexistence)
-	}
-	if !strings.Contains(coexistence.Note, "Alt+Q") {
-		t.Fatalf("legacy coexistence note should mention Alt+Q: %#v", coexistence)
-	}
-}
-
-func TestResolveLegacyConflictRequiresConfirmation(t *testing.T) {
-	called := false
-	service := NewService(
-		WithShellStatus(func() ShellStatus {
-			return ShellStatus{GlobalHotkeyRegistered: false, LastError: "already registered (1409)"}
-		}),
-		WithLegacyRuntime(func(shell ShellStatus, diagnostics RuntimeDiagnostics) LegacyRuntimeStatus {
-			return LegacyRuntimeStatus{
-				ProcessRunning:       true,
-				ProcessID:            1234,
-				ProcessName:          "x-tools.exe",
-				ConfigPath:           filepath.Join(t.TempDir(), "x-tools", "config.json"),
-				HotkeyConflictLikely: legacyHotkeyConflictLikely(shell, true),
-			}
-		}),
-		WithLegacyHandoff(func(request LegacyHandoffRequest, before LegacyRuntimeStatus) legacyHandoffOutcome {
-			called = true
-			return legacyHandoffOutcome{}
-		}),
-	)
-
-	result := service.ResolveLegacyConflict(LegacyHandoffRequest{})
-	if !result.RequiresConfirmation || result.OK || called {
-		t.Fatalf("handoff should require explicit confirmation and avoid side effects: result=%#v called=%v", result, called)
-	}
-}
-
-func TestResolveLegacyConflictClosesLegacyAndRetriesHotkey(t *testing.T) {
-	legacyRunning := true
-	service := NewService(
-		WithShellStatus(func() ShellStatus {
-			return ShellStatus{GlobalHotkeyRegistered: false, GlobalHotkey: "alt+q", LastError: "already registered (1409)"}
-		}),
-		WithLegacyRuntime(func(shell ShellStatus, diagnostics RuntimeDiagnostics) LegacyRuntimeStatus {
-			return LegacyRuntimeStatus{
-				ProcessRunning:       legacyRunning,
-				ProcessID:            1234,
-				ProcessName:          "x-tools.exe",
-				ConfigPath:           filepath.Join(t.TempDir(), "x-tools", "config.json"),
-				HotkeyConflictLikely: legacyHotkeyConflictLikely(shell, legacyRunning),
-			}
-		}),
-		WithLegacyHandoff(func(request LegacyHandoffRequest, before LegacyRuntimeStatus) legacyHandoffOutcome {
-			if !request.Confirm {
-				t.Fatal("confirmed request expected")
-			}
-			legacyRunning = false
-			return legacyHandoffOutcome{
-				Actions:       []string{"旧版 x-tools 已退出"},
-				ProcessExited: true,
-			}
-		}),
 		WithHotkeyRetry(func() ShellStatus {
 			return ShellStatus{GlobalHotkeyRegistered: true, GlobalHotkey: "alt+q"}
 		}),
 	)
-
-	result := service.ResolveLegacyConflict(LegacyHandoffRequest{Confirm: true, TimeoutMs: 10})
-	if !result.OK || result.After.ProcessRunning || !result.Shell.GlobalHotkeyRegistered || !result.HotkeyRetried {
-		t.Fatalf("legacy handoff should close legacy and retry hotkey: %#v", result)
-	}
-	if !strings.Contains(strings.Join(result.Actions, "\n"), "旧版 x-tools 已退出") {
-		t.Fatalf("handoff actions should include close evidence: %#v", result.Actions)
+	shell := service.RetryHotkeyRegistration()
+	if !shell.GlobalHotkeyRegistered || shell.GlobalHotkey != "alt+q" {
+		t.Fatalf("expected retried hotkey status, got %#v", shell)
 	}
 }
 
@@ -393,18 +304,6 @@ func TestNormalizeFileSearchStatusClearsStaleServiceNotice(t *testing.T) {
 
 	if status.CoverageHint != "" {
 		t.Fatalf("running service should clear stale service notice: %#v", status)
-	}
-}
-
-func TestLegacyHotkeyConflictHeuristics(t *testing.T) {
-	if !legacyHotkeyConflictLikely(ShellStatus{LastError: "register global hotkey: already registered"}, false) {
-		t.Fatal("already registered hotkey errors should be treated as conflicts")
-	}
-	if !legacyHotkeyConflictLikely(ShellStatus{LastError: "register global hotkey: access denied"}, true) {
-		t.Fatal("legacy process plus hotkey registration failure should be treated as a likely conflict")
-	}
-	if legacyHotkeyConflictLikely(ShellStatus{GlobalHotkeyRegistered: true, LastError: "old error"}, true) {
-		t.Fatal("registered Fancun hotkey should override stale errors")
 	}
 }
 

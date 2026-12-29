@@ -178,18 +178,6 @@ func (s *Service) Status() Status {
 	return s.statusLocked(false)
 }
 
-func (s *Service) LegacyEntryCount() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	count := 0
-	for _, entry := range s.entries {
-		if entry.Source == "legacy_x_tools" || stringListContainsFold(entry.Tags, "legacy_x_tools") || stringListContainsFold(entry.Actions, "legacy_x_tools") {
-			count++
-		}
-	}
-	return count
-}
-
 func (s *Service) List(query string, limit int) []Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -265,79 +253,6 @@ func (s *Service) CaptureRegion(x int, y int, width int, height int, source stri
 
 func (s *Service) AddPNG(data []byte, width int, height int, source string, savedPath string, actions []string) Status {
 	return s.addPNGWithTags(data, width, height, source, savedPath, actions, nil)
-}
-
-func (s *Service) ImportLegacyEntries(entries []Entry) Status {
-	prepared := make([]struct {
-		entry Entry
-		data  []byte
-	}, 0, len(entries))
-	for _, legacy := range entries {
-		raw, err := os.ReadFile(strings.TrimSpace(legacy.ImagePath))
-		if err != nil || len(raw) == 0 {
-			continue
-		}
-		signature := strings.TrimSpace(legacy.Signature)
-		if signature == "" {
-			signature = "png:" + sha1HexBytes(raw)
-		}
-		id := strings.TrimSpace(legacy.ID)
-		if id == "" {
-			id = stableID(signature + "|legacy")
-		}
-		source := strings.TrimSpace(legacy.Source)
-		if source == "" {
-			source = "legacy_x_tools"
-		}
-		filename := "legacy-" + stableID(signature+"|"+id) + ".png"
-		imagePath := filepath.Join(s.imageDir, filename)
-		entry := normalizeEntry(Entry{
-			ID:            id,
-			ImagePath:     imagePath,
-			ThumbnailPath: s.thumbnailPathForEntry(Entry{ID: id, ImagePath: imagePath}),
-			SavedPath:     legacy.SavedPath,
-			CreatedAt:     legacy.CreatedAt,
-			Source:        source,
-			Actions:       append([]string{"legacy_x_tools"}, legacy.Actions...),
-			Pinned:        legacy.Pinned,
-			Width:         legacy.Width,
-			Height:        legacy.Height,
-			Bytes:         int64(len(raw)),
-			Signature:     signature,
-			Tags:          append([]string{"legacy_x_tools"}, legacy.Tags...),
-		})
-		prepared = append(prepared, struct {
-			entry Entry
-			data  []byte
-		}{entry: entry, data: raw})
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, item := range prepared {
-		duplicate := false
-		for i := range s.entries {
-			if s.entries[i].Signature == item.entry.Signature {
-				if item.entry.Pinned {
-					s.entries[i].Pinned = true
-				}
-				duplicate = true
-				break
-			}
-		}
-		if duplicate {
-			continue
-		}
-		if err := s.writeImage(item.entry.ImagePath, item.data); err != nil {
-			s.lastCaptureError = err.Error()
-			continue
-		}
-		s.writeThumbnail(&item.entry, item.data)
-		s.entries = append([]Entry{item.entry}, s.entries...)
-	}
-	s.trimLocked()
-	s.saveLockedWithStatus()
-	return s.statusLocked(true)
 }
 
 func (s *Service) addPNGWithTags(data []byte, width int, height int, source string, savedPath string, actions []string, tags []string) Status {

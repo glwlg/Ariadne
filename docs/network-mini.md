@@ -13,7 +13,7 @@ Windows 网络小窗由 `Fancun.CaptureHost` 的 WPF 窗口显示，与截图共
 ```powershell
 go test -count=1 ./internal/toolwindows ./internal/nativecapture ./internal/networkmonitor
 dotnet run --project native/Fancun.CaptureHost.Tests/Fancun.CaptureHost.Tests.csproj -c Release
-wails3 task native:capture-host
+task native:capture-host
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-native-network-mini.ps1 `
   -ExePath bin/native-capture/Fancun.CaptureHost.exe `
   -DurationSeconds 120 `

@@ -124,7 +124,7 @@ func NewService() *Service {
 		}, executeCustomLaunch),
 		manifest("qr", "二维码生成", "生成二维码并贴到屏幕", []string{"qr", "qrcode"}, []string{"pinned_image"}, CommandSchema{
 			Usage:    "qr <text>",
-			Examples: []string{"qr https://x-tools.app", "qrcode hello"},
+			Examples: []string{"qr https://fancun.app", "qrcode hello"},
 			Params:   []CommandParam{{Name: "text", Label: "二维码内容", Placeholder: "输入文本或链接", Required: true}},
 		}, executeQR),
 		manifest("qr_scan", "二维码识别", "识别截图历史或当前屏幕中的二维码", []string{"qrscan", "scanqr", "识别二维码", "二维码识别"}, []string{"qr_recognition"}, CommandSchema{

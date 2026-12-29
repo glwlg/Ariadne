@@ -3,7 +3,6 @@ package hosts
 import (
 	"crypto/sha1"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -75,7 +74,6 @@ type ApplyResult struct {
 type Status struct {
 	ConfigPath        string    `json:"configPath"`
 	HostsPath         string    `json:"hostsPath"`
-	LegacyPath        string    `json:"legacyPath"`
 	Count             int       `json:"count"`
 	EnabledCount      int       `json:"enabledCount"`
 	SystemReadable    bool      `json:"systemReadable"`
@@ -84,7 +82,6 @@ type Status struct {
 	LastReadError     string    `json:"lastReadError,omitempty"`
 	LastApplyError    string    `json:"lastApplyError,omitempty"`
 	LastRemoteError   string    `json:"lastRemoteError,omitempty"`
-	LegacyImported    bool      `json:"legacyImported"`
 	Profiles          []Profile `json:"profiles"`
 	VirtualizedPath   string    `json:"virtualizedPath,omitempty"`
 	VirtualizedExists bool      `json:"virtualizedExists"`
@@ -94,36 +91,33 @@ type Status struct {
 }
 
 type Service struct {
-	mu              sync.RWMutex
-	configPath      string
-	hostsPath       string
-	legacyPath      string
-	profiles        []Profile
-	lastSaveError   string
-	lastReadError   string
-	lastApplyError  string
-	lastRemoteError string
-	legacyImported     bool
-	lastBackup         *hostsBackup
-	httpClient         *http.Client
-	writeHosts         func(string, string) error
-	virtualizedKey     string
-	virtualizedPath    string
-	virtualizedExists  bool
-	virtualizedBytes   int64
+	mu                sync.RWMutex
+	configPath        string
+	hostsPath         string
+	profiles          []Profile
+	lastSaveError     string
+	lastReadError     string
+	lastApplyError    string
+	lastRemoteError   string
+	lastBackup        *hostsBackup
+	httpClient        *http.Client
+	writeHosts        func(string, string) error
+	virtualizedKey    string
+	virtualizedPath   string
+	virtualizedExists bool
+	virtualizedBytes  int64
 }
 
 var runasWaitFn = elevation.RunasWait
 
 func NewService() *Service {
-	return NewServiceWithPaths(defaultConfigPath(), defaultHostsPath(), defaultLegacyPath())
+	return NewServiceWithPaths(defaultConfigPath(), defaultHostsPath())
 }
 
-func NewServiceWithPaths(configPath string, hostsPath string, legacyPath string) *Service {
+func NewServiceWithPaths(configPath string, hostsPath string) *Service {
 	service := &Service{
 		configPath: configPath,
 		hostsPath:  hostsPath,
-		legacyPath: legacyPath,
 		httpClient: &http.Client{Timeout: 10 * time.Second},
 		writeHosts: writeHostsContent,
 	}
@@ -458,60 +452,9 @@ func (s *Service) load() {
 			s.lastBackup = &backup
 		}
 	}
-	if len(loaded) == 0 {
-		imported, ok := s.loadLegacyProfiles()
-		if ok {
-			loaded = imported
-			s.legacyImported = true
-		}
-	}
 	s.profiles = ensureSystemProfile(loaded)
 	s.refreshSystemProfileLocked()
 	sortProfiles(s.profiles)
-	if s.configPath != "" && s.legacyImported && len(loaded) > 0 {
-		s.saveLockedWithStatus()
-	}
-}
-
-func (s *Service) loadLegacyProfiles() ([]Profile, bool) {
-	if s.legacyPath == "" {
-		return nil, false
-	}
-	raw, err := os.ReadFile(s.legacyPath)
-	if err != nil {
-		return nil, false
-	}
-	var legacy map[string]interface{}
-	if json.Unmarshal(raw, &legacy) != nil {
-		return nil, false
-	}
-	profiles := []Profile{}
-	for key, value := range legacy {
-		if strings.TrimSpace(key) == "" || key == "系统 Hosts" {
-			continue
-		}
-		profile := Profile{
-			ID:      "legacy-" + stableID(key),
-			Title:   key,
-			Type:    localProfile,
-			Enabled: false,
-		}
-		switch typed := value.(type) {
-		case string:
-			profile.Content = typed
-		case map[string]interface{}:
-			profile.Title = stringValue(typed["title"], key)
-			profile.Content = stringValue(typed["content"], "")
-			profile.Type = oneOf(stringValue(typed["type"], localProfile), localProfile, localProfile, remoteProfile)
-			profile.URL = stringValue(typed["url"], "")
-			profile.Enabled = boolValue(typed["enabled"], false)
-		}
-		profile = normalizeProfile(profile)
-		if profile.Title != "" {
-			profiles = append(profiles, profile)
-		}
-	}
-	return profiles, len(profiles) > 0
 }
 
 func (s *Service) statusLocked() Status {
@@ -526,7 +469,6 @@ func (s *Service) statusLocked() Status {
 	status := Status{
 		ConfigPath:        storagePath,
 		HostsPath:         s.hostsPath,
-		LegacyPath:        s.legacyPath,
 		Count:             len(s.profiles),
 		SystemReadable:    systemReadable,
 		SystemBytes:       systemBytes,
@@ -534,7 +476,6 @@ func (s *Service) statusLocked() Status {
 		LastReadError:     s.lastReadError,
 		LastApplyError:    s.lastApplyError,
 		LastRemoteError:   s.lastRemoteError,
-		LegacyImported:    s.legacyImported,
 		Profiles:          append([]Profile{}, s.profiles...),
 		VirtualizedPath:   virtualizedPath,
 		VirtualizedExists: virtualizedExists,
@@ -969,13 +910,6 @@ func defaultConfigPath() string {
 		base = "."
 	}
 	return filepath.Join(base, "Fancun", "hosts_profiles.json")
-}
-
-func defaultLegacyPath() string {
-	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, ".x-tools", "hosts_profiles.json")
-	}
-	return ""
 }
 
 func defaultHostsPath() string {

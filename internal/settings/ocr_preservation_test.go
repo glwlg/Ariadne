@@ -12,7 +12,7 @@ import (
 
 func TestMemoryRemovalPreservesOCRAndHistorySettings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	service := NewServiceWithPaths(path, "")
+	service := NewServiceWithPath(path)
 	config := service.GetSettings()
 	config.AI = AISettings{
 		OCRModelEnabled: true, OCRProvider: "openai-compatible", OCRModel: "screenshot-model",
@@ -32,16 +32,16 @@ func TestMemoryRemovalPreservesOCRAndHistorySettings(t *testing.T) {
 	}
 	conn.Close()
 
-	got := NewServiceWithPaths(path, "").GetSettings()
+	got := NewServiceWithPath(path).GetSettings()
 	if !got.AI.OCRModelEnabled || got.AI.OCRModel != config.AI.OCRModel || got.AI.OCRBaseURL != "http://screenshot.test/v1" {
 		t.Fatalf("screenshot OCR configuration changed: %#v", got.AI)
 	}
 	if got.History.RetentionDays != 47 {
 		t.Fatalf("history retention changed: %#v", got.History)
 	}
-	reloaded := NewServiceWithPaths(path, "")
+	reloaded := NewServiceWithPath(path)
 	reloaded.UpdateSettings(got)
-	if after := NewServiceWithPaths(path, "").GetSettings(); after.AI != got.AI || after.History != got.History {
+	if after := NewServiceWithPath(path).GetSettings(); after.AI != got.AI || after.History != got.History {
 		t.Fatalf("OCR or history settings did not survive saving: %#v", after)
 	}
 }
@@ -71,7 +71,7 @@ func TestSharedOCRMigrationKeepsScreenshotConfigurationAndRemovesPinnedSettings(
 	conn.Close()
 
 	for range 2 {
-		got := NewServiceWithPaths(path, "").GetSettings()
+		got := NewServiceWithPath(path).GetSettings()
 		if got.Version != currentSettingsVersion || got.AI != config.AI || got.History != config.History || !reflect.DeepEqual(got.Screenshot, config.Screenshot) {
 			t.Fatalf("shared OCR migration changed preserved settings: %#v", got)
 		}

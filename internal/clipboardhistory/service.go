@@ -197,18 +197,6 @@ func (s *Service) Status() Status {
 	return s.statusLocked(false)
 }
 
-func (s *Service) LegacyEntryCount() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	count := 0
-	for _, entry := range s.entries {
-		if entry.Source == "legacy_x_tools" || stringListContainsFold(entry.Tags, "legacy_x_tools") {
-			count++
-		}
-	}
-	return count
-}
-
 func (s *Service) List(query string, limit int) []Entry {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -267,50 +255,6 @@ func (s *Service) AddPNG(pngBytes []byte, source string) Status {
 	s.mu.Unlock()
 	s.notifyEntryObservers(entry)
 	if entry.ID != "" {
-		s.notifyChangeHandlers()
-	}
-	return status
-}
-
-func (s *Service) ImportLegacyEntries(entries []Entry) Status {
-	imported := make([]Entry, 0, len(entries))
-	for _, entry := range entries {
-		entry.Source = strings.TrimSpace(entry.Source)
-		if entry.Source == "" {
-			entry.Source = "legacy_x_tools"
-		}
-		if entry.Type == EntryImage {
-			raw, err := os.ReadFile(strings.TrimSpace(entry.ImagePath))
-			if err != nil || len(raw) == 0 {
-				continue
-			}
-			imageEntry, err := s.makeImageEntryFromPNG(raw, entry.Source)
-			if err != nil {
-				continue
-			}
-			imageEntry.ID = strings.TrimSpace(entry.ID)
-			imageEntry.CreatedAt = entry.CreatedAt
-			imageEntry.Pinned = entry.Pinned
-			imageEntry.Signature = strings.TrimSpace(entry.Signature)
-			if imageEntry.Signature == "" {
-				imageEntry.Signature = "img:" + sha1HexBytes(raw)
-			}
-			imageEntry.Tags = append(imageEntry.Tags, cleanStrings(entry.Tags)...)
-			imported = append(imported, imageEntry)
-			continue
-		}
-		imported = append(imported, entry)
-	}
-	s.mu.Lock()
-	for _, entry := range imported {
-		s.addEntryLockedWithSave(entry, false)
-	}
-	if len(imported) > 0 {
-		s.saveLockedWithStatus()
-	}
-	status := s.statusLocked(true)
-	s.mu.Unlock()
-	if len(imported) > 0 {
 		s.notifyChangeHandlers()
 	}
 	return status

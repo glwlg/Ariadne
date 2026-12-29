@@ -26,35 +26,14 @@ func TestPackageComparison(t *testing.T) {
 	root := t.TempDir()
 	exe := writeSizedFile(t, filepath.Join(root, "fancun.exe"), 30)
 	zip := writeSizedFile(t, filepath.Join(root, "fancun.zip"), 20)
-	legacyInstaller := writeSizedFile(t, filepath.Join(root, "x-tools-setup.exe"), 100)
-	legacyDist := filepath.Join(root, "legacy")
-	if err := os.MkdirAll(legacyDist, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeSizedFile(t, filepath.Join(legacyDist, "one.bin"), 40)
-	writeSizedFile(t, filepath.Join(legacyDist, "two.bin"), 60)
 
 	result := packageComparison(Options{
-		ExePath:             exe,
-		ReleaseZipPath:      zip,
-		LegacyInstallerPath: legacyInstaller,
-		LegacyDistPath:      legacyDist,
+		ExePath:        exe,
+		ReleaseZipPath: zip,
 	})
 
 	if result.ExeBytes != 30 || result.ReleaseZipBytes != 20 {
 		t.Fatalf("package sizes = exe %d zip %d, want 30 20", result.ExeBytes, result.ReleaseZipBytes)
-	}
-	if result.LegacyInstallerBytes != 100 || result.LegacyDistBytes != 100 || result.LegacyDistFiles != 2 {
-		t.Fatalf("legacy = installer %d dist %d files %d, want 100 100 2", result.LegacyInstallerBytes, result.LegacyDistBytes, result.LegacyDistFiles)
-	}
-	if !result.PackageComparisonAvailable {
-		t.Fatal("PackageComparisonAvailable = false, want true")
-	}
-	if result.ReleaseZipReductionPct != 80 {
-		t.Fatalf("ReleaseZipReductionPct = %f, want 80", result.ReleaseZipReductionPct)
-	}
-	if result.ReleaseVsLegacyDistPct != 80 {
-		t.Fatalf("ReleaseVsLegacyDistPct = %f, want 80", result.ReleaseVsLegacyDistPct)
 	}
 }
 
@@ -62,8 +41,7 @@ func TestBudgetVerdictWarnsForFailedSamples(t *testing.T) {
 	report := Report{
 		Budgets: DefaultBudgets(),
 		Package: PackageComparison{
-			ReleaseZipBytes:      20,
-			LegacyInstallerBytes: 100,
+			ReleaseZipBytes: 20,
 		},
 		Startup: MetricSummary{
 			Count: 1,
@@ -88,9 +66,6 @@ func TestBudgetVerdictWarnsForFailedSamples(t *testing.T) {
 	}
 	if !verdict.HotkeyWithinTarget {
 		t.Fatal("HotkeyWithinTarget = false, want true")
-	}
-	if !verdict.PackageSmallerThanLegacy {
-		t.Fatal("PackageSmallerThanLegacy = false, want true")
 	}
 	if len(verdict.Warnings) != 1 {
 		t.Fatalf("warnings = %v, want one sample warning", verdict.Warnings)

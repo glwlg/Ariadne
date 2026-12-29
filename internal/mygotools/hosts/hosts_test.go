@@ -20,7 +20,7 @@ func newTestHostsService(t *testing.T) (*hostsservice.Service, string) {
 		t.Fatalf("write temp hosts: %v", err)
 	}
 	configFile := filepath.Join(dir, "hosts_profiles.json")
-	svc := hostsservice.NewServiceWithPaths(configFile, hostsFile, "")
+	svc := hostsservice.NewServiceWithPaths(configFile, hostsFile)
 	return svc, hostsFile
 }
 

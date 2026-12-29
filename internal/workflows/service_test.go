@@ -3,7 +3,6 @@ package workflows
 import (
 	"crypto/md5"
 	"encoding/hex"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,7 +38,7 @@ func (executor *countingExecutor) Execute(keyword string, query string) []contra
 }
 
 func TestWorkflowRunChainsContextAndPicksCopyOutput(t *testing.T) {
-	service := NewServiceWithPaths(filepath.Join(t.TempDir(), "workflows.json"), "", fakeExecutor{})
+	service := NewServiceWithPath(filepath.Join(t.TempDir(), "workflows.json"), fakeExecutor{})
 	service.Upsert(Workflow{
 		ID:   "chain-test",
 		Name: "链式测试",
@@ -64,7 +63,7 @@ func TestWorkflowRunChainsContextAndPicksCopyOutput(t *testing.T) {
 
 func TestWorkflowRunRequiresConfirmationForHighRiskCommands(t *testing.T) {
 	executor := &countingExecutor{}
-	service := NewServiceWithPaths(filepath.Join(t.TempDir(), "workflows.json"), "", executor)
+	service := NewServiceWithPath(filepath.Join(t.TempDir(), "workflows.json"), executor)
 	service.Upsert(Workflow{
 		ID:    "risky-flow",
 		Name:  "Risky Flow",
@@ -92,7 +91,7 @@ func TestWorkflowRunRequiresConfirmationForHighRiskCommands(t *testing.T) {
 }
 
 func TestWorkflowSearchReturnsExplicitWorkflowActions(t *testing.T) {
-	service := NewServiceWithPaths(filepath.Join(t.TempDir(), "workflows.json"), "", fakeExecutor{})
+	service := NewServiceWithPath(filepath.Join(t.TempDir(), "workflows.json"), fakeExecutor{})
 	results := service.Search("wf clip-md5 custom input")
 
 	if len(results) == 0 {
@@ -114,7 +113,7 @@ func TestWorkflowSearchReturnsExplicitWorkflowActions(t *testing.T) {
 }
 
 func TestWorkflowSearchMarksRiskyWorkflowAction(t *testing.T) {
-	service := NewServiceWithPaths(filepath.Join(t.TempDir(), "workflows.json"), "", fakeExecutor{})
+	service := NewServiceWithPath(filepath.Join(t.TempDir(), "workflows.json"), fakeExecutor{})
 	service.Upsert(Workflow{
 		ID:    "risky-flow",
 		Name:  "Risky Flow",
@@ -134,42 +133,8 @@ func TestWorkflowSearchMarksRiskyWorkflowAction(t *testing.T) {
 	}
 }
 
-func TestWorkflowImportsLegacyConfig(t *testing.T) {
-	root := t.TempDir()
-	legacyPath := filepath.Join(root, "legacy", "config.json")
-	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	raw, _ := json.Marshal(map[string]interface{}{
-		"workflows": []map[string]interface{}{
-			{
-				"id":          "legacy-flow",
-				"name":        "Legacy Flow",
-				"description": "from python config",
-				"steps":       []map[string]string{{"command": "hash {clipboard}", "pick": "MD5"}},
-			},
-		},
-	})
-	if err := os.WriteFile(legacyPath, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	service := NewServiceWithPaths(filepath.Join(root, "workflows.json"), legacyPath, fakeExecutor{})
-	status := service.Status()
-
-	if !status.LegacyImported {
-		t.Fatal("expected legacy import flag")
-	}
-	if len(status.Workflows) != 1 || status.Workflows[0].ID != "legacy-flow" {
-		t.Fatalf("expected imported legacy workflow, got %#v", status.Workflows)
-	}
-	if _, err := os.Stat(status.Path); err != nil {
-		t.Fatalf("expected imported workflows to be persisted: %v", err)
-	}
-}
-
 func TestWorkflowRunRejectsUnknownPlaceholder(t *testing.T) {
-	service := NewServiceWithPaths(filepath.Join(t.TempDir(), "workflows.json"), "", fakeExecutor{})
+	service := NewServiceWithPath(filepath.Join(t.TempDir(), "workflows.json"), fakeExecutor{})
 	service.Upsert(Workflow{
 		ID:    "bad-variable",
 		Name:  "Bad Variable",
@@ -188,10 +153,10 @@ func TestWorkflowRunRejectsUnknownPlaceholder(t *testing.T) {
 
 func TestWorkflowRemovePersistsTombstoneForDefault(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "workflows.json")
-	service := NewServiceWithPaths(path, "", fakeExecutor{})
+	service := NewServiceWithPath(path, fakeExecutor{})
 	service.Remove("clip-md5")
 
-	reloaded := NewServiceWithPaths(path, "", fakeExecutor{})
+	reloaded := NewServiceWithPath(path, fakeExecutor{})
 	for _, workflow := range reloaded.List() {
 		if workflow.ID == "clip-md5" {
 			t.Fatalf("default workflow should stay removed after reload: %#v", reloaded.List())
@@ -201,7 +166,7 @@ func TestWorkflowRemovePersistsTombstoneForDefault(t *testing.T) {
 
 func TestWorkflowExportAndImportData(t *testing.T) {
 	root := t.TempDir()
-	service := NewServiceWithPaths(filepath.Join(root, "workflows.json"), "", fakeExecutor{})
+	service := NewServiceWithPath(filepath.Join(root, "workflows.json"), fakeExecutor{})
 	service.Upsert(Workflow{
 		ID:          "export-flow",
 		Name:        "Export Flow",
@@ -217,7 +182,7 @@ func TestWorkflowExportAndImportData(t *testing.T) {
 		t.Fatalf("expected export file: %v", err)
 	}
 
-	importedService := NewServiceWithPaths(filepath.Join(root, "imported", "workflows.json"), "", fakeExecutor{})
+	importedService := NewServiceWithPath(filepath.Join(root, "imported", "workflows.json"), fakeExecutor{})
 	result := importedService.ImportData(exported.JSON)
 	if !result.OK || result.ImportedCount == 0 {
 		t.Fatalf("expected import success, got %#v", result)
@@ -235,7 +200,7 @@ func TestWorkflowExportAndImportData(t *testing.T) {
 
 func TestWorkflowBatchLoadPreservesStepOrderAcrossMultipleWorkflows(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "workflows.json")
-	service := NewServiceWithPaths(path, "", fakeExecutor{})
+	service := NewServiceWithPath(path, fakeExecutor{})
 
 	service.Upsert(Workflow{
 		ID:          "flow-zeta",
@@ -257,7 +222,7 @@ func TestWorkflowBatchLoadPreservesStepOrderAcrossMultipleWorkflows(t *testing.T
 		},
 	})
 
-	reloaded := NewServiceWithPaths(path, "", fakeExecutor{})
+	reloaded := NewServiceWithPath(path, fakeExecutor{})
 	byID := map[string]Workflow{}
 	for _, wf := range reloaded.List() {
 		byID[wf.ID] = wf

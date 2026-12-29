@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"fancun/internal/filesearch"
-	"fancun/internal/migration"
 	"fancun/internal/mygoui"
 	"fancun/internal/ocr"
 	"fancun/internal/platform"
@@ -44,10 +43,7 @@ func (m *memorySecretStore) Delete(target string) error {
 func newTestDeps(t *testing.T) Deps {
 	t.Helper()
 	tmp := t.TempDir()
-	cfgSvc := settings.NewServiceWithPaths(
-		filepath.Join(tmp, "config.json"),
-		filepath.Join(tmp, "legacy", "config.json"),
-	)
+	cfgSvc := settings.NewServiceWithPath(filepath.Join(tmp, "config.json"))
 	plugSvc := plugins.NewService()
 	secSvc := secrets.NewServiceWithStore(&memorySecretStore{data: map[string]string{}})
 	fsSvc := filesearch.NewServiceWithIndex(nil)
@@ -67,7 +63,6 @@ func newTestDeps(t *testing.T) Deps {
 			}
 		}),
 	)
-	migSvc := migration.NewServiceWithRoot(filepath.Join(tmp, "legacy"), nil, nil)
 	relSvc := release.NewServiceWithRoots(
 		[]release.DataRootStatus{{Kind: "roaming", ArchiveName: "roaming", Path: tmp}},
 		filepath.Join(tmp, "backups"),
@@ -81,7 +76,6 @@ func newTestDeps(t *testing.T) Deps {
 		FileSearch:  fsSvc,
 		ToolWindows: twSvc,
 		Platform:    platSvc,
-		Migration:   migSvc,
 		Release:     relSvc,
 		OCR:         ocrSvc,
 		CopyText:    func(string) bool { return true },

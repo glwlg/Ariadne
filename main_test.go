@@ -16,7 +16,7 @@ func TestDefaultAppVersionIsDevelopment(t *testing.T) {
 func TestFileSearchPolicyProviderReadsSettingsConfigScope(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")
-	service := settings.NewServiceWithPaths(configPath, "")
+	service := settings.NewServiceWithPath(configPath)
 	next := service.GetSettings()
 	next.Search.FileIncludeExtensions = []string{".md"}
 	next.Search.FileExcludeExtensions = []string{".py"}

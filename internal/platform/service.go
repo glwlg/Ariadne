@@ -36,18 +36,6 @@ type RuntimeDiagnostics struct {
 	GoToolPath      string `json:"goToolPath,omitempty"`
 }
 
-type LegacyRuntimeStatus struct {
-	ProcessRunning       bool     `json:"processRunning"`
-	ProcessID            int      `json:"processId,omitempty"`
-	ProcessName          string   `json:"processName,omitempty"`
-	ProcessPath          string   `json:"processPath,omitempty"`
-	ConfigPath           string   `json:"configPath"`
-	ConfigExists         bool     `json:"configExists"`
-	ConfigBytes          int64    `json:"configBytes,omitempty"`
-	HotkeyConflictLikely bool     `json:"hotkeyConflictLikely"`
-	Notes                []string `json:"notes,omitempty"`
-}
-
 type RuntimeMetric struct {
 	ID    string `json:"id"`
 	Label string `json:"label"`
@@ -106,11 +94,9 @@ type LogStatus struct {
 
 type EnvironmentStatus struct {
 	AppName           string                  `json:"appName"`
-	LegacyName        string                  `json:"legacyName"`
 	Capabilities      []Capability            `json:"capabilities"`
 	Diagnostics       RuntimeDiagnostics      `json:"diagnostics"`
 	Shell             ShellStatus             `json:"shell"`
-	LegacyRuntime     LegacyRuntimeStatus     `json:"legacyRuntime"`
 	SearchPerformance SearchPerformanceStatus `json:"searchPerformance"`
 	FileSearch        FileSearchStatus        `json:"fileSearch"`
 	Logs              LogStatus               `json:"logs"`
@@ -125,25 +111,6 @@ type DiagnosticsExportResult struct {
 	CreatedAt   int64    `json:"createdAt,omitempty"`
 	Included    []string `json:"included,omitempty"`
 	LogIncluded bool     `json:"logIncluded"`
-}
-
-type LegacyHandoffRequest struct {
-	Confirm   bool `json:"confirm"`
-	Force     bool `json:"force"`
-	TimeoutMs int  `json:"timeoutMs,omitempty"`
-}
-
-type LegacyHandoffResult struct {
-	OK                   bool                `json:"ok"`
-	Message              string              `json:"message"`
-	Before               LegacyRuntimeStatus `json:"before"`
-	After                LegacyRuntimeStatus `json:"after"`
-	Shell                ShellStatus         `json:"shell"`
-	Actions              []string            `json:"actions"`
-	RequiresConfirmation bool                `json:"requiresConfirmation"`
-	ForceUsed            bool                `json:"forceUsed"`
-	HotkeyRetried        bool                `json:"hotkeyRetried"`
-	CreatedAt            int64               `json:"createdAt"`
 }
 
 type ShellStatus struct {
@@ -167,14 +134,6 @@ type ShellStatus struct {
 	LastError                    string   `json:"lastError"`
 }
 
-type legacyHandoffOutcome struct {
-	Actions        []string
-	Error          string
-	ForceUsed      bool
-	ProcessExited  bool
-	WindowsReached int
-}
-
 type commandRunRequest struct {
 	Command    string
 	Arguments  []string
@@ -194,13 +153,11 @@ type Option func(*Service)
 
 type Service struct {
 	shellStatus       func() ShellStatus
-	legacyRuntime     func(ShellStatus, RuntimeDiagnostics) LegacyRuntimeStatus
 	searchPerformance func() SearchPerformanceStatus
 	fileSearchStatus  func() FileSearchStatus
 	serviceFileSearch func(FileSearchStatus) FileSearchStatus
 	logStatus         func() LogStatus
 	hotkeyRetry       func() ShellStatus
-	legacyHandoff     func(LegacyHandoffRequest, LegacyRuntimeStatus) legacyHandoffOutcome
 	commandRunner     func(commandRunRequest) error
 	elevatedRunner    func(string, []string) error
 	applicationQuit   func()
@@ -217,12 +174,6 @@ func NewService(options ...Option) *Service {
 func WithShellStatus(provider func() ShellStatus) Option {
 	return func(service *Service) {
 		service.shellStatus = provider
-	}
-}
-
-func WithLegacyRuntime(provider func(ShellStatus, RuntimeDiagnostics) LegacyRuntimeStatus) Option {
-	return func(service *Service) {
-		service.legacyRuntime = provider
 	}
 }
 
@@ -256,12 +207,6 @@ func WithHotkeyRetry(provider func() ShellStatus) Option {
 	}
 }
 
-func WithLegacyHandoff(handler func(LegacyHandoffRequest, LegacyRuntimeStatus) legacyHandoffOutcome) Option {
-	return func(service *Service) {
-		service.legacyHandoff = handler
-	}
-}
-
 func WithCommandRunner(handler func(commandRunRequest) error) Option {
 	return func(service *Service) {
 		service.commandRunner = handler
@@ -283,16 +228,14 @@ func WithApplicationQuit(handler func()) Option {
 func (s *Service) Status() EnvironmentStatus {
 	diagnostics := runtimeDiagnostics()
 	shell := s.currentShellStatus()
-	legacy := s.currentLegacyRuntime(shell, diagnostics)
 	searchPerformance := s.currentSearchPerformance()
 	fileSearch := s.currentFileSearchStatus(diagnostics)
 	logs := s.currentLogStatus(diagnostics)
 	return EnvironmentStatus{
-		AppName:    "Fancun",
-		LegacyName: "x-tools",
+		AppName: "Fancun",
 		Capabilities: []Capability{
 			{ID: "preview_actions", Enabled: true, Provider: "Fancun contracts", Note: "结果动作由后端显式声明，非文件结果不继承文件动作。"},
-			{ID: "settings", Enabled: true, Provider: "Fancun settings service", Note: "支持旧配置安全导入、写后读回校验和 MSIX AppData virtualization 诊断。"},
+			{ID: "settings", Enabled: true, Provider: "Fancun settings service", Note: "支持写后读回校验与本地 SQLite 持久化。"},
 			{ID: "file_search", Enabled: fileSearch.Ready || fileSearch.Indexing || fileSearch.ServiceRunning, Provider: firstNonEmpty(fileSearch.Provider, "Fancun USN/MFT"), Note: fileSearchNote(fileSearch)},
 			{ID: "app_scan", Enabled: true, Provider: "Start Menu shortcuts", Note: "已接入用户和系统开始菜单 .lnk 扫描。"},
 			{ID: "custom_launchers", Enabled: true, Provider: "Fancun launcher registry", Note: "自定义启动项已接入搜索 provider；支持应用、文件、文件夹、URL 和需要确认的命令。"},
@@ -306,11 +249,10 @@ func (s *Service) Status() EnvironmentStatus {
 			{ID: "network_monitor", Enabled: runtime.GOOS == "windows", Provider: "Windows IP Helper API", Note: "实时上下行速率和网卡累计流量已接入 Go 服务、搜索入口和中心 UI。"},
 			{ID: "airplay", Enabled: runtime.GOOS == "windows", Provider: "UxPlay / GStreamer", Note: "iPhone 屏幕和声音投屏，需要手机与电脑处于同一局域网。"},
 			{ID: "hosts", Enabled: runtime.GOOS == "windows", Provider: "Fancun hosts service", Note: "Hosts 方案管理、远程拉取、冲突检测和应用前预览已接入；写入系统 Hosts 需要用户确认并经 UAC。"},
-			{ID: "json_compare", Enabled: true, Provider: "Fancun JSON compare service", Note: "JSON 语义差异、规范化 diff 和中心 UI 已接入 Go/TS 主路径。"},
-			{ID: "workflow_macros", Enabled: true, Provider: "Fancun workflow service", Note: "工作流宏已接入持久化、旧配置迁移、搜索入口、变量渲染、命令链执行和中心 UI。"},
+			{ID: "json_compare", Enabled: true, Provider: "Fancun JSON compare service", Note: "JSON 语义差异、规范化 diff 和中心 UI 已接入。"},
+			{ID: "workflow_macros", Enabled: true, Provider: "Fancun workflow service", Note: "工作流宏已接入持久化、搜索入口、变量渲染、命令链执行和中心 UI。"},
 			{ID: "search_ranking", Enabled: true, Provider: "Fancun search state", Note: "收藏和最近使用排序已接入本地状态文件。"},
 			{ID: "search_performance", Enabled: true, Provider: "Fancun search metrics", Note: searchPerformanceNote(searchPerformance)},
-			{ID: "legacy_coexistence", Enabled: !legacy.ProcessRunning && !legacy.HotkeyConflictLikely, Provider: "Fancun migration guard", Note: legacyCoexistenceNote(legacy)},
 			{ID: "single_instance", Enabled: shell.SingleInstanceConfigured, Provider: "Fancun SingleInstance", Note: shellSingleInstanceNote(shell)},
 			{ID: "global_hotkey", Enabled: shell.GlobalHotkeyRegistered, Provider: "Windows RegisterHotKey", Note: shellHotkeyNote(shell)},
 			{ID: "tray", Enabled: shell.TrayConfigured, Provider: "Fancun SystemTray", Note: shellTrayNote(shell)},
@@ -319,7 +261,6 @@ func (s *Service) Status() EnvironmentStatus {
 		},
 		Diagnostics:       diagnostics,
 		Shell:             shell,
-		LegacyRuntime:     legacy,
 		SearchPerformance: searchPerformance,
 		FileSearch:        fileSearch,
 		Logs:              logs,
@@ -327,70 +268,11 @@ func (s *Service) Status() EnvironmentStatus {
 	}
 }
 
-func (s *Service) ResolveLegacyConflict(request LegacyHandoffRequest) LegacyHandoffResult {
-	request = normalizeLegacyHandoffRequest(request)
-	createdAt := time.Now().Unix()
-	diagnostics := runtimeDiagnostics()
-	shell := s.currentShellStatus()
-	before := s.currentLegacyRuntime(shell, diagnostics)
-	result := LegacyHandoffResult{
-		Before:    before,
-		After:     before,
-		Shell:     shell,
-		CreatedAt: createdAt,
-		Actions:   []string{},
-	}
-	if !request.Confirm {
-		result.RequiresConfirmation = true
-		result.Message = "需要确认后关闭旧版 x-tools 并重试 Fancun Alt+Q"
-		return result
-	}
-
-	var handoffError string
-	if before.ProcessRunning {
-		outcome := s.performLegacyHandoff(request, before)
-		result.Actions = append(result.Actions, outcome.Actions...)
-		result.ForceUsed = outcome.ForceUsed
-		if outcome.Error != "" {
-			handoffError = outcome.Error
-		}
-	} else {
-		result.Actions = append(result.Actions, "未发现正在运行的旧版 x-tools 进程")
-	}
-
+func (s *Service) RetryHotkeyRegistration() ShellStatus {
 	if s.hotkeyRetry != nil {
-		result.Shell = s.hotkeyRetry()
-		result.HotkeyRetried = true
-		result.Actions = append(result.Actions, "已重试 Fancun 全局快捷键注册")
-	} else {
-		result.Shell = s.currentShellStatus()
-		result.Actions = append(result.Actions, "当前运行态未提供热键重试接口")
+		return s.hotkeyRetry()
 	}
-
-	result.After = s.currentLegacyRuntime(result.Shell, runtimeDiagnostics())
-	result.OK = !result.After.ProcessRunning && (result.Shell.GlobalHotkeyRegistered || !result.After.HotkeyConflictLikely)
-	if result.OK {
-		if result.Shell.GlobalHotkeyRegistered {
-			result.Message = "旧版交接完成，Fancun 已接管 Alt+Q"
-		} else {
-			result.Message = "旧版交接完成，未发现 Alt+Q 冲突"
-		}
-		return result
-	}
-	if handoffError != "" {
-		result.Message = "旧版交接未完成：" + handoffError
-		return result
-	}
-	if result.After.ProcessRunning {
-		result.Message = "旧版 x-tools 仍在运行；可确认后强制结束，或手动退出旧版"
-		return result
-	}
-	if result.After.HotkeyConflictLikely {
-		result.Message = "旧版已退出，但 Alt+Q 仍被其他进程占用"
-		return result
-	}
-	result.Message = "旧版交接未完成"
-	return result
+	return s.currentShellStatus()
 }
 
 func (s *Service) ExportDiagnostics() DiagnosticsExportResult {
@@ -610,13 +492,6 @@ func (s *Service) requestApplicationQuit() {
 	}()
 }
 
-func (s *Service) performLegacyHandoff(request LegacyHandoffRequest, before LegacyRuntimeStatus) legacyHandoffOutcome {
-	if s.legacyHandoff != nil {
-		return s.legacyHandoff(request, before)
-	}
-	return closeLegacyProcess(request, before)
-}
-
 func runtimeDiagnostics() RuntimeDiagnostics {
 	workingDir, _ := os.Getwd()
 	executablePath, _ := os.Executable()
@@ -667,13 +542,6 @@ func (s *Service) currentShellStatus() ShellStatus {
 		return ShellStatus{}
 	}
 	return s.shellStatus()
-}
-
-func (s *Service) currentLegacyRuntime(shell ShellStatus, diagnostics RuntimeDiagnostics) LegacyRuntimeStatus {
-	if s.legacyRuntime != nil {
-		return s.legacyRuntime(shell, diagnostics)
-	}
-	return detectLegacyRuntime(shell, diagnostics)
 }
 
 func (s *Service) currentSearchPerformance() SearchPerformanceStatus {
@@ -734,72 +602,6 @@ func (s *Service) currentLogStatus(diagnostics RuntimeDiagnostics) LogStatus {
 		status.LastModifiedAt = info.ModTime().Unix()
 	}
 	return status
-}
-
-func detectLegacyRuntime(shell ShellStatus, diagnostics RuntimeDiagnostics) LegacyRuntimeStatus {
-	process := findLegacyProcess()
-	status := LegacyRuntimeStatus{
-		ProcessRunning: process.Running,
-		ProcessID:      process.ID,
-		ProcessName:    process.Name,
-		ProcessPath:    process.Path,
-		ConfigPath:     legacyConfigPath(diagnostics),
-	}
-	if info, err := os.Stat(status.ConfigPath); err == nil && !info.IsDir() {
-		status.ConfigExists = true
-		status.ConfigBytes = info.Size()
-	}
-	status.HotkeyConflictLikely = legacyHotkeyConflictLikely(shell, status.ProcessRunning)
-	status.Notes = legacyRuntimeNotes(status, shell)
-	return status
-}
-
-func legacyHotkeyConflictLikely(shell ShellStatus, legacyProcessRunning bool) bool {
-	if shell.GlobalHotkeyRegistered {
-		return false
-	}
-	lastError := strings.ToLower(shell.LastError)
-	if lastError == "" {
-		return false
-	}
-	if strings.Contains(lastError, "1409") || strings.Contains(lastError, "already registered") || strings.Contains(lastError, "hotkey is already registered") {
-		return true
-	}
-	return legacyProcessRunning && strings.Contains(lastError, "hotkey")
-}
-
-func legacyRuntimeNotes(status LegacyRuntimeStatus, shell ShellStatus) []string {
-	notes := []string{}
-	if status.ProcessRunning {
-		processLabel := firstNonEmpty(status.ProcessName, "x-tools.exe")
-		if status.ProcessID > 0 {
-			processLabel += " pid " + intString(status.ProcessID)
-		}
-		notes = append(notes, "旧版进程正在运行："+processLabel)
-	}
-	if status.ConfigExists {
-		notes = append(notes, "检测到旧版配置："+status.ConfigPath)
-	}
-	if status.HotkeyConflictLikely {
-		notes = append(notes, "Alt+Q 可能已被旧版或其他进程占用："+shell.LastError)
-	}
-	if len(notes) == 0 {
-		notes = append(notes, "未发现旧版运行时冲突。")
-	}
-	return notes
-}
-
-func legacyCoexistenceNote(status LegacyRuntimeStatus) string {
-	if status.HotkeyConflictLikely {
-		return "旧版运行时可能占用 Alt+Q；Fancun 会在平台诊断中暴露该冲突。"
-	}
-	if status.ProcessRunning {
-		return "检测到旧版 x-tools 正在运行；发布迁移前不应与 Fancun 长期并行抢占快捷键。"
-	}
-	if status.ConfigExists {
-		return "检测到旧版配置，可在设置中心执行安全导入；未发现旧版进程冲突。"
-	}
-	return "未发现旧版 x-tools 运行时冲突。"
 }
 
 func shellSingleInstanceNote(status ShellStatus) string {
@@ -926,19 +728,6 @@ func diagnosticLogNote(status LogStatus) string {
 	return "日志目录尚未创建：" + status.Directory
 }
 
-func normalizeLegacyHandoffRequest(request LegacyHandoffRequest) LegacyHandoffRequest {
-	if request.TimeoutMs <= 0 {
-		request.TimeoutMs = 3000
-	}
-	if request.TimeoutMs < 500 {
-		request.TimeoutMs = 500
-	}
-	if request.TimeoutMs > 10000 {
-		request.TimeoutMs = 10000
-	}
-	return request
-}
-
 func findTool(name string) string {
 	path, err := exec.LookPath(name)
 	if err != nil {
@@ -975,23 +764,12 @@ func diagnosticsExportDir(diagnostics RuntimeDiagnostics) string {
 	return filepath.Join(base, "Fancun", "diagnostics")
 }
 
-func legacyConfigPath(diagnostics RuntimeDiagnostics) string {
-	base := diagnostics.AppDataEnv
-	if base == "" {
-		base = os.Getenv("APPDATA")
-	}
-	if base == "" {
-		return filepath.Join(".", "x-tools", "config.json")
-	}
-	return filepath.Join(base, "x-tools", "config.json")
-}
-
 func diagnosticsReadme(createdAt time.Time) string {
 	return fmt.Sprintf(`# Fancun Diagnostics
 
 Created at: %s
 
-This package contains local Fancun runtime diagnostics, metrics, and the local log file when available. It does not include work memory exports, screenshots, clipboard image bodies, or legacy x-tools data.
+This package contains local Fancun runtime diagnostics, metrics, and the local log file when available. It does not include screenshots or clipboard image bodies.
 `, createdAt.Format(time.RFC3339))
 }
 

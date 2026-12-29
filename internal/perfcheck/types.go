@@ -1,14 +1,12 @@
 package perfcheck
 
 type Options struct {
-	ExePath             string
-	ReleaseZipPath      string
-	LegacyInstallerPath string
-	LegacyDistPath      string
-	Iterations          int
-	HotkeyIterations    int
-	TimeoutMs           int64
-	UseTempAppData      bool
+	ExePath          string
+	ReleaseZipPath   string
+	Iterations       int
+	HotkeyIterations int
+	TimeoutMs        int64
+	UseTempAppData   bool
 }
 
 type Budgets struct {
@@ -34,14 +32,8 @@ type Report struct {
 }
 
 type PackageComparison struct {
-	ExeBytes                   int64   `json:"exeBytes"`
-	ReleaseZipBytes            int64   `json:"releaseZipBytes"`
-	LegacyInstallerBytes       int64   `json:"legacyInstallerBytes,omitempty"`
-	LegacyDistBytes            int64   `json:"legacyDistBytes,omitempty"`
-	LegacyDistFiles            int64   `json:"legacyDistFiles,omitempty"`
-	ReleaseZipReductionPct     float64 `json:"releaseZipReductionPct,omitempty"`
-	ReleaseVsLegacyDistPct     float64 `json:"releaseVsLegacyDistPct,omitempty"`
-	PackageComparisonAvailable bool    `json:"packageComparisonAvailable"`
+	ExeBytes        int64 `json:"exeBytes"`
+	ReleaseZipBytes int64 `json:"releaseZipBytes"`
 }
 
 type HotkeyRegistrationProbe struct {
@@ -96,11 +88,10 @@ type WindowSample struct {
 }
 
 type BudgetVerdict struct {
-	ColdStartWithinTarget    bool     `json:"coldStartWithinTarget"`
-	ColdStartWithinIdeal     bool     `json:"coldStartWithinIdeal"`
-	HotkeyWithinTarget       bool     `json:"hotkeyWithinTarget"`
-	PackageSmallerThanLegacy bool     `json:"packageSmallerThanLegacy"`
-	Warnings                 []string `json:"warnings,omitempty"`
+	ColdStartWithinTarget bool     `json:"coldStartWithinTarget"`
+	ColdStartWithinIdeal  bool     `json:"coldStartWithinIdeal"`
+	HotkeyWithinTarget    bool     `json:"hotkeyWithinTarget"`
+	Warnings              []string `json:"warnings,omitempty"`
 }
 
 func DefaultBudgets() Budgets {

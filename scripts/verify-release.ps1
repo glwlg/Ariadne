@@ -11,7 +11,7 @@ function Invoke-Check([string]$Name, [scriptblock]$Run) {
 
 Push-Location $workspace
 try {
-    Invoke-Check 'backend, FluidUI, isolated setup upgrade and shortcut repair' { go test -count=1 . ./cmd/... ./internal/... }
+    Invoke-Check 'backend, native UI, isolated setup upgrade and shortcut repair' { go test -count=1 . ./cmd/... ./internal/... }
     Invoke-Check 'native screenshot regression tests' {
         & $sdk run --project native/Fancun.CaptureHost.Tests/Fancun.CaptureHost.Tests.csproj -c Release
     }

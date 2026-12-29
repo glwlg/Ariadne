@@ -9,7 +9,6 @@ import (
 
 	"fancun/internal/appupdate"
 	"fancun/internal/filesearch"
-	"fancun/internal/migration"
 	"fancun/internal/mygoui"
 	"fancun/internal/ocr"
 	"fancun/internal/platform"
@@ -58,8 +57,8 @@ var allSections = []sectionMeta{
 	{id: sectionCaptureNet, label: "截图与网速小窗", subtitle: "截图动作、自动打码与贴边网速小窗", icon: lucide.Camera},
 	{id: sectionOCR, label: "OCR 模型", subtitle: "远端视觉模型、安全密钥与引擎状态", icon: lucide.ScanText},
 	{id: sectionSearch, label: "搜索与索引", subtitle: "本机文件索引状态与过滤规则", icon: lucide.Search},
-	{id: sectionStorage, label: "数据与存储", subtitle: "历史保留策略、存储状态、迁移与回滚检查点", icon: lucide.Database},
-	{id: sectionDiagnostics, label: "平台与诊断", subtitle: "运行环境、搜索性能、日志与旧版冲突处理", icon: lucide.HardDrive},
+	{id: sectionStorage, label: "数据与存储", subtitle: "历史保留策略、存储状态与回滚检查点", icon: lucide.Database},
+	{id: sectionDiagnostics, label: "平台与诊断", subtitle: "运行环境、搜索性能与日志文件状态", icon: lucide.HardDrive},
 }
 
 // Deps bundles the backend services used by the native Settings Center window.
@@ -70,7 +69,6 @@ type Deps struct {
 	FileSearch  *filesearch.Service
 	ToolWindows *toolwindows.Service
 	Platform    *platform.Service
-	Migration   *migration.Service
 	Release     *release.Service
 	AppUpdate   *appupdate.Service
 	OCR         *ocr.Service
@@ -124,7 +122,6 @@ type auxState struct {
 	resetArmed       bool
 	clearSecretArmed bool
 	restoreArmed     bool
-	handoffArmed     bool
 
 	// Section 1: General & Update
 	silentStart    string
@@ -181,30 +178,23 @@ type auxState struct {
 	idxHasError   bool
 	idxCanInstall bool
 
-	// Section 7: Data, Storage & Migration status
-	storageState    string
-	storageSize     string
-	storagePath     string
-	storageDetail   string
-	storageErr      string
-	storageHasErr   bool
-	migrationConfig string
-	migrationData   string
-	migrationNote   string
-	migrationCanCfg bool
-	migrationCanDat bool
-	backupSummary   string
-	backupDir       string
-	backupLatest    string
-	backupCanRest   bool
+	// Section 7: Data & Storage status
+	storageState  string
+	storageSize   string
+	storagePath   string
+	storageDetail string
+	storageErr    string
+	storageHasErr bool
+	backupSummary string
+	backupDir     string
+	backupLatest  string
+	backupCanRest bool
 
 	// Section 8: Platform & Diagnostics status
-	diagRuntime  string
-	diagPerf     string
-	diagLogs     string
-	diagCaps     string
-	diagLegacy   string
-	diagShowHand bool
+	diagRuntime string
+	diagPerf    string
+	diagLogs    string
+	diagCaps    string
 
 	// Pending form syncs queued from background goroutines
 	pendingSettings *settings.AppSettings
@@ -219,7 +209,6 @@ type controller struct {
 	resetTimer  *time.Timer
 	secretTimer *time.Timer
 	restTimer   *time.Timer
-	handTimer   *time.Timer
 
 	statusMu sync.RWMutex
 	status   auxState
@@ -327,9 +316,6 @@ func newController(deps Deps) *controller {
 			storageState:    "未加载",
 			storageSize:     "0 B",
 			storagePath:     "-",
-			migrationConfig: "未发现旧版配置",
-			migrationData:   "未发现旧版历史数据",
-			migrationNote:   "仅复制旧版数据，不会删除或修改旧目录。",
 			backupSummary:   "暂无检查点",
 			backupDir:       "-",
 			backupLatest:    "尚无最近检查点",
@@ -337,7 +323,6 @@ func newController(deps Deps) *controller {
 			diagPerf:        "暂无搜索耗时样本",
 			diagLogs:        "-",
 			diagCaps:        "-",
-			diagLegacy:      "未发现旧版运行时冲突",
 		},
 	}
 
@@ -373,7 +358,7 @@ func (c *controller) invalidate() {
 
 func (c *controller) cleanup() {
 	c.mu.Lock()
-	for _, t := range []*time.Timer{c.resetTimer, c.secretTimer, c.restTimer, c.handTimer} {
+	for _, t := range []*time.Timer{c.resetTimer, c.secretTimer, c.restTimer} {
 		if t != nil {
 			t.Stop()
 		}
@@ -381,7 +366,6 @@ func (c *controller) cleanup() {
 	c.resetTimer = nil
 	c.secretTimer = nil
 	c.restTimer = nil
-	c.handTimer = nil
 	c.win = nil
 	c.mu.Unlock()
 
@@ -389,7 +373,6 @@ func (c *controller) cleanup() {
 	c.status.resetArmed = false
 	c.status.clearSecretArmed = false
 	c.status.restoreArmed = false
-	c.status.handoffArmed = false
 	c.statusMu.Unlock()
 }
 

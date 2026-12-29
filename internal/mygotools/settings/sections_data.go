@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"fancun/internal/migration"
 	"fancun/internal/mygoui"
 	"fancun/internal/platform"
 	"fancun/internal/release"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -243,36 +241,6 @@ func (c *controller) renderStorageSection(ctx *ui.Context, tk *theme.Tokens, st 
 		})
 	}).MinWidth(0)
 
-	mygoui.SectionCard(ctx, "旧版数据迁移", "安全导入旧版 Ariadne / x-tools 配置与本地历史记录，绝不改写或删除旧目录。", func() {
-		renderStatusRow(ctx, tk, "旧版配置", st.migrationConfig, "", "")
-		renderStatusRow(ctx, tk, "旧版历史", st.migrationData, "", "")
-		if st.migrationNote != "" {
-			ui.Text(ctx, st.migrationNote).FontSize(12).TextColor(tk.TextSecondary)
-		}
-		ui.Row(ctx).Gap(8).Wrap().AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			if action.Button(ctx.Key("import-legacy-cfg"), "导入旧版配置", action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).Disabled(!st.migrationCanCfg).Clicked() {
-				c.handleImportLegacyConfig()
-			}
-			if action.Button(ctx.Key("import-legacy-data"), "迁移旧版历史数据", action.ButtonProps{
-				Variant: action.Filled,
-				Size:    theme.Small,
-			}).Disabled(!st.migrationCanDat).Clicked() {
-				c.handleImportLegacyData()
-			}
-			if action.Button(ctx.Key("refresh-migration"), "刷新检测", action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).Clicked() {
-				c.refreshStorageAndMigrationStatus()
-				c.invalidate()
-				c.toastSuccess("旧版数据检测已刷新")
-			}
-		})
-	}).MinWidth(0)
-
 	mygoui.SectionCard(ctx, "回滚检查点", "打包备份 Fancun 本地数据；恢复前会自动创建 pre_restore 保护点。", func() {
 		ui.Row(ctx).Gap(12).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
 			mygoui.StatCard(ctx, "检查点数量 / 大小", st.backupSummary)
@@ -333,16 +301,6 @@ func (c *controller) refreshStorageAndMigrationStatus() {
 		}
 		errText := firstNonEmpty(st.LastSaveError, st.ReadBackError)
 
-		legCfg := c.deps.Settings.LegacyConfigStatus()
-		var migCfgText string
-		if !legCfg.Exists {
-			migCfgText = "未发现旧版配置文件"
-		} else if legCfg.NeedsImport {
-			migCfgText = fmt.Sprintf("发现旧配置，可导入 %d 项：%s", len(legCfg.ImportedKeys), legCfg.Path)
-		} else {
-			migCfgText = "旧版配置已与当前设置一致"
-		}
-
 		c.statusMu.Lock()
 		c.status.storageState = stateText
 		c.status.storageSize = mygoui.FormatBytes(st.Bytes)
@@ -350,67 +308,8 @@ func (c *controller) refreshStorageAndMigrationStatus() {
 		c.status.storageDetail = detail
 		c.status.storageErr = errText
 		c.status.storageHasErr = errText != ""
-		c.status.migrationCanCfg = legCfg.Exists
-		c.status.migrationConfig = migCfgText
 		c.statusMu.Unlock()
 	}
-
-	if c.deps.Migration != nil {
-		mst := c.deps.Migration.Status()
-		var dataText string
-		switch {
-		case !mst.Exists:
-			dataText = "未发现旧版历史数据目录"
-		case mst.TotalCount == 0:
-			dataText = "旧版目录存在，但无历史记录"
-		case !mst.NeedsImport:
-			dataText = fmt.Sprintf("已迁移（共 %d 条 / %s）", mst.TotalCount, mygoui.FormatBytes(mst.TotalBytes))
-		default:
-			dataText = fmt.Sprintf("待迁移 %d 条 / %s（%s）", mst.TotalCount, mygoui.FormatBytes(mst.TotalBytes), mst.Root)
-		}
-
-		c.statusMu.Lock()
-		c.status.migrationCanDat = mst.Exists && mst.TotalCount > 0
-		c.status.migrationData = dataText
-		if len(mst.Notes) > 0 {
-			c.status.migrationNote = strings.Join(mst.Notes, " ")
-		}
-		c.statusMu.Unlock()
-	} else {
-		c.statusMu.Lock()
-		c.status.migrationCanDat = false
-		c.status.migrationData = "数据迁移服务未接入"
-		c.statusMu.Unlock()
-	}
-}
-
-func (c *controller) handleImportLegacyConfig() {
-	if c.deps.Settings == nil {
-		c.toastError("设置服务不可用")
-		return
-	}
-	updated := c.deps.Settings.ImportLegacyConfig()
-	c.applySettingsToState(updated)
-	c.refreshStorageAndMigrationStatus()
-	c.invalidate()
-	c.toastSuccess("已从旧版配置导入偏好设置")
-}
-
-func (c *controller) handleImportLegacyData() {
-	if c.deps.Migration == nil {
-		c.toastError("迁移服务不可用")
-		return
-	}
-	go func() {
-		res := c.deps.Migration.ImportLegacyData(migration.LegacyImportRequest{})
-		c.refreshStorageAndMigrationStatus()
-		c.invalidate()
-		if res.OK {
-			c.toastSuccess(firstNonEmpty(res.Message, "旧版历史数据迁移完成"))
-		} else {
-			c.toastWarning(firstNonEmpty(res.Message, "迁移存在跳过或失败项"))
-		}
-	}()
 }
 
 func (c *controller) refreshReleaseStatus() {
@@ -530,12 +429,6 @@ func (c *controller) renderDiagnosticsSection(ctx *ui.Context, tk *theme.Tokens,
 		renderStatusRow(ctx, tk, "搜索性能", st.diagPerf, "", "")
 		renderStatusRow(ctx, tk, "运行日志", st.diagLogs, "", "")
 
-		legacyTag, legacyColor := "正常", display.TagSuccess
-		if st.diagShowHand {
-			legacyTag, legacyColor = "需处理", display.TagWarning
-		}
-		renderStatusRow(ctx, tk, "旧版共存检测", st.diagLegacy, legacyTag, legacyColor)
-
 		ui.Row(ctx).Gap(8).Wrap().AlignItems(ui.Center).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
 			if action.Button(ctx.Key("refresh-diag"), "刷新平台诊断", action.ButtonProps{
 				Variant: action.Default,
@@ -551,15 +444,6 @@ func (c *controller) renderDiagnosticsSection(ctx *ui.Context, tk *theme.Tokens,
 			}).Clicked() {
 				c.handleExportDiagnostics()
 			}
-			if st.diagShowHand {
-				handLabel := "交接旧版热键冲突"
-				if st.handoffArmed {
-					handLabel = "确认交接旧版冲突"
-				}
-				if dangerButton(ctx.Key("legacy-handoff"), tk, handLabel, st.handoffArmed, false).Clicked() {
-					c.handleLegacyHandoff()
-				}
-			}
 		})
 
 		mygoui.DividerH(ctx)
@@ -573,62 +457,6 @@ func (c *controller) renderDiagnosticsSection(ctx *ui.Context, tk *theme.Tokens,
 			}
 		})
 	}).MinWidth(0)
-}
-
-func (c *controller) handleLegacyHandoff() {
-	if c.deps.Platform == nil {
-		c.toastError("平台服务不可用")
-		return
-	}
-	c.statusMu.Lock()
-	armed := c.status.handoffArmed
-	if !armed {
-		c.status.handoffArmed = true
-		c.statusMu.Unlock()
-
-		c.mu.Lock()
-		if c.handTimer != nil {
-			c.handTimer.Stop()
-		}
-		c.handTimer = time.AfterFunc(armedWindowDuration, c.disarmHandoff)
-		c.mu.Unlock()
-
-		c.invalidate()
-		c.toastWarning("再次点击以确认关闭旧版进程并重注册快捷键")
-		return
-	}
-	c.status.handoffArmed = false
-	c.statusMu.Unlock()
-
-	c.mu.Lock()
-	if c.handTimer != nil {
-		c.handTimer.Stop()
-		c.handTimer = nil
-	}
-	c.mu.Unlock()
-	c.invalidate()
-
-	go func() {
-		res := c.deps.Platform.ResolveLegacyConflict(platform.LegacyHandoffRequest{Confirm: true})
-		c.refreshPlatformStatus()
-		c.invalidate()
-		if res.OK {
-			c.toastSuccess(firstNonEmpty(res.Message, "旧版冲突交接完成"))
-		} else {
-			c.toastError(firstNonEmpty(res.Message, "旧版冲突交接未完成"))
-		}
-	}()
-}
-
-func (c *controller) disarmHandoff() {
-	c.mu.Lock()
-	c.handTimer = nil
-	c.mu.Unlock()
-
-	c.statusMu.Lock()
-	c.status.handoffArmed = false
-	c.statusMu.Unlock()
-	c.invalidate()
 }
 
 func (c *controller) refreshPlatformStatus() {
@@ -661,22 +489,11 @@ func (c *controller) refreshPlatformStatus() {
 		}
 		logsStr := fmt.Sprintf("%s · %s", logState, firstNonEmpty(env.Logs.Path, "-"))
 
-		leg := env.LegacyRuntime
-		showHand := leg.ProcessRunning || leg.HotkeyConflictLikely
-		legacyStr := "未发现旧版运行时冲突"
-		if leg.HotkeyConflictLikely {
-			legacyStr = "检测到旧版热键冲突：" + strings.Join(leg.Notes, "；")
-		} else if leg.ProcessRunning {
-			legacyStr = fmt.Sprintf("旧版进程运行中 (%s PID %d)", firstNonEmpty(leg.ProcessName, "x-tools.exe"), leg.ProcessID)
-		}
-
 		c.statusMu.Lock()
 		c.status.diagRuntime = runtimeStr
 		c.status.diagCaps = capsStr
 		c.status.diagPerf = perfStr
 		c.status.diagLogs = logsStr
-		c.status.diagLegacy = legacyStr
-		c.status.diagShowHand = showHand
 		c.statusMu.Unlock()
 		return
 	}

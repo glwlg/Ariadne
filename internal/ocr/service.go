@@ -470,18 +470,9 @@ func (s *Service) runLocalOCRBridge(ctx context.Context, imagePath string) (brid
 		return bridgeOutput{OK: false, Provider: status.Provider, Error: status.LastError}, status
 	}
 	status.BridgePath = bridgePath
-	cmdPath := status.PythonPath
-	args := []string{bridgePath, imagePath}
-	if status.Mode == "uv" {
-		cmdPath = status.PythonPath
-		args = []string{"run", "python", bridgePath, imagePath}
-	}
-	cmd := exec.CommandContext(ctx, cmdPath, args...)
+	cmd := exec.CommandContext(ctx, status.PythonPath, bridgePath, imagePath)
 	cmd.Env = ocrCommandEnv(os.Environ())
 	configureOCRCommand(cmd)
-	if root := repoRoot(); root != "" && status.Mode == "uv" {
-		cmd.Dir = root
-	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -584,20 +575,7 @@ func detectStatusUncached() Status {
 		status.Available = true
 		return status
 	}
-	if allowRepoOCRPython() {
-		if path := findRepoVenvPython(); path != "" {
-			status.PythonPath = path
-			status.Available = true
-			return status
-		}
-		if uvPath, err := exec.LookPath("uv"); err == nil && uvPath != "" && repoRoot() != "" {
-			status.Mode = "uv"
-			status.PythonPath = uvPath
-			status.Available = true
-			return status
-		}
-	}
-	status.LastError = "未找到 Fancun OCR Python。请配置 FANCUN_OCR_PYTHON，或安装 Fancun 专用 OCR runtime 到 %LOCALAPPDATA%\\Fancun\\ocr-python；不会默认调用旧 x-tools .venv。"
+	status.LastError = "未找到 Fancun OCR Python。请配置 FANCUN_OCR_PYTHON，或安装 Fancun 专用 OCR runtime 到 %LOCALAPPDATA%\\Fancun\\ocr-python。"
 	return status
 }
 
@@ -711,57 +689,6 @@ func pythonCandidatesIn(root string) []string {
 		filepath.Join(root, "Scripts", "python.exe"),
 		filepath.Join(root, "bin", "python"),
 	}
-}
-
-func allowRepoOCRPython() bool {
-	value := strings.TrimSpace(strings.ToLower(os.Getenv("FANCUN_OCR_ALLOW_REPO_PYTHON")))
-	return value == "1" || value == "true" || value == "yes"
-}
-
-func findRepoVenvPython() string {
-	root := repoRoot()
-	if root == "" {
-		root, _ = os.Getwd()
-	}
-	if root == "" {
-		return ""
-	}
-	candidates := []string{
-		filepath.Join(root, ".venv", "Scripts", "python.exe"),
-		filepath.Join(root, ".venv", "bin", "python"),
-	}
-	for _, candidate := range candidates {
-		if fileExists(candidate) {
-			return candidate
-		}
-	}
-	return ""
-}
-
-func repoRoot() string {
-	seen := map[string]bool{}
-	starts := []string{}
-	if wd, err := os.Getwd(); err == nil {
-		starts = append(starts, wd)
-	}
-	if exe, err := os.Executable(); err == nil {
-		starts = append(starts, filepath.Dir(exe))
-	}
-	for _, start := range starts {
-		dir, _ := filepath.Abs(start)
-		for dir != "" && !seen[dir] {
-			seen[dir] = true
-			if fileExists(filepath.Join(dir, "pyproject.toml")) && fileExists(filepath.Join(dir, "uv.lock")) {
-				return dir
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
-	}
-	return ""
 }
 
 func fileExists(path string) bool {

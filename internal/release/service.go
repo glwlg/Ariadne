@@ -134,9 +134,9 @@ func (s *Service) Status() BackupStatus {
 		DataRoots: roots,
 		BackupDir: s.backupDir,
 		Notes: []string{
-			"回滚检查点只打包 Fancun 当前本地数据，不删除、不覆盖旧版 x-tools 数据。",
+			"回滚检查点只打包 Fancun 当前本地数据，不删除、不覆盖原始文件。",
 			"恢复检查点需要用户二次确认；恢复前会先创建 pre_restore 检查点。",
-			"恢复时只写回 Fancun 当前声明的数据根，不会解压到旧版 x-tools 数据目录。",
+			"恢复时只写回 Fancun 当前声明的数据根。",
 		},
 	}
 	status.BackupCount, status.BackupBytes, status.LatestBackup = backupDirStatus(s.backupDir)
@@ -178,7 +178,6 @@ func (s *Service) CreateRollbackCheckpoint(request BackupRequest) BackupResult {
 		RestoreNotes: []string{
 			"退出 Fancun 后再恢复数据，避免正在运行的服务覆盖文件。",
 			"按 manifest 中的 root.path 将 data/<root.archiveName>/ 下文件解压回对应目录。",
-			"不要把检查点解压到旧版 x-tools 数据目录；旧版数据由单独迁移流程管理。",
 		},
 	}
 	for _, root := range roots {

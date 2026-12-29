@@ -34,7 +34,6 @@ import (
 	"fancun/internal/jsoncompare"
 	"fancun/internal/launchers"
 	"fancun/internal/launcherwindow"
-	"fancun/internal/migration"
 	"fancun/internal/mygolauncher"
 	airplayui "fancun/internal/mygotools/airplay"
 	apitestingui "fancun/internal/mygotools/apitesting"
@@ -164,7 +163,6 @@ func main() {
 	secretsService := secrets.NewService()
 	settingsService := settings.NewService()
 	pluginService.ApplyEnabled(settingsService.GetSettings().Plugins.Enabled)
-	migrationService := migration.NewService(clipboardService, captureService)
 	releaseService := release.NewService()
 	ocrService := ocr.NewService(captureService, clipboardService)
 	ocr.RegisterAIClient(ocrService, aiclient.NewOpenAICompatibleImageOCR())
@@ -479,7 +477,6 @@ func main() {
 				FileSearch:  fileSearchService,
 				ToolWindows: toolWindowService,
 				Platform:    platformService,
-				Migration:   migrationService,
 				Release:     releaseService,
 				AppUpdate:   appUpdateService,
 				OCR:         ocrService,

@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"fancun/internal/mygoui"
-	"fancun/internal/platform"
 	"fancun/internal/settings"
 
 	"github.com/egoist/mygo/ui"
@@ -487,36 +486,20 @@ func (c *controller) handleSaveHotkeys() {
 
 func (c *controller) handleRetryHotkeys() {
 	if c.deps.Platform != nil {
-		if retrier, ok := any(c.deps.Platform).(interface{ RetryHotkeyRegistration() platform.ShellStatus }); ok {
-			shell := retrier.RetryHotkeyRegistration()
-			c.applyShellStatus(shell)
-			c.invalidate()
-			if shell.LastError != "" {
-				c.toastError("重试注册失败：" + shell.LastError)
-			} else {
-				c.toastSuccess("全局快捷键重试注册完成")
-			}
-			return
+		shell := c.deps.Platform.RetryHotkeyRegistration()
+		c.applyShellStatus(shell)
+		c.invalidate()
+		if shell.LastError != "" {
+			c.toastError("重试注册失败：" + shell.LastError)
+		} else {
+			c.toastSuccess("全局快捷键重试注册完成")
 		}
+		return
 	}
 
 	if c.deps.Settings != nil {
 		current := c.deps.Settings.GetSettings()
 		_ = c.deps.Settings.UpdateSettings(current)
-	}
-	if c.deps.Platform != nil {
-		st := c.deps.Platform.Status()
-		if !st.LegacyRuntime.ProcessRunning {
-			res := c.deps.Platform.ResolveLegacyConflict(platform.LegacyHandoffRequest{Confirm: true})
-			c.applyShellStatus(res.Shell)
-			c.invalidate()
-			if res.Shell.LastError != "" {
-				c.toastError("快捷键重试未完全成功：" + res.Shell.LastError)
-				return
-			}
-			c.toastSuccess("全局快捷键已重试注册")
-			return
-		}
 	}
 	c.refreshPlatformStatus()
 	c.invalidate()

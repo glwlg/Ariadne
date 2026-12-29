@@ -40,10 +40,6 @@ type fileMetadata struct {
 	Error       string
 }
 
-type everythingClient interface {
-	Search(query string, maxResults uint32) ([]rawResult, error)
-}
-
 type IndexBuildResult struct {
 	Entries           []rawResult
 	Index             fileIndex

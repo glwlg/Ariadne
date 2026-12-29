@@ -21,7 +21,7 @@ func TestLegacySettingsGetDefaultSearchExcludes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	loaded := NewServiceWithPaths(configPath, "").GetSettings()
+	loaded := NewServiceWithPath(configPath).GetSettings()
 
 	if loaded.Version != currentSettingsVersion {
 		t.Fatalf("legacy settings should upgrade, got %d", loaded.Version)
@@ -46,7 +46,7 @@ func TestVersion19SettingsMergeExpandedSearchExcludes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	migrated := NewServiceWithPaths(configPath, "").GetSettings()
+	migrated := NewServiceWithPath(configPath).GetSettings()
 
 	if migrated.Version != currentSettingsVersion {
 		t.Fatalf("settings should upgrade to current version, got %d", migrated.Version)
@@ -63,7 +63,7 @@ func TestVersion19SettingsMergeExpandedSearchExcludes(t *testing.T) {
 }
 
 func TestAdditionalLightThemesPersist(t *testing.T) {
-	service := NewServiceWithPaths("", "")
+	service := NewServiceWithPath("")
 	settings := service.GetSettings()
 	for _, theme := range []string{"professional-pink", "light-graphite", "cloud-blue"} {
 		settings.General.Theme = theme
@@ -88,7 +88,7 @@ func TestStorageStatusReportsInvalidPersistedConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	service := NewServiceWithPaths(configPath, "")
+	service := NewServiceWithPath(configPath)
 	storage := service.StorageStatus()
 
 	if !storage.Exists {
@@ -126,59 +126,6 @@ func TestFindVirtualizedConfigPathDetectsMSIXLocalCache(t *testing.T) {
 	if size <= 0 {
 		t.Fatalf("expected virtualized file size, got %d", size)
 	}
-}
-
-func TestImportLegacyConfigSkipsSecretsWhenCredentialStoreUnavailable(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "fancun.json")
-	legacyPath := filepath.Join(dir, "x-tools.json")
-	legacy := map[string]any{
-		"work_memory": map[string]any{
-			"ai_api_key": "legacy-ai-key",
-		},
-	}
-	raw, err := json.Marshal(legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(legacyPath, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store := &fakeCredentialStore{available: false, values: map[string]string{}}
-	service := NewServiceWithPathsAndCredentialStore(configPath, legacyPath, store)
-
-	service.ImportLegacyConfig()
-	if len(store.values) != 0 {
-		t.Fatalf("unavailable secure store should not receive secrets: %#v", store.values)
-	}
-	persistedText := readPersistedSettingsText(t, configPath)
-	if strings.Contains(persistedText, "legacy-ai-key") {
-		t.Fatalf("legacy secret leaked into Fancun settings storage: %s", persistedText)
-	}
-	status := service.LegacyConfigStatus()
-	if !noteContains(status.Notes, "安全凭据存储不可用") {
-		t.Fatalf("status should explain skipped secret migration, got %#v", status.Notes)
-	}
-}
-
-type fakeCredentialStore struct {
-	available bool
-	values    map[string]string
-}
-
-func (f *fakeCredentialStore) Available() bool { return f.available }
-func (f *fakeCredentialStore) Backend() string { return "test" }
-func (f *fakeCredentialStore) Read(target string) (string, bool, error) {
-	value, ok := f.values[target]
-	return value, ok, nil
-}
-func (f *fakeCredentialStore) Write(target string, secret string) error {
-	f.values[target] = secret
-	return nil
-}
-func (f *fakeCredentialStore) Delete(target string) error {
-	delete(f.values, target)
-	return nil
 }
 
 func contains(items []string, target string) bool {

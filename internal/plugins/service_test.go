@@ -1,8 +1,6 @@
 package plugins
 
 import (
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -39,65 +37,6 @@ func TestListIncludesMigratedBuiltins(t *testing.T) {
 	for _, id := range want {
 		if !got[id] {
 			t.Fatalf("missing plugin manifest %q", id)
-		}
-	}
-}
-
-func TestLegacyPythonBuiltinsHaveNativeGoCoverage(t *testing.T) {
-	service := NewService()
-	nativeIDs := map[string]bool{}
-	for _, plugin := range service.List() {
-		nativeIDs[plugin.ID] = true
-	}
-
-	_, currentFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("could not resolve test file path")
-	}
-	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(currentFile), "..", ".."))
-	legacyPluginDir := filepath.Join(repoRoot, "legacy", "x-tools-python", "src", "plugins")
-	legacyFiles, err := filepath.Glob(filepath.Join(legacyPluginDir, "*.py"))
-	if err != nil {
-		t.Fatalf("glob legacy plugins: %v", err)
-	}
-	if len(legacyFiles) == 0 {
-		t.Fatalf("expected legacy Python plugins under %s", legacyPluginDir)
-	}
-
-	legacyToNative := map[string]string{
-		"base64_tool.py":          "base64",
-		"calculator.py":           "calculator",
-		"capture_history_tool.py": "capture_history",
-		"clipboard_tool.py":       "clipboard",
-		"custom_launch_tool.py":   "custom_launch",
-		"hash_tool.py":            "hash",
-		"hosts_tool.py":           "hosts",
-		"json_compare_tool.py":    "json_compare",
-		"json_tool.py":            "json",
-		"qr_tool.py":              "qr",
-		"system_cmds.py":          "system_commands",
-		"timestamp.py":            "timestamp",
-		"url_tool.py":             "url",
-		"uuid_tool.py":            "uuid",
-		"workflow_tool.py":        "workflow",
-	}
-
-	seen := map[string]bool{}
-	for _, file := range legacyFiles {
-		base := filepath.Base(file)
-		nativeID, ok := legacyToNative[base]
-		if !ok {
-			t.Fatalf("legacy plugin %s has no explicit native Go coverage mapping", base)
-		}
-		if !nativeIDs[nativeID] {
-			t.Fatalf("legacy plugin %s maps to missing native plugin manifest %q", base, nativeID)
-		}
-		seen[base] = true
-	}
-
-	for legacyFile := range legacyToNative {
-		if !seen[legacyFile] {
-			t.Fatalf("native coverage map references missing legacy plugin %s", legacyFile)
 		}
 	}
 }

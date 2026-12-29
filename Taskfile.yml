@@ -12,20 +12,27 @@ tasks:
       - task: windows:build
 
   windows:build:
-    summary: Build Fancun for Windows (MyGo native UI + Rust search engine).
+    summary: Build Fancun for Windows (native UI + Rust engines + WPF hosts).
     cmds:
       - powershell -NoProfile -Command "New-Item -ItemType Directory -Force -Path '{{.BIN_DIR}}' | Out-Null"
       - task: native:file-search
+      - task: native:disk-radar
       - task: native:capture-host
       - task: native:uxplay
       - task: native:iphone-control
       - task: windows:resources
       - go build -tags mygo_noinspector -ldflags="-H windowsgui -s -w -X main.appVersion={{.APP_VERSION}}" -o "{{.BIN_DIR}}/{{.APP_NAME}}.exe" .
+      - go build -tags mygo_noinspector -ldflags="-H windowsgui -s -w" -o "{{.BIN_DIR}}/fancun-viewer.exe" ./cmd/fancun-viewer
 
   native:file-search:
     summary: Build the native Rust trigram/MFT file search engine DLL.
     cmds:
       - powershell -NoProfile -Command "Push-Location native\fancun-search; cargo test --release; cargo build --release; Pop-Location; New-Item -ItemType Directory -Force -Path '{{.BIN_DIR}}\file-search' | Out-Null; Copy-Item -Force native\fancun-search\target\release\fancun_search.dll '{{.BIN_DIR}}\file-search\fancun_search.dll'"
+
+  native:disk-radar:
+    summary: Build the native Rust NTFS/MFT disk radar scanner DLL.
+    cmds:
+      - powershell -NoProfile -Command "Push-Location native\fancun-diskradar; cargo test --release; cargo build --release; Pop-Location; New-Item -ItemType Directory -Force -Path '{{.BIN_DIR}}\disk-radar' | Out-Null; Copy-Item -Force native\fancun-diskradar\target\release\fancun_diskradar.dll '{{.BIN_DIR}}\disk-radar\fancun_diskradar.dll'"
 
   native:uxplay:
     summary: Build and verify the bundled Windows x64 AirPlay receiver.
@@ -47,6 +54,7 @@ tasks:
     summary: Generate Windows icon, manifest, and version resources for Fancun.
     cmds:
       - go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/winres.json --arch amd64 --out fancun_resource.syso --no-suffix
+      - go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/viewer-winres.json --arch amd64 --out cmd/fancun-viewer/fancun_viewer_resource
 
   windows:package:
     summary: Build Fancun and create a user-level Windows setup exe plus updater checksum.
@@ -59,20 +67,6 @@ tasks:
     summary: Alias for windows:package; produces FancunSetup-<version>-windows-x64.exe.
     cmds:
       - task: windows:package
-
-  windows:msix:
-    summary: Build Fancun and create an unsigned MSIX layout.
-    cmds:
-      - task: windows:verify
-      - task: windows:build
-      - powershell -NoProfile -Command "if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('FANCUN_VERSION'))) { go run ./cmd/msixpack -version dev } else { go run ./cmd/msixpack -version ([Environment]::GetEnvironmentVariable('FANCUN_VERSION')) }"
-
-  windows:msix-pack:
-    summary: Build Fancun and pack an unsigned MSIX with makeappx.exe.
-    cmds:
-      - task: windows:verify
-      - task: windows:build
-      - powershell -NoProfile -Command "if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable('FANCUN_VERSION'))) { go run ./cmd/msixpack -version dev -pack } else { go run ./cmd/msixpack -version ([Environment]::GetEnvironmentVariable('FANCUN_VERSION')) -pack }"
 
   windows:perf:
     summary: Run the Windows desktop performance acceptance probe.
