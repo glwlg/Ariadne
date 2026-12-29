@@ -15,8 +15,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"fancun/internal/brandmigration"
 )
 
 const (
@@ -66,7 +64,6 @@ type commandOptions struct {
 	FileSearchServiceCommand string
 	FileSearchServiceExePath string
 	FileSearchSettingsConfig string
-	LegacyRoamingSource      string
 	RoamingBase              string
 	LocalBase                string
 	PicturesBase             string
@@ -80,15 +77,6 @@ var (
 	cleanupAutostartFn         = cleanupAutostart
 	registerNotepadShellAssocFn = registerNotepadShellAssoc
 	cleanupNotepadShellAssocFn  = cleanupNotepadShellAssoc
-	migrateBrandFn     = func(command commandOptions, withCredentials bool) error {
-		return brandmigration.MigrateFromPaths(
-			command.LegacyRoamingSource,
-			command.RoamingBase,
-			command.LocalBase,
-			command.PicturesBase,
-			withCredentials,
-		)
-	}
 )
 
 type installReceipt struct {
@@ -160,7 +148,7 @@ func Run(payload []byte, options Options) (Result, error) {
 		if err := elevateInstallFn(elevated); err != nil {
 			return Result{}, err
 		}
-		return finishElevatedInstallInCaller(options, resolved, true)
+		return finishElevatedInstallInCaller(options, resolved)
 	}
 	if len(payload) == 0 {
 		return Result{}, errors.New("installer payload is empty")
@@ -266,7 +254,6 @@ func parseCommandOptions(args []string) (commandOptions, error) {
 	for _, name := range []string{"settings-config", "SettingsConfig"} {
 		flags.StringVar(&command.FileSearchSettingsConfig, name, "", "")
 	}
-	flags.StringVar(&command.LegacyRoamingSource, "legacy-roaming-source", "", "")
 	for _, name := range []string{"roaming-base", "RoamingBase"} {
 		flags.StringVar(&command.RoamingBase, name, "", "")
 	}
@@ -315,18 +302,6 @@ func install(packageRoot string, options Options, command commandOptions) (Resul
 	if startMenuDir == "" {
 		return Result{}, errors.New("无法确定开始菜单目录，安装未完成")
 	}
-	if strings.EqualFold(options.ProductName, "Fancun") {
-		if !command.SkipServiceChanges {
-			if err := retireLegacyFileSearchService(); err != nil {
-				return Result{}, err
-			}
-		}
-		if !command.SkipProcessStop {
-			if err := stopProductProcesses("Ariadne"); err != nil {
-				return Result{}, err
-			}
-		}
-	}
 	if !command.SkipServiceChanges {
 		if err := removeFileSearchService(options.ProductName, filepath.Join(installDir, strings.ToLower(options.ProductName)+".exe")); err != nil {
 			return Result{}, err
@@ -335,12 +310,6 @@ func install(packageRoot string, options Options, command commandOptions) (Resul
 	if !command.SkipProcessStop {
 		if err := stopProductProcesses(options.ProductName); err != nil {
 			return Result{}, err
-		}
-	}
-	// Settings construction for the new service must follow the data import.
-	if strings.EqualFold(options.ProductName, "Fancun") && !command.SkipProcessStop && !command.SkipServiceChanges {
-		if err := migrateBrandFn(command, !command.ElevatedInstallRetry); err != nil {
-			return Result{}, fmt.Errorf("迁移旧版用户数据失败：%w", err)
 		}
 	}
 	if err := rotateExistingInstall(installDir, options.ProductName); err != nil {
@@ -643,7 +612,7 @@ func retryInstallElevated(options Options, command commandOptions, installDir st
 	if err := elevateInstallFn(elevated); err != nil {
 		return Result{}, fmt.Errorf("安装程序需要关闭正在运行的 %s: %w", options.ProductName, err)
 	}
-	return finishElevatedInstallInCaller(options, resolved, false)
+	return finishElevatedInstallInCaller(options, resolved)
 }
 
 func resolveUserInstallContext(productName string, command commandOptions) commandOptions {
@@ -662,14 +631,9 @@ func resolveUserInstallContext(productName string, command commandOptions) comma
 	return resolved
 }
 
-func finishElevatedInstallInCaller(options Options, command commandOptions, migrateCredentials bool) (Result, error) {
+func finishElevatedInstallInCaller(options Options, command commandOptions) (Result, error) {
 	installDir := firstNonEmpty(command.InstallDir, defaultInstallDir(options.ProductName))
 	exePath := filepath.Join(installDir, strings.ToLower(options.ProductName)+".exe")
-	if migrateCredentials && strings.EqualFold(options.ProductName, "Fancun") && !command.SkipProcessStop && !command.SkipServiceChanges {
-		if err := migrateBrandFn(command, true); err != nil {
-			return Result{}, fmt.Errorf("迁移旧版用户数据失败：%w", err)
-		}
-	}
 	if err := applyUserAutostart(options.ProductName, exePath, command); err != nil {
 		return Result{}, err
 	}
@@ -686,10 +650,6 @@ func applyUserAutostart(productName string, exePath string, command commandOptio
 		}
 	} else {
 		cleanupAutostartFn(productName)
-	}
-	if strings.EqualFold(productName, "Fancun") && !command.SkipProcessStop && !command.SkipServiceChanges {
-		cleanupAutostartFn("Ariadne")
-		cleanupAutostartFn("com.glwlg.ariadne")
 	}
 	return nil
 }

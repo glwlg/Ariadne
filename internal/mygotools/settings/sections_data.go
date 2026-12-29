@@ -228,7 +228,7 @@ func (c *controller) renderStorageSection(ctx *ui.Context, tk *theme.Tokens, st 
 				Variant: action.Default,
 				Size:    theme.Small,
 			}).Clicked() {
-				c.refreshStorageAndMigrationStatus()
+				c.refreshStorageStatus()
 				c.invalidate()
 				c.toastSuccess("存储状态已刷新")
 			}
@@ -284,7 +284,7 @@ func (c *controller) handleSaveHistorySettings() {
 	}
 }
 
-func (c *controller) refreshStorageAndMigrationStatus() {
+func (c *controller) refreshStorageStatus() {
 	if c.deps.Settings != nil {
 		st := c.deps.Settings.StorageStatus()
 		var stateText string

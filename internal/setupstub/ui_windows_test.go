@@ -52,7 +52,6 @@ func TestElevatedInstallArgsPreserveFileSearchServiceChoice(t *testing.T) {
 		InstallDir:               `C:\Apps\Fancun`,
 		InstallFileSearchService: true,
 		FileSearchSettingsConfig: `C:\Users\luwei\AppData\Roaming\Fancun\config.json`,
-		LegacyRoamingSource:      `C:\Users\luwei\AppData\Roaming\Ariadne`,
 	})
 
 	joined := " " + strings.Join(args, " ") + " "
@@ -64,9 +63,6 @@ func TestElevatedInstallArgsPreserveFileSearchServiceChoice(t *testing.T) {
 	}
 	if !strings.Contains(joined, ` --settings-config C:\Users\luwei\AppData\Roaming\Fancun\config.json `) {
 		t.Fatalf("elevated retry should preserve settings config path: %#v", args)
-	}
-	if !strings.Contains(joined, ` --legacy-roaming-source C:\Users\luwei\AppData\Roaming\Ariadne `) {
-		t.Fatalf("elevated retry should preserve selected legacy profile: %#v", args)
 	}
 	argsWithBases := elevatedInstallArgs(commandOptions{
 		InstallDir:         `C:\Apps\Fancun`,

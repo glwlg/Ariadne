@@ -544,7 +544,7 @@ func seedResults() []contracts.SearchResult {
 			Type:     contracts.ResultSettings,
 			Title:    "设置中心",
 			Subtitle: "配置 / 主题 / 快捷键",
-			Detail:   "打开设置中心，管理浅色/深色模式、快捷键、旧版配置迁移、启动项和截图设置。",
+			Detail:   "打开设置中心，管理浅色/深色模式、快捷键、启动项、OCR 与截图设置。",
 			Icon:     "settings",
 			Score:    120,
 			Tags:     []string{"设置", "配置", "偏好", "theme", "hotkey", "settings", "config"},

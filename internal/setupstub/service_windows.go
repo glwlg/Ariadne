@@ -37,13 +37,6 @@ func removeFileSearchService(productName string, exePath string) error {
 	return runElevatedFileSearchServiceCommand("remove", "", "")
 }
 
-func retireLegacyFileSearchService() error {
-	if err := filesearch.RemoveLegacyWindowsService(); err == nil {
-		return nil
-	}
-	return runElevatedFileSearchServiceCommand("retire-legacy", "", "")
-}
-
 func runFileSearchServiceCommand(productName string, command string, exePath string, settingsConfig string) (Result, error) {
 	switch strings.ToLower(strings.TrimSpace(command)) {
 	case "install":
@@ -60,14 +53,6 @@ func runFileSearchServiceCommand(productName string, command string, exePath str
 			return Result{}, err
 		}
 		return Result{Action: ActionUninstall}, nil
-	case "retire-legacy":
-		if !strings.EqualFold(productName, "Fancun") {
-			return Result{}, fmt.Errorf("该安装包不支持旧品牌升级")
-		}
-		if err := filesearch.RemoveLegacyWindowsService(); err != nil {
-			return Result{}, err
-		}
-		return Result{Action: ActionInstall}, nil
 	default:
 		return Result{}, fmt.Errorf("未知搜索服务命令: %s", command)
 	}
@@ -144,9 +129,6 @@ func elevatedInstallArgs(command commandOptions) []string {
 	}
 	if command.FileSearchSettingsConfig != "" {
 		args = append(args, "--settings-config", command.FileSearchSettingsConfig)
-	}
-	if command.LegacyRoamingSource != "" {
-		args = append(args, "--legacy-roaming-source", command.LegacyRoamingSource)
 	}
 	if command.RoamingBase != "" {
 		args = append(args, "--roaming-base", command.RoamingBase)

@@ -481,7 +481,7 @@ func (c *controller) refreshAuxStatus() {
 	c.refreshNetworkMiniStatus()
 	c.refreshSecretsStatus()
 	c.refreshOCRStatus()
-	c.refreshStorageAndMigrationStatus()
+	c.refreshStorageStatus()
 	c.refreshReleaseStatus()
 }
 
@@ -509,7 +509,7 @@ func (c *controller) mutateSettings(mutate func(*settings.AppSettings)) (setting
 	mutate(&next)
 	updated := c.deps.Settings.UpdateSettings(next)
 	c.applySettingsToState(updated)
-	c.refreshStorageAndMigrationStatus()
+	c.refreshStorageStatus()
 	return updated, true
 }
 

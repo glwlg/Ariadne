@@ -72,11 +72,6 @@ func RemoveWindowsService() error {
 	return removeNamedWindowsService(WindowsServiceName, true)
 }
 
-// RemoveLegacyWindowsService retires the old service registration and retains its files.
-func RemoveLegacyWindowsService() error {
-	return removeNamedWindowsService("AriadneFileSearch", false)
-}
-
 func removeNamedWindowsService(name string, removeExecutable bool) error {
 	manager, err := mgr.Connect()
 	if err != nil {

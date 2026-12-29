@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"fancun/internal/appdb"
-	"fancun/internal/brandmigration"
 
 	"zombiezen.com/go/sqlite"
 )
@@ -266,7 +265,7 @@ func (s *Service) RestoreRollbackCheckpoint(request RestoreRequest) RestoreResul
 		result.Message = "读取回滚检查点说明失败：" + err.Error()
 		return result
 	}
-	if (manifest.App != "Fancun" && manifest.App != "Ariadne") || manifest.Kind != "rollback_checkpoint" {
+	if manifest.App != "Fancun" || manifest.Kind != "rollback_checkpoint" {
 		result.Message = "不是 Fancun 回滚检查点"
 		return result
 	}
@@ -285,21 +284,6 @@ func (s *Service) RestoreRollbackCheckpoint(request RestoreRequest) RestoreResul
 		rootsByArchive[strings.ToLower(root.ArchiveName)] = root
 	}
 	seenRoots := map[string]bool{}
-	legacyMappings := map[string]string{}
-	if manifest.App == "Ariadne" {
-		for _, manifestRoot := range manifest.Roots {
-			archiveName := safeZipName(firstNonEmpty(manifestRoot.ArchiveName, manifestRoot.Kind))
-			if current, ok := rootsByArchive[strings.ToLower(archiveName)]; ok && manifestRoot.Path != "" {
-				legacyMappings[manifestRoot.Path] = current.Path
-			}
-		}
-		if local := os.Getenv("LOCALAPPDATA"); local != "" {
-			legacyMappings[filepath.Join(local, "Ariadne")] = filepath.Join(local, "Fancun")
-		}
-		if home, err := os.UserHomeDir(); err == nil {
-			legacyMappings[filepath.Join(home, "Pictures", "Ariadne")] = filepath.Join(home, "Pictures", "Fancun")
-		}
-	}
 	for _, manifestRoot := range manifest.Roots {
 		archiveName := safeZipName(firstNonEmpty(manifestRoot.ArchiveName, manifestRoot.Kind))
 		root, ok := rootsByArchive[strings.ToLower(archiveName)]
@@ -318,14 +302,7 @@ func (s *Service) RestoreRollbackCheckpoint(request RestoreRequest) RestoreResul
 			continue
 		}
 		seenRoots[strings.ToLower(archiveName)] = true
-		var count, skipped int
-		var bytes int64
-		var restoreErr error
-		if manifest.App == "Ariadne" {
-			count, bytes, skipped, restoreErr = restoreLegacyRootFromZip(&reader.Reader, root, s.backupDir, legacyMappings)
-		} else {
-			count, bytes, skipped, restoreErr = restoreRootFromZip(&reader.Reader, root, s.backupDir)
-		}
+		count, bytes, skipped, restoreErr := restoreRootFromZip(&reader.Reader, root, s.backupDir)
 		rootResult.RestoredFiles = count
 		rootResult.RestoredBytes = bytes
 		rootResult.SkippedFiles = skipped
@@ -608,9 +585,6 @@ func restoreRootFromZip(reader *zip.Reader, root dataRoot, backupDir string) (in
 			continue
 		}
 		relative := strings.TrimPrefix(file.Name, prefix)
-		if isMigrationMarker(relative) {
-			continue
-		}
 		target := filepath.Join(cleanRoot, filepath.FromSlash(relative))
 		if !sameOrInside(target, cleanRoot) {
 			skipped++
@@ -646,46 +620,6 @@ func restoreRootFromZip(reader *zip.Reader, root dataRoot, backupDir string) (in
 	return count, bytes, skipped, nil
 }
 
-func restoreLegacyRootFromZip(reader *zip.Reader, root dataRoot, backupDir string, mappings map[string]string) (int, int64, int, error) {
-	stage, err := os.MkdirTemp("", "fancun-checkpoint-import-")
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	defer os.RemoveAll(stage)
-	extracted := root
-	extracted.Path = filepath.Join(stage, "legacy")
-	count, bytes, skipped, err := restoreRootFromZip(reader, extracted, filepath.Join(stage, "backups"))
-	if err != nil {
-		return count, bytes, skipped, err
-	}
-	converted := filepath.Join(stage, "converted")
-	if err := brandmigration.ImportSnapshot(extracted.Path, converted, mappings); err != nil {
-		return count, bytes, skipped, err
-	}
-	// Validate and convert before clearing the current data root.
-	if err := clearRootForRestore(root.Path, backupDir); err != nil {
-		return count, bytes, skipped, err
-	}
-	err = filepath.WalkDir(converted, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		relative, err := filepath.Rel(converted, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(root.Path, relative)
-		if entry.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		if isMigrationMarker(relative) {
-			return nil
-		}
-		return copyRestoredFile(path, target)
-	})
-	return count, bytes, skipped, err
-}
-
 func copyRestoredFile(source string, target string) error {
 	input, err := os.Open(source)
 	if err != nil {
@@ -702,10 +636,6 @@ func copyRestoredFile(source string, target string) error {
 	return errors.Join(copyErr, closeInErr, closeOutErr)
 }
 
-func isMigrationMarker(name string) bool {
-	return name == ".brand-migration.json" || name == ".brand-credentials-migrated"
-}
-
 func clearRootForRestore(root string, backupDir string) error {
 	cleanRoot := filepath.Clean(root)
 	if strings.TrimSpace(cleanRoot) == "" || cleanRoot == "." {
@@ -719,9 +649,6 @@ func clearRootForRestore(root string, backupDir string) error {
 		return err
 	}
 	for _, entry := range entries {
-		if isMigrationMarker(entry.Name()) {
-			continue
-		}
 		path := filepath.Join(cleanRoot, entry.Name())
 		if sameOrInside(path, backupDir) || sameOrInside(backupDir, path) {
 			continue

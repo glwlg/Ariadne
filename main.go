@@ -20,7 +20,6 @@ import (
 	"fancun/internal/applog"
 	"fancun/internal/apps"
 	"fancun/internal/appupdate"
-	"fancun/internal/brandmigration"
 	"fancun/internal/capturehistory"
 	"fancun/internal/captureoverlay"
 
@@ -90,13 +89,6 @@ func main() {
 			os.Exit(1)
 		}
 		return
-	}
-	if len(os.Args) < 2 || !strings.EqualFold(os.Args[1], "filesearch-service-remove") {
-		if err := brandmigration.MigrateDefault(); err != nil {
-			fmt.Fprintf(os.Stderr, "Fancun 数据迁移失败：%v\n", err)
-			brandmigration.NotifyFailure(err)
-			os.Exit(1)
-		}
 	}
 	if len(os.Args) > 1 && strings.EqualFold(os.Args[1], "filesearch-service-install") {
 		exePath, err := os.Executable()

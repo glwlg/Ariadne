@@ -37,7 +37,6 @@ func TestParseCommandOptionsAcceptsInstallerChoices(t *testing.T) {
 		"--no-autostart",
 		"--launch-after-install",
 		"--no-file-search-service",
-		"--legacy-roaming-source", `C:\Users\luwei\AppData\Roaming\Ariadne`,
 	})
 	if err != nil {
 		t.Fatalf("parse command options: %v", err)
@@ -56,9 +55,6 @@ func TestParseCommandOptionsAcceptsInstallerChoices(t *testing.T) {
 	}
 	if command.InstallFileSearchService {
 		t.Fatal("file search service should be disabled")
-	}
-	if command.LegacyRoamingSource != `C:\Users\luwei\AppData\Roaming\Ariadne` {
-		t.Fatalf("legacy roaming source = %q", command.LegacyRoamingSource)
 	}
 }
 
@@ -453,7 +449,6 @@ func TestElevatedInstallResolvesCallerPathsAppliesAutostartAndLaunchesUnelevated
 	expectedPictures := filepath.Join(userProfile, "Pictures")
 	expectedSettings := filepath.Join(userAppData, productName, "config.json")
 	expectedExe := filepath.Join(expectedInstallDir, strings.ToLower(productName)+".exe")
-	legacySource := filepath.Join(userAppData, "Ariadne")
 
 	payload := zipPayload(t, map[string]string{
 		"fancun-dev-windows-x64/app/fancunelevationtest.exe": "fake exe",
@@ -514,7 +509,6 @@ func TestElevatedInstallResolvesCallerPathsAppliesAutostartAndLaunchesUnelevated
 		Version:     "0.1.0-test",
 		Args: []string{
 			"--launch-after-install",
-			"--legacy-roaming-source", legacySource,
 		},
 	})
 	if err != nil {
@@ -535,8 +529,7 @@ func TestElevatedInstallResolvesCallerPathsAppliesAutostartAndLaunchesUnelevated
 		elevatedCmd.RoamingBase != userAppData ||
 		elevatedCmd.LocalBase != userLocalAppData ||
 		elevatedCmd.PicturesBase != expectedPictures ||
-		elevatedCmd.FileSearchSettingsConfig != expectedSettings ||
-		elevatedCmd.LegacyRoamingSource != legacySource {
+		elevatedCmd.FileSearchSettingsConfig != expectedSettings {
 		t.Fatalf("caller paths not resolved before elevation: %#v", elevatedCmd)
 	}
 	if _, err := os.Stat(filepath.Join(expectedStartMenu, productName+".lnk")); err != nil {
@@ -550,79 +543,6 @@ func TestElevatedInstallResolvesCallerPathsAppliesAutostartAndLaunchesUnelevated
 	}
 	if len(launched) != 1 || launched[0] != expectedExe {
 		t.Fatalf("app must be launched once unelevated in caller, got %#v", launched)
-	}
-}
-
-func TestElevatedInstallChildMigratesToPassedUserBasesWithoutCredentialMarker(t *testing.T) {
-	base := t.TempDir()
-	userRoaming := filepath.Join(base, "user-roaming")
-	userLocal := filepath.Join(base, "user-local")
-	userPictures := filepath.Join(base, "user-pictures")
-	adminRoaming := filepath.Join(base, "admin-roaming")
-	t.Setenv("APPDATA", adminRoaming)
-	t.Setenv("LOCALAPPDATA", filepath.Join(base, "admin-local"))
-	t.Setenv("USERPROFILE", filepath.Join(base, "admin-profile"))
-
-	if err := os.MkdirAll(filepath.Join(userRoaming, "Ariadne"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(userRoaming, "Ariadne", "note.txt"), []byte("user-note"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var gotWithCreds []bool
-	var gotCommand commandOptions
-	origMigrate := migrateBrandFn
-	origSetAutostart := setAutostartFn
-	origLaunch := launchAppFn
-	t.Cleanup(func() {
-		migrateBrandFn = origMigrate
-		setAutostartFn = origSetAutostart
-		launchAppFn = origLaunch
-	})
-	setAutostartFn = func(string, string) error {
-		t.Fatal("elevated child must not write HKCU autostart")
-		return nil
-	}
-	launchAppFn = func(string) error {
-		t.Fatal("elevated child must not launch app")
-		return nil
-	}
-	migrateBrandFn = func(command commandOptions, withCredentials bool) error {
-		gotCommand = command
-		gotWithCreds = append(gotWithCreds, withCredentials)
-		return origMigrate(command, withCredentials)
-	}
-
-	installDir := filepath.Join(base, "install")
-	startMenuDir := filepath.Join(base, "start-menu")
-	command, err := parseCommandOptions([]string{
-		"--elevated-install-retry",
-		"-InstallDir", installDir,
-		"-StartMenuDir", startMenuDir,
-		"--no-desktop-shortcut",
-		"--roaming-base", userRoaming,
-		"--local-base", userLocal,
-		"--pictures-base", userPictures,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !command.ElevatedInstallRetry || command.RoamingBase != userRoaming || command.LocalBase != userLocal || command.PicturesBase != userPictures {
-		t.Fatalf("unexpected parsed command: %#v", command)
-	}
-	// Verify migrateBrandFn receives withCredentials=false when ElevatedInstallRetry=true.
-	if err := migrateBrandFn(command, !command.ElevatedInstallRetry); err != nil {
-		t.Fatalf("migrateBrandFn failed: %v", err)
-	}
-	if len(gotWithCreds) != 1 || gotWithCreds[0] || gotCommand.RoamingBase != userRoaming {
-		t.Fatalf("expected withCredentials=false and userRoaming=%q, got %#v %#v", userRoaming, gotWithCreds, gotCommand)
-	}
-	if raw, err := os.ReadFile(filepath.Join(userRoaming, "Fancun", "note.txt")); err != nil || string(raw) != "user-note" {
-		t.Fatalf("migrated data missing from invoking user's roaming dir: %q err=%v", raw, err)
-	}
-	if _, err := os.Stat(filepath.Join(adminRoaming, "Fancun")); !os.IsNotExist(err) {
-		t.Fatalf("elevated admin profile must not receive migrated user data: %v", err)
 	}
 }
 

@@ -51,10 +51,6 @@
 
 卸载时从开始菜单运行 `Uninstall Fancun`。
 
-## 从 Ariadne 迁入
-
-Fancun 安装器与首次启动会自动将旧 `%APPDATA%\Ariadne` 配置、数据库、截图、剪贴板记录及安全凭据复制迁入 Fancun，并保留旧目录及旧凭据，不会覆盖已有独立 Fancun 数据。
-
 ## 从源码构建
 
 ### 环境要求
