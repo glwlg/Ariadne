@@ -182,11 +182,13 @@ func windowOptionsWithMetrics(pin pinnedimage.PinnedImage, metrics monitorMetric
 		Height:        winDipH,
 		MinWidth:      minPinPixels,
 		MinHeight:     minPinPixels,
+		Hidden:        true,
 		Frameless:     true,
 		Transparent:   true,
 		DisableShadow: true,
 		AlwaysOnTop:   true,
 		SkipTaskbar:   true,
+		Panel:         true,
 		DisableResize: true,
 		CornerRadius:  0,
 	}
@@ -200,12 +202,11 @@ func windowOptionsWithMetrics(pin pinnedimage.PinnedImage, metrics monitorMetric
 }
 
 type controller struct {
-	deps      Deps
-	pin       pinnedimage.PinnedImage
-	winKey    string
-	bitmap    *ui.Bitmap
-	closeOnce sync.Once
-	closed    atomic.Bool
+	deps   Deps
+	pin    pinnedimage.PinnedImage
+	winKey string
+	bitmap *ui.Bitmap
+	closed atomic.Bool
 
 	// Initial physical pixel dimensions & monitor metrics
 	basePhysW  int
@@ -236,11 +237,15 @@ type controller struct {
 	scrollImgH     float64
 	feedback       string
 	showFeedback   bool
-	ocrStatus      string
-	ocrText        string
-	hasOCRText     bool
-	feedbackSeq    uint64
-	feedbackTimer  *time.Timer
+	ocrStatus        string
+	ocrText          string
+	hasOCRText       bool
+	ocrLines         []ocrLineLayout
+	ocrOverlayActive bool
+	ocrHoverLine     int
+	ocrSel           ocrSelection
+	feedbackSeq      uint64
+	feedbackTimer    *time.Timer
 
 	// UI-thread only read-only buffer for OCR textarea.
 	ocrTextRender string
@@ -294,6 +299,7 @@ func newControllerWithMetrics(deps Deps, pin pinnedimage.PinnedImage, metrics mo
 		contentTracked: tracked,
 		scrollImgW:     scrollDipW,
 		scrollImgH:     scrollDipH,
+		ocrHoverLine:   -1,
 	}
 }
 
@@ -371,6 +377,12 @@ func (c *controller) attachWindow(win *mygo.Window) {
 		c.placeInitialNativeWindow()
 	}
 
+	// Reveal the placed floating pin without stealing foreground focus from
+	// the user's active window or disturbing desktop Z-order.
+	if !win.IsDestroyed() {
+		win.ShowInactive()
+	}
+
 	if c.scrollable {
 		c.setFeedback("滚轮浏览长图 · Ctrl+滚轮缩放 · 右键菜单 · 双击关闭")
 	}
@@ -398,56 +410,78 @@ func (c *controller) invalidate() {
 }
 
 type renderState struct {
-	shadowEnabled bool
-	opacity       float64
-	scrollImgW    float64
-	scrollImgH    float64
-	feedback      string
-	showFeedback  bool
-	ocrDrawerOpen bool
-	ocrStatus     string
-	ocrText       string
-	hasOCRText    bool
-	bitmap        *ui.Bitmap
+	shadowEnabled    bool
+	opacity          float64
+	scrollImgW       float64
+	scrollImgH       float64
+	feedback         string
+	showFeedback     bool
+	ocrDrawerOpen    bool
+	ocrStatus        string
+	ocrText          string
+	hasOCRText       bool
+	ocrLines         []ocrLineLayout
+	ocrOverlayActive bool
+	ocrHoverLine     int
+	ocrSel           ocrSelection
+	hasOCRSelection  bool
+	bitmap           *ui.Bitmap
 }
 
 func (c *controller) snapshotRender() renderState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return renderState{
-		shadowEnabled: c.shadowEnabled,
-		opacity:       c.opacity,
-		scrollImgW:    c.scrollImgW,
-		scrollImgH:    c.scrollImgH,
-		feedback:      c.feedback,
-		showFeedback:  c.showFeedback,
-		ocrDrawerOpen: c.ocrDrawerOpen,
-		ocrStatus:     c.ocrStatus,
-		ocrText:       c.ocrText,
-		hasOCRText:    c.hasOCRText,
-		bitmap:        c.bitmap,
+		shadowEnabled:    c.shadowEnabled,
+		opacity:          c.opacity,
+		scrollImgW:       c.scrollImgW,
+		scrollImgH:       c.scrollImgH,
+		feedback:         c.feedback,
+		showFeedback:     c.showFeedback,
+		ocrDrawerOpen:    c.ocrDrawerOpen,
+		ocrStatus:        c.ocrStatus,
+		ocrText:          c.ocrText,
+		hasOCRText:       c.hasOCRText,
+		ocrLines:         c.ocrLines,
+		ocrOverlayActive: c.ocrOverlayActive,
+		ocrHoverLine:     c.ocrHoverLine,
+		ocrSel:           c.ocrSel,
+		hasOCRSelection:  !c.ocrSel.isEmpty(),
+		bitmap:           c.bitmap,
 	}
 }
 
 func (c *controller) render(ctx *ui.Context) {
 	mygoui.Apply(ctx)
+	// Keep the root surface fully transparent so the shadow padding never
+	// paints an opaque theme-colored border around the pinned image.
+	ctx.Root().Background(ui.Transparent)
 	tk := mygoui.Tokens(ctx)
 	st := c.snapshotRender()
 
 	ctx.OnWindowShortcut(0, ui.KeyEscape, func() {
-		c.closePin()
+		if !c.handleEscapeShortcut() {
+			c.deferAction(c.closePin)
+		}
 	})
-	ctx.OnWindowShortcut(ui.Ctrl, ui.KeyC, func() {
-		c.copySource()
-	})
+	if !st.ocrDrawerOpen || st.hasOCRSelection {
+		ctx.OnWindowShortcut(ui.Ctrl, ui.KeyC, func() {
+			c.handleCopyShortcut()
+		})
+		if st.ocrOverlayActive && len(st.ocrLines) > 0 {
+			ctx.OnWindowShortcut(ui.Ctrl, ui.KeyA, func() {
+				c.selectAllOCR()
+			})
+		}
+	}
 	ctx.OnWindowShortcut(ui.Ctrl, ui.Key0, func() {
-		c.resetZoom()
+		c.deferAction(c.resetZoom)
 	})
 	ctx.OnWindowShortcut(ui.Ctrl, ui.KeyEqual, func() {
-		c.zoomByFactor(wheelZoomFactor, nil)
+		c.deferAction(func() { c.zoomByFactor(wheelZoomFactor, nil) })
 	})
 	ctx.OnWindowShortcut(ui.Ctrl, ui.KeyMinus, func() {
-		c.zoomByFactor(1.0/wheelZoomFactor, nil)
+		c.deferAction(func() { c.zoomByFactor(1.0/wheelZoomFactor, nil) })
 	})
 
 	root := ui.Column(ctx).Fill()
@@ -488,6 +522,9 @@ func (c *controller) render(ctx *ui.Context) {
 						Fit(ui.FillBox).
 						Radius(0).
 						Fill()
+					if st.ocrOverlayActive && len(st.ocrLines) > 0 {
+						c.renderOCROverlay(ctx, st)
+					}
 				case c.isTextPin:
 					ui.Scroll(ctx).
 						Fill().
@@ -551,7 +588,7 @@ func (c *controller) render(ctx *ui.Context) {
 								ui.Icon(ctx, lucide.X()).Size(14, 14).TextColor(tk.TextSecondary)
 							})
 							if closeBtn.Clicked() {
-								c.setOCRDrawerOpen(false)
+								c.deferAction(func() { c.setOCRDrawerOpen(false) })
 							}
 						})
 
@@ -619,7 +656,35 @@ func (c *controller) currentContentRectLocked() (int, int, int, int) {
 	return c.contentPhysX, c.contentPhysY, max(minPinPixels, c.contentPhysW), max(minPinPixels, c.contentPhysH)
 }
 
-func (c *controller) applyGeometryLocked(contentX, contentY, contentW, contentH int) {
+type geometryPlan struct {
+	host          nativeHost
+	win           *mygo.Window
+	contentX      int
+	contentY      int
+	contentW      int
+	totalContentH int
+	padPhys       int
+	scale         float64
+	alwaysOnTop   bool
+	pinnedSvc     *pinnedimage.Service
+	pinID         string
+}
+
+func (c *controller) deferAction(fn func()) {
+	if fn == nil || c.closed.Load() {
+		return
+	}
+	c.mu.Lock()
+	win := c.win
+	c.mu.Unlock()
+	if win != nil && !win.IsDestroyed() {
+		win.Update(fn)
+		return
+	}
+	fn()
+}
+
+func (c *controller) prepareGeometryLocked(contentX, contentY, contentW, contentH int) geometryPlan {
 	c.contentPhysX = contentX
 	c.contentPhysY = contentY
 	c.contentPhysW = max(minPinPixels, contentW)
@@ -645,23 +710,37 @@ func (c *controller) applyGeometryLocked(contentX, contentY, contentW, contentH 
 		drawerPhys = int(math.Round(float64(ocrDrawerHeight) * scale))
 	}
 
-	host := c.host
-	win := c.win
-	onTop := c.alwaysOnTop
-	totalContentH := c.contentPhysH + drawerPhys
+	return geometryPlan{
+		host:          c.host,
+		win:           c.win,
+		contentX:      contentX,
+		contentY:      contentY,
+		contentW:      c.contentPhysW,
+		totalContentH: c.contentPhysH + drawerPhys,
+		padPhys:       padPhys,
+		scale:         scale,
+		alwaysOnTop:   c.alwaysOnTop,
+		pinnedSvc:     c.deps.Pinned,
+		pinID:         strings.TrimSpace(c.pin.ID),
+	}
+}
 
-	if host != nil {
-		host.PlacePhysical(contentX, contentY, c.contentPhysW, totalContentH, padPhys, onTop)
-	} else if win != nil && !win.IsDestroyed() {
-		dipW := max(minPinPixels, int(math.Round(float64(c.contentPhysW+padPhys*2)/scale)))
-		dipH := max(minPinPixels, int(math.Round(float64(totalContentH+padPhys*2)/scale)))
-		win.SetSize(dipW, dipH)
+// commitGeometry applies window position/size outside c.mu because Win32
+// SetWindowPos synchronously delivers WM_SIZE -> drawNow() -> WM_PAINT ->
+// controller.render() on the UI thread, which acquires c.mu via snapshotRender().
+func (c *controller) commitGeometry(plan geometryPlan) {
+	if plan.host != nil {
+		plan.host.PlacePhysical(plan.contentX, plan.contentY, plan.contentW, plan.totalContentH, plan.padPhys, plan.alwaysOnTop)
+	} else if plan.win != nil && !plan.win.IsDestroyed() {
+		dipW := max(minPinPixels, int(math.Round(float64(plan.contentW+plan.padPhys*2)/plan.scale)))
+		dipH := max(minPinPixels, int(math.Round(float64(plan.totalContentH+plan.padPhys*2)/plan.scale)))
+		plan.win.SetSize(dipW, dipH)
 	}
 
-	if c.deps.Pinned != nil && strings.TrimSpace(c.pin.ID) != "" {
-		dipX := int(math.Round(float64(contentX) / scale))
-		dipY := int(math.Round(float64(contentY) / scale))
-		c.deps.Pinned.SetPinnedPosition(c.pin.ID, dipX, dipY)
+	if plan.pinnedSvc != nil && plan.pinID != "" {
+		dipX := int(math.Round(float64(plan.contentX) / plan.scale))
+		dipY := int(math.Round(float64(plan.contentY) / plan.scale))
+		plan.pinnedSvc.SetPinnedPosition(plan.pinID, dipX, dipY)
 	}
 }
 
@@ -701,9 +780,10 @@ func (c *controller) toggleShadow() {
 	c.mu.Lock()
 	cx, cy, cw, ch := c.currentContentRectLocked()
 	c.shadowEnabled = !c.shadowEnabled
-	c.applyGeometryLocked(cx, cy, cw, ch)
+	plan := c.prepareGeometryLocked(cx, cy, cw, ch)
 	c.mu.Unlock()
 
+	c.commitGeometry(plan)
 	c.invalidate()
 }
 
@@ -802,9 +882,10 @@ func (c *controller) setZoom(target float64, anchorScreen *[2]int) {
 	}
 
 	finalZoom := c.zoom
-	c.applyGeometryLocked(newX, newY, newW, newH)
+	plan := c.prepareGeometryLocked(newX, newY, newW, newH)
 	c.mu.Unlock()
 
+	c.commitGeometry(plan)
 	c.setFeedback(formatZoomPercent(finalZoom))
 }
 
@@ -884,7 +965,7 @@ func (c *controller) runOCR() {
 		case c.pin.Source == "clipboard" && c.pin.SourceID != "":
 			res = c.deps.OCR.RecognizePinnedClipboardImage(c.pin.SourceID)
 		default:
-			res = c.deps.OCR.RecognizeImagePath(c.pin.ImagePath)
+			res = c.deps.OCR.RecognizePinnedImagePath(c.pin.ImagePath)
 		}
 		if c.closed.Load() {
 			return
@@ -896,29 +977,369 @@ func (c *controller) runOCR() {
 			if len(res.Lines) > 0 {
 				status += fmt.Sprintf(" · %d 行", len(res.Lines))
 			}
+			imgW, imgH := res.Width, res.Height
+			if imgW <= 0 || imgH <= 0 {
+				imgW, imgH = c.basePhysW, c.basePhysH
+			}
+			layouts := buildOCRLineLayouts(res.Lines, imgW, imgH)
+			enableOverlay := !c.scrollable && len(layouts) > 0
+
 			c.mu.Lock()
 			c.ocrStatus = status
 			if text == "" {
 				c.ocrText = ""
 				c.hasOCRText = false
+				c.ocrLines = nil
+				c.ocrOverlayActive = false
+				c.ocrHoverLine = -1
+				c.ocrSel = ocrSelection{}
 				c.mu.Unlock()
 				c.setFeedback("未识别到文字")
 				return
 			}
 			c.ocrText = text
 			c.hasOCRText = true
+			c.ocrLines = layouts
+			c.ocrOverlayActive = enableOverlay
+			c.ocrHoverLine = -1
+			c.ocrSel = ocrSelection{}
 			c.mu.Unlock()
 
-			if c.copyText(text) {
-				c.setFeedback("OCR 文本已复制")
+			c.copyText(text)
+			if enableOverlay {
+				c.setFeedback(fmt.Sprintf("已识别 %d 行 · 可划选文字", len(layouts)))
 			} else {
-				c.setFeedback("OCR 识别完成")
+				c.deferAction(func() { c.setOCRDrawerOpen(true) })
+				c.setFeedback("OCR 完成 · 可在下方划选文字")
 			}
 		} else {
 			errMsg := nonEmpty(res.Error, "OCR 识别失败")
 			c.setFeedback("OCR 失败：" + errMsg)
 		}
 	}()
+}
+
+func (c *controller) renderOCROverlay(ctx *ui.Context, st renderState) {
+	for i, line := range st.ocrLines {
+		box := ui.Box(ctx).
+			Absolute().
+			LeftPercent(float32(line.Rect.X * 100)).
+			TopPercent(float32(line.Rect.Y * 100)).
+			WidthPercent(float32(line.Rect.W * 100)).
+			HeightPercent(float32(line.Rect.H * 100)).
+			Radius(2).
+			PassThrough()
+		if i == st.ocrHoverLine {
+			box.Background(ui.RGBA(59, 130, 246, 0.14)).
+				BorderWidth(0, 0, 1.5, 0).
+				BorderColor(ui.RGBA(37, 99, 235, 0.72))
+		} else {
+			box.Background(ui.RGBA(59, 130, 246, 0.04)).
+				BorderWidth(0, 0, 1, 0).
+				BorderColor(ui.RGBA(59, 130, 246, 0.30))
+		}
+	}
+	for _, hr := range st.ocrSel.highlightRects(st.ocrLines) {
+		ui.Box(ctx).
+			Absolute().
+			LeftPercent(float32(hr.X * 100)).
+			TopPercent(float32(hr.Y * 100)).
+			WidthPercent(float32(hr.W * 100)).
+			HeightPercent(float32(hr.H * 100)).
+			Radius(2).
+			Background(ui.RGBA(37, 99, 235, 0.36)).
+			PassThrough()
+	}
+}
+
+func (c *controller) imageClientBoxLocked(clientW, clientH int) (left, top, width, height int, ok bool) {
+	scale := c.scale
+	if scale <= 0 {
+		scale = 1.0
+	}
+	padPhys := 0
+	if c.shadowEnabled {
+		padPhys = int(math.Round(float64(shadowPaddingDIP) * scale))
+	}
+	drawerPhys := 0
+	if c.ocrDrawerOpen {
+		drawerPhys = int(math.Round(float64(ocrDrawerHeight) * scale))
+	}
+	left = padPhys
+	top = padPhys
+	width = clientW - padPhys*2
+	height = clientH - padPhys*2 - drawerPhys
+	return left, top, width, height, width > 0 && height > 0
+}
+
+func (c *controller) isPointOnOCRLine(cx, cy, clientW, clientH int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.ocrOverlayActive || len(c.ocrLines) == 0 || c.scrollable {
+		return false
+	}
+	left, top, width, height, ok := c.imageClientBoxLocked(clientW, clientH)
+	if !ok {
+		return false
+	}
+	if cx < left-4 || cx > left+width+4 || cy < top-4 || cy > top+height+4 {
+		return false
+	}
+	nx := float64(cx-left) / float64(width)
+	ny := float64(cy-top) / float64(height)
+	_, _, hit := hitTestOCRLine(c.ocrLines, nx, ny, 4.0/float64(width), 4.0/float64(height))
+	return hit
+}
+
+func (c *controller) clearOCRHover() {
+	c.mu.Lock()
+	changed := c.ocrHoverLine != -1
+	c.ocrHoverLine = -1
+	c.mu.Unlock()
+	if changed {
+		c.invalidate()
+	}
+}
+
+func (c *controller) isHoveringOCRLine() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ocrOverlayActive && c.ocrHoverLine >= 0 && c.ocrHoverLine < len(c.ocrLines)
+}
+
+func (c *controller) ocrHoverAt(cx, cy, clientW, clientH int) bool {
+	c.mu.Lock()
+	if !c.ocrOverlayActive || len(c.ocrLines) == 0 || c.scrollable {
+		changed := c.ocrHoverLine != -1
+		c.ocrHoverLine = -1
+		c.mu.Unlock()
+		if changed {
+			c.invalidate()
+		}
+		return false
+	}
+	left, top, width, height, ok := c.imageClientBoxLocked(clientW, clientH)
+	nextHover := -1
+	if ok && cx >= left-4 && cx <= left+width+4 && cy >= top-4 && cy <= top+height+4 {
+		nx := float64(cx-left) / float64(width)
+		ny := float64(cy-top) / float64(height)
+		if lineIdx, _, hit := hitTestOCRLine(c.ocrLines, nx, ny, 4.0/float64(width), 4.0/float64(height)); hit {
+			nextHover = lineIdx
+		}
+	}
+	changed := nextHover != c.ocrHoverLine
+	c.ocrHoverLine = nextHover
+	c.mu.Unlock()
+
+	if changed {
+		c.invalidate()
+	}
+	return nextHover >= 0
+}
+
+func (c *controller) beginOCRSelect(cx, cy, clientW, clientH int) bool {
+	c.mu.Lock()
+	if !c.ocrOverlayActive || len(c.ocrLines) == 0 || c.scrollable {
+		c.mu.Unlock()
+		return false
+	}
+	left, top, width, height, ok := c.imageClientBoxLocked(clientW, clientH)
+	if !ok || cx < left-4 || cx > left+width+4 || cy < top-4 || cy > top+height+4 {
+		c.mu.Unlock()
+		return false
+	}
+	nx := float64(cx-left) / float64(width)
+	ny := float64(cy-top) / float64(height)
+	lineIdx, charIdx, hit := hitTestOCRLine(c.ocrLines, nx, ny, 4.0/float64(width), 4.0/float64(height))
+	if !hit {
+		c.mu.Unlock()
+		return false
+	}
+	c.ocrHoverLine = lineIdx
+	c.ocrSel = ocrSelection{
+		Active:     true,
+		AnchorLine: lineIdx,
+		AnchorChar: charIdx,
+		FocusLine:  lineIdx,
+		FocusChar:  charIdx,
+	}
+	c.mu.Unlock()
+	c.invalidate()
+	return true
+}
+
+func (c *controller) updateOCRSelect(cx, cy, clientW, clientH int) bool {
+	c.mu.Lock()
+	if !c.ocrOverlayActive || len(c.ocrLines) == 0 || !c.ocrSel.Active {
+		c.mu.Unlock()
+		return false
+	}
+	left, top, width, height, ok := c.imageClientBoxLocked(clientW, clientH)
+	if !ok {
+		c.mu.Unlock()
+		return false
+	}
+	nx := float64(cx-left) / float64(width)
+	ny := float64(cy-top) / float64(height)
+	lineIdx, charIdx := nearestOCRCaret(c.ocrLines, nx, ny)
+	if lineIdx < 0 {
+		c.mu.Unlock()
+		return false
+	}
+	changed := c.ocrSel.FocusLine != lineIdx || c.ocrSel.FocusChar != charIdx
+	c.ocrSel.FocusLine = lineIdx
+	c.ocrSel.FocusChar = charIdx
+	c.ocrHoverLine = lineIdx
+	c.mu.Unlock()
+
+	if changed {
+		c.invalidate()
+	}
+	return changed
+}
+
+func (c *controller) selectOCRLineAt(cx, cy, clientW, clientH int) bool {
+	c.mu.Lock()
+	if !c.ocrOverlayActive || len(c.ocrLines) == 0 || c.scrollable {
+		c.mu.Unlock()
+		return false
+	}
+	left, top, width, height, ok := c.imageClientBoxLocked(clientW, clientH)
+	if !ok {
+		c.mu.Unlock()
+		return false
+	}
+	nx := float64(cx-left) / float64(width)
+	ny := float64(cy-top) / float64(height)
+	lineIdx, _, hit := hitTestOCRLine(c.ocrLines, nx, ny, 4.0/float64(width), 4.0/float64(height))
+	if !hit {
+		c.mu.Unlock()
+		return false
+	}
+	c.ocrHoverLine = lineIdx
+	c.ocrSel = ocrSelection{
+		Active:     true,
+		AnchorLine: lineIdx,
+		AnchorChar: 0,
+		FocusLine:  lineIdx,
+		FocusChar:  len(c.ocrLines[lineIdx].Runes),
+	}
+	c.mu.Unlock()
+	c.invalidate()
+	return true
+}
+
+func (c *controller) selectAllOCR() bool {
+	c.mu.Lock()
+	if len(c.ocrLines) == 0 || c.scrollable {
+		c.mu.Unlock()
+		return false
+	}
+	c.ocrOverlayActive = true
+	last := len(c.ocrLines) - 1
+	c.ocrSel = ocrSelection{
+		Active:     true,
+		AnchorLine: 0,
+		AnchorChar: 0,
+		FocusLine:  last,
+		FocusChar:  len(c.ocrLines[last].Runes),
+	}
+	c.mu.Unlock()
+	c.invalidate()
+	return true
+}
+
+func (c *controller) clearOCRSelection() bool {
+	c.mu.Lock()
+	had := !c.ocrSel.isEmpty() || c.ocrSel.Active
+	c.ocrSel = ocrSelection{}
+	c.mu.Unlock()
+	if had {
+		c.invalidate()
+	}
+	return had
+}
+
+func (c *controller) hasOCRSelection() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ocrOverlayActive && !c.ocrSel.isEmpty() && len(c.ocrLines) > 0
+}
+
+func (c *controller) selectedOCRText() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.ocrOverlayActive || len(c.ocrLines) == 0 {
+		return ""
+	}
+	return c.ocrSel.selectedText(c.ocrLines)
+}
+
+func (c *controller) copySelectedOCRText() bool {
+	selected := c.selectedOCRText()
+	if selected == "" {
+		return false
+	}
+	if c.copyText(selected) {
+		c.setFeedback("已复制选中文字")
+	} else {
+		c.setFeedback("复制失败")
+	}
+	return true
+}
+
+func (c *controller) toggleOCROverlay() {
+	c.mu.Lock()
+	if len(c.ocrLines) == 0 || c.scrollable {
+		c.mu.Unlock()
+		return
+	}
+	c.ocrOverlayActive = !c.ocrOverlayActive
+	active := c.ocrOverlayActive
+	if !active {
+		c.ocrHoverLine = -1
+		c.ocrSel = ocrSelection{}
+	}
+	c.mu.Unlock()
+	if active {
+		c.setFeedback("已开启图上划选文字")
+	} else {
+		c.setFeedback("已关闭图上划选文字")
+	}
+}
+
+func (c *controller) isOCRDrawerOpen() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ocrDrawerOpen
+}
+
+func (c *controller) handleCopyShortcut() {
+	if c.copySelectedOCRText() {
+		return
+	}
+	c.mu.Lock()
+	copyFullOCR := c.ocrOverlayActive && c.hasOCRText
+	c.mu.Unlock()
+	if copyFullOCR {
+		c.copyOCRText()
+		return
+	}
+	c.copySource()
+}
+
+func (c *controller) handleEscapeShortcut() bool {
+	c.mu.Lock()
+	hadSel := c.ocrOverlayActive && !c.ocrSel.isEmpty()
+	if hadSel {
+		c.ocrSel = ocrSelection{}
+	}
+	c.mu.Unlock()
+	if hadSel {
+		c.invalidate()
+		return true
+	}
+	return false
 }
 
 func (c *controller) setOCRDrawerOpen(open bool) {
@@ -929,9 +1350,10 @@ func (c *controller) setOCRDrawerOpen(open bool) {
 	}
 	cx, cy, cw, ch := c.currentContentRectLocked()
 	c.ocrDrawerOpen = open
-	c.applyGeometryLocked(cx, cy, cw, ch)
+	plan := c.prepareGeometryLocked(cx, cy, cw, ch)
 	c.mu.Unlock()
 
+	c.commitGeometry(plan)
 	c.invalidate()
 }
 
@@ -995,32 +1417,38 @@ func (c *controller) isInsideScrollbar(clientX, clientW int) bool {
 }
 
 type menuSnapshot struct {
-	CopyLabel     string
-	CanOCR        bool
-	OCRRunning    bool
-	HasOCRText    bool
-	OCRDrawerOpen bool
-	Zoom          float64
-	Scrollable    bool
-	Opacity       float64
-	ShadowEnabled bool
-	AlwaysOnTop   bool
+	CopyLabel        string
+	CanOCR           bool
+	OCRRunning       bool
+	HasOCRText       bool
+	HasOCRLines      bool
+	OCROverlayActive bool
+	HasOCRSelection  bool
+	OCRDrawerOpen    bool
+	Zoom             float64
+	Scrollable       bool
+	Opacity          float64
+	ShadowEnabled    bool
+	AlwaysOnTop      bool
 }
 
 func (c *controller) menuState() menuSnapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return menuSnapshot{
-		CopyLabel:     copyActionLabel(c.pin),
-		CanOCR:        c.canOCR,
-		OCRRunning:    c.ocrRunning,
-		HasOCRText:    c.hasOCRText,
-		OCRDrawerOpen: c.ocrDrawerOpen,
-		Zoom:          c.zoom,
-		Scrollable:    c.scrollable,
-		Opacity:       c.opacity,
-		ShadowEnabled: c.shadowEnabled,
-		AlwaysOnTop:   c.alwaysOnTop,
+		CopyLabel:        copyActionLabel(c.pin),
+		CanOCR:           c.canOCR,
+		OCRRunning:       c.ocrRunning,
+		HasOCRText:       c.hasOCRText,
+		HasOCRLines:      len(c.ocrLines) > 0 && !c.scrollable,
+		OCROverlayActive: c.ocrOverlayActive,
+		HasOCRSelection:  c.ocrOverlayActive && !c.ocrSel.isEmpty() && len(c.ocrLines) > 0,
+		OCRDrawerOpen:    c.ocrDrawerOpen,
+		Zoom:             c.zoom,
+		Scrollable:       c.scrollable,
+		Opacity:          c.opacity,
+		ShadowEnabled:    c.shadowEnabled,
+		AlwaysOnTop:      c.alwaysOnTop,
 	}
 }
 
@@ -1029,31 +1457,34 @@ func (c *controller) closePin() {
 }
 
 func (c *controller) teardown(closeWin bool) {
-	c.closeOnce.Do(func() {
-		c.closed.Store(true)
-		c.mu.Lock()
-		if c.feedbackTimer != nil {
-			c.feedbackTimer.Stop()
-			c.feedbackTimer = nil
-		}
-		host := c.host
-		c.host = nil
-		win := c.win
-		c.win = nil
-		c.bitmap = nil
-		c.mu.Unlock()
+	// Use lock-free CompareAndSwap instead of sync.Once because win.Close()
+	// synchronously fires win.OnClosed -> teardown(false) on the Win32 UI thread;
+	// sync.Once.Do would self-deadlock on its internal mutex.
+	if !c.closed.CompareAndSwap(false, true) {
+		return
+	}
+	c.mu.Lock()
+	if c.feedbackTimer != nil {
+		c.feedbackTimer.Stop()
+		c.feedbackTimer = nil
+	}
+	host := c.host
+	c.host = nil
+	win := c.win
+	c.win = nil
+	c.bitmap = nil
+	c.mu.Unlock()
 
-		unregisterWindow(c.winKey, win)
-		if host != nil {
-			host.Detach()
-		}
-		if c.deps.Pinned != nil && strings.TrimSpace(c.pin.ID) != "" {
-			c.deps.Pinned.ClosePinned(c.pin.ID)
-		}
-		if closeWin && win != nil && !win.IsDestroyed() {
-			win.Close()
-		}
-	})
+	unregisterWindow(c.winKey, win)
+	if host != nil {
+		host.Detach()
+	}
+	if c.deps.Pinned != nil && strings.TrimSpace(c.pin.ID) != "" {
+		c.deps.Pinned.ClosePinned(c.pin.ID)
+	}
+	if closeWin && win != nil && !win.IsDestroyed() {
+		win.Close()
+	}
 }
 
 func (c *controller) copyText(text string) bool {

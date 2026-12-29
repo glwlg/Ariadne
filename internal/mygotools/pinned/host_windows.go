@@ -27,6 +27,8 @@ var (
 
 	procGetWindowRect       = pinUser32.NewProc("GetWindowRect")
 	procGetClientRect       = pinUser32.NewProc("GetClientRect")
+	procFindWindowExW       = pinUser32.NewProc("FindWindowExW")
+	procGetWindow           = pinUser32.NewProc("GetWindow")
 	procSetWindowPos        = pinUser32.NewProc("SetWindowPos")
 	procGetDpiForWindow     = pinUser32.NewProc("GetDpiForWindow")
 	procGetCursorPos        = pinUser32.NewProc("GetCursorPos")
@@ -34,8 +36,10 @@ var (
 	procGetMonitorInfoW     = pinUser32.NewProc("GetMonitorInfoW")
 	procSetFocus            = pinUser32.NewProc("SetFocus")
 	procSetForegroundWindow = pinUser32.NewProc("SetForegroundWindow")
+	procSetCapture          = pinUser32.NewProc("SetCapture")
 	procReleaseCapture      = pinUser32.NewProc("ReleaseCapture")
-	procSendMessageW        = pinUser32.NewProc("SendMessageW")
+	procLoadCursorW         = pinUser32.NewProc("LoadCursorW")
+	procSetCursor           = pinUser32.NewProc("SetCursor")
 	procPostMessageW        = pinUser32.NewProc("PostMessageW")
 	procGetDoubleClickTime  = pinUser32.NewProc("GetDoubleClickTime")
 	procGetSystemMetrics    = pinUser32.NewProc("GetSystemMetrics")
@@ -56,27 +60,39 @@ func init() {
 }
 
 const (
-	pinSubclassID = 0x4643504E // "FCPN"
+	pinSubclassID        = 0x4643504E // "FCPN" (top-level frame HWND)
+	pinSurfaceSubclassID = 0x46435053 // "FCPS" (child MyGoSurface HWND)
 
-	wmNull          = 0x0000
-	wmContextMenu   = 0x007B
-	wmNCDestroy     = 0x0082
-	wmNCHitTest     = 0x0084
-	wmNCLButtonDown = 0x00A1
-	wmKeyDown       = 0x0100
-	wmLButtonDown   = 0x0201
-	wmRButtonDown   = 0x0204
-	wmRButtonUp     = 0x0205
-	wmMouseWheel    = 0x020A
+	gwChild = 5
 
-	htClient  = 1
-	htCaption = 2
+	wmNull           = 0x0000
+	wmCancelMode     = 0x001F
+	wmSetCursor      = 0x0020
+	wmContextMenu    = 0x007B
+	wmNCDestroy      = 0x0082
+	wmNCHitTest      = 0x0084
+	wmKeyDown        = 0x0100
+	wmMouseMove      = 0x0200
+	wmLButtonDown    = 0x0201
+	wmLButtonUp      = 0x0202
+	wmLButtonDblClk  = 0x0203
+	wmRButtonDown    = 0x0204
+	wmRButtonUp      = 0x0205
+	wmMouseWheel     = 0x020A
+	wmCaptureChanged = 0x0215
+
+	htClient   = 1
+	idcIBeam   = 32513
+	idcSizeAll = 32646
+
+	dragThresholdPx = 3
 
 	mkControl = 0x0008
 
 	vkEscape  = 0x1B
 	vkControl = 0x11
 	vk0       = 0x30
+	vkA       = 0x41
 	vkC       = 0x43
 	vkOemPlus = 0xBB
 	vkOemMin  = 0xBD
@@ -119,7 +135,10 @@ const (
 
 const (
 	cmdCopySource = 1001 + iota
+	cmdCopyOCRSelection
 	cmdRunOCR
+	cmdToggleOCROverlay
+	cmdSelectAllOCR
 	cmdCopyOCRText
 	cmdToggleOCRDrawer
 	cmdZoomIn
@@ -201,14 +220,39 @@ func detectMonitorMetrics(pin pinnedimage.PinnedImage) monitorMetrics {
 }
 
 type winPinHost struct {
-	hwnd     atomic.Uintptr
-	win      *mygo.Window
-	ctrl     *controller
-	detached atomic.Bool
+	hwnd        atomic.Uintptr
+	surfaceHwnd atomic.Uintptr
+	win         *mygo.Window
+	ctrl        *controller
+	detached    atomic.Bool
 
-	menuOpen        atomic.Bool
-	lastLeftDownAt  time.Time
-	lastLeftDownPos winPoint
+	menuOpen atomic.Bool
+
+	// Accessed only on the Win32 UI thread inside pinSubclassProc.
+	dragging        bool
+	dragMoved       bool
+	dragStartCursor winPoint
+	dragStartWin    physRect
+	selectingOCR    bool
+	ocrDragMoved    bool
+	ocrDragStart    winPoint
+	lastClickAt     time.Time
+	lastClickPos    winPoint
+	clickCount      int
+	lastClickOnOCR  bool
+}
+
+func findSurfaceChild(parentHwnd uintptr) uintptr {
+	if parentHwnd == 0 {
+		return 0
+	}
+	if cls, err := windows.UTF16PtrFromString("MyGoSurface"); err == nil {
+		if child, _, _ := procFindWindowExW.Call(parentHwnd, 0, uintptr(unsafe.Pointer(cls)), 0); child != 0 {
+			return child
+		}
+	}
+	child, _, _ := procGetWindow.Call(parentHwnd, gwChild)
+	return child
 }
 
 func attachNativeHost(win *mygo.Window, ctrl *controller) nativeHost {
@@ -227,21 +271,28 @@ func attachNativeHost(win *mygo.Window, ctrl *controller) nativeHost {
 		if hwnd == 0 {
 			return
 		}
-		if !h.hwnd.CompareAndSwap(0, hwnd) {
-			return
+		if h.hwnd.CompareAndSwap(0, hwnd) {
+			pinHosts.Store(hwnd, h)
+			applyBorderlessDWM(hwnd)
+			procSetWindowSubclass.Call(hwnd, pinSubclassCallback, pinSubclassID, 0)
+			if s := h.CurrentScale(); s > 0 {
+				ctrl.mu.Lock()
+				ctrl.scale = s
+				ctrl.mu.Unlock()
+			}
+			ctrl.placeInitialNativeWindow()
 		}
-		pinHosts.Store(hwnd, h)
-		applyBorderlessDWM(hwnd)
-		procSetWindowSubclass.Call(hwnd, pinSubclassCallback, pinSubclassID, 0)
-		if s := h.CurrentScale(); s > 0 {
-			ctrl.mu.Lock()
-			ctrl.scale = s
-			ctrl.mu.Unlock()
+		if h.surfaceHwnd.Load() == 0 {
+			if surf := findSurfaceChild(hwnd); surf != 0 && surf != hwnd {
+				if h.surfaceHwnd.CompareAndSwap(0, surf) {
+					pinHosts.Store(surf, h)
+					procSetWindowSubclass.Call(surf, pinSubclassCallback, pinSurfaceSubclassID, 0)
+				}
+			}
 		}
-		ctrl.placeInitialNativeWindow()
 	}
 	mygo.RunOnMain(setup)
-	if h.hwnd.Load() == 0 {
+	if h.hwnd.Load() == 0 || h.surfaceHwnd.Load() == 0 {
 		win.Update(setup)
 	}
 	return h
@@ -277,57 +328,72 @@ func (h *winPinHost) Detach() {
 	if !h.detached.CompareAndSwap(false, true) {
 		return
 	}
+	surf := h.surfaceHwnd.Swap(0)
 	hwnd := h.hwnd.Swap(0)
-	if hwnd == 0 {
+	if surf != 0 {
+		pinHosts.Delete(surf)
+	}
+	if hwnd != 0 {
+		pinHosts.Delete(hwnd)
+	}
+	if surf == 0 && hwnd == 0 {
 		return
 	}
-	pinHosts.Delete(hwnd)
 	mygo.RunOnMain(func() {
-		procRemoveWindowSubclass.Call(hwnd, pinSubclassCallback, pinSubclassID)
+		if surf != 0 {
+			procRemoveWindowSubclass.Call(surf, pinSubclassCallback, pinSurfaceSubclassID)
+		}
+		if hwnd != 0 {
+			procRemoveWindowSubclass.Call(hwnd, pinSubclassCallback, pinSubclassID)
+		}
 	})
 }
 
 func (h *winPinHost) PlacePhysical(contentX, contentY, contentW, contentH, padPhys int, alwaysOnTop bool) {
-	hwnd := h.hwnd.Load()
-	if h.detached.Load() || hwnd == 0 {
-		return
-	}
-	winX := contentX - padPhys
-	winY := contentY - padPhys
-	winW := max(1, contentW) + padPhys*2
-	winH := max(1, contentH) + padPhys*2
+	mygo.RunOnMain(func() {
+		hwnd := h.hwnd.Load()
+		if h.detached.Load() || hwnd == 0 {
+			return
+		}
+		winX := contentX - padPhys
+		winY := contentY - padPhys
+		winW := max(1, contentW) + padPhys*2
+		winH := max(1, contentH) + padPhys*2
 
-	zOrder := hwndNoTopMost
-	if alwaysOnTop {
-		zOrder = hwndTopMost
-	}
+		zOrder := hwndNoTopMost
+		if alwaysOnTop {
+			zOrder = hwndTopMost
+		}
 
-	procSetWindowPos.Call(
-		hwnd,
-		zOrder,
-		uintptr(int32(winX)),
-		uintptr(int32(winY)),
-		uintptr(int32(winW)),
-		uintptr(int32(winH)),
-		swpNoActivate,
-	)
+		procSetWindowPos.Call(
+			hwnd,
+			zOrder,
+			uintptr(int32(winX)),
+			uintptr(int32(winY)),
+			uintptr(int32(winW)),
+			uintptr(int32(winH)),
+			swpNoActivate,
+		)
+	})
 }
 
 func (h *winPinHost) SyncAlwaysOnTop(onTop bool) {
-	hwnd := h.hwnd.Load()
-	if h.detached.Load() || hwnd == 0 {
-		return
-	}
-	zOrder := hwndNoTopMost
-	if onTop {
-		zOrder = hwndTopMost
-	}
-	procSetWindowPos.Call(
-		hwnd,
-		zOrder,
-		0, 0, 0, 0,
-		swpNoMove|swpNoSize|swpNoActivate,
-	)
+	mygo.RunOnMain(func() {
+		hwnd := h.hwnd.Load()
+		if h.detached.Load() || hwnd == 0 {
+			return
+		}
+		zOrder := hwndNoTopMost
+		if onTop {
+			zOrder = hwndTopMost
+		}
+		procSetWindowPos.Call(
+			hwnd,
+			zOrder,
+			0, 0, 0, 0,
+			swpNoMove|swpNoSize|swpNoActivate,
+		)
+	})
 }
 
 func (h *winPinHost) CurrentWindowRect() (physRect, bool) {
@@ -363,10 +429,15 @@ func pinSubclassProc(hwnd uintptr, msg uint32, wParam, lParam, uIdSubclass, dwRe
 	if msg == wmNCDestroy {
 		if raw, ok := pinHosts.LoadAndDelete(hwnd); ok {
 			if host, ok := raw.(*winPinHost); ok {
-				host.detached.Store(true)
+				if uIdSubclass == pinSubclassID {
+					host.detached.Store(true)
+					host.hwnd.CompareAndSwap(hwnd, 0)
+				} else {
+					host.surfaceHwnd.CompareAndSwap(hwnd, 0)
+				}
 			}
 		}
-		procRemoveWindowSubclass.Call(hwnd, pinSubclassCallback, pinSubclassID)
+		procRemoveWindowSubclass.Call(hwnd, pinSubclassCallback, uIdSubclass)
 		ret, _, _ := procDefSubclassProc.Call(hwnd, uintptr(msg), wParam, lParam)
 		return ret
 	}
@@ -386,15 +457,89 @@ func pinSubclassProc(hwnd uintptr, msg uint32, wParam, lParam, uIdSubclass, dwRe
 	case wmNCHitTest:
 		return htClient
 
-	case wmLButtonDown:
+	case wmLButtonDblClk, wmLButtonDown:
+		cx := int(int16(lParam & 0xFFFF))
+		cy := int(int16((lParam >> 16) & 0xFFFF))
+		clientW, clientH := clientSize(hwnd)
+		if h.ctrl.isInsideOCRDrawer(cy, clientH) {
+			h.ctrl.clearOCRSelection()
+			if parentHwnd := h.hwnd.Load(); parentHwnd != 0 {
+				procSetForegroundWindow.Call(parentHwnd)
+			}
+			break
+		}
+		if h.ctrl.isInsideScrollbar(cx, clientW) {
+			break
+		}
+		if h.handleLeftDown(hwnd, cx, cy, clientW, clientH) {
+			return 0
+		}
+
+	case wmMouseMove:
+		if h.selectingOCR {
+			var cursor winPoint
+			procGetCursorPos.Call(uintptr(unsafe.Pointer(&cursor)))
+			if !h.ocrDragMoved && (absInt32(cursor.X-h.ocrDragStart.X) >= 2 || absInt32(cursor.Y-h.ocrDragStart.Y) >= 2) {
+				h.ocrDragMoved = true
+				h.lastClickAt = time.Time{}
+				h.clickCount = 0
+			}
+			if h.ocrDragMoved {
+				cx := int(int16(lParam & 0xFFFF))
+				cy := int(int16((lParam >> 16) & 0xFFFF))
+				clientW, clientH := clientSize(hwnd)
+				h.ctrl.updateOCRSelect(cx, cy, clientW, clientH)
+			}
+			if cur, _, _ := procLoadCursorW.Call(0, idcIBeam); cur != 0 {
+				procSetCursor.Call(cur)
+			}
+			return 0
+		}
+		if h.dragging {
+			h.updateDrag()
+			return 0
+		}
 		cx := int(int16(lParam & 0xFFFF))
 		cy := int(int16((lParam >> 16) & 0xFFFF))
 		clientW, clientH := clientSize(hwnd)
 		if h.ctrl.isInsideOCRDrawer(cy, clientH) || h.ctrl.isInsideScrollbar(cx, clientW) {
-			break
+			h.ctrl.clearOCRHover()
+		} else if h.ctrl.ocrHoverAt(cx, cy, clientW, clientH) {
+			if cur, _, _ := procLoadCursorW.Call(0, idcIBeam); cur != 0 {
+				procSetCursor.Call(cur)
+			}
 		}
-		if h.handleLeftDown(hwnd) {
+
+	case wmLButtonUp:
+		if h.selectingOCR {
+			h.finishOCRSelect(true)
 			return 0
+		}
+		if h.dragging {
+			h.finishDrag(true)
+			return 0
+		}
+
+	case wmCaptureChanged, wmCancelMode:
+		if h.selectingOCR {
+			h.finishOCRSelect(false)
+		}
+		if h.dragging {
+			h.finishDrag(false)
+		}
+
+	case wmSetCursor:
+		if h.dragging && h.dragMoved {
+			if cur, _, _ := procLoadCursorW.Call(0, idcSizeAll); cur != 0 {
+				procSetCursor.Call(cur)
+				return 1
+			}
+		}
+		if h.selectingOCR || h.ctrl.isHoveringOCRLine() {
+			if cur, _, _ := procLoadCursorW.Call(0, idcIBeam); cur != 0 {
+				procSetCursor.Call(cur)
+				return 1
+			}
 		}
 
 	case wmRButtonDown:
@@ -402,6 +547,12 @@ func pinSubclassProc(hwnd uintptr, msg uint32, wParam, lParam, uIdSubclass, dwRe
 		_, clientH := clientSize(hwnd)
 		if h.ctrl.isInsideOCRDrawer(cy, clientH) {
 			break
+		}
+		if h.selectingOCR {
+			h.finishOCRSelect(true)
+		}
+		if h.dragging {
+			h.finishDrag(true)
 		}
 		procSetFocus.Call(hwnd)
 		return 0
@@ -419,6 +570,13 @@ func pinSubclassProc(hwnd uintptr, msg uint32, wParam, lParam, uIdSubclass, dwRe
 		if lParam == ^uintptr(0) {
 			h.showContextMenu()
 			return 0
+		}
+		if rect, ok := h.CurrentWindowRect(); ok {
+			screenY := int(int16((lParam >> 16) & 0xFFFF))
+			if !h.ctrl.isInsideOCRDrawer(screenY-rect.Y, rect.Height) {
+				// Already handled on WM_RBUTTONUP; swallow to avoid duplicate menus.
+				return 0
+			}
 		}
 
 	case wmMouseWheel:
@@ -458,6 +616,14 @@ func pinSubclassProc(hwnd uintptr, msg uint32, wParam, lParam, uIdSubclass, dwRe
 		}
 
 	case wmKeyDown:
+		if wParam == vkEscape {
+			if h.selectingOCR {
+				h.finishOCRSelect(true)
+			}
+			if h.dragging {
+				h.finishDrag(true)
+			}
+		}
 		if h.handleKeyDown(wParam) {
 			return 0
 		}
@@ -467,7 +633,14 @@ func pinSubclassProc(hwnd uintptr, msg uint32, wParam, lParam, uIdSubclass, dwRe
 	return ret
 }
 
-func (h *winPinHost) handleLeftDown(hwnd uintptr) bool {
+func (h *winPinHost) handleLeftDown(targetHwnd uintptr, cx, cy, clientW, clientH int) bool {
+	if h.selectingOCR {
+		h.finishOCRSelect(true)
+	}
+	if h.dragging {
+		h.finishDrag(true)
+	}
+
 	var cursor winPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&cursor)))
 	now := time.Now()
@@ -485,35 +658,152 @@ func (h *winPinHost) handleLeftDown(hwnd uintptr) bool {
 		cyDbl = 4
 	}
 
-	if !h.lastLeftDownAt.IsZero() &&
-		now.Sub(h.lastLeftDownAt) <= time.Duration(dblMs)*time.Millisecond &&
-		absInt32(cursor.X-h.lastLeftDownPos.X) <= int32(cxDbl) &&
-		absInt32(cursor.Y-h.lastLeftDownPos.Y) <= int32(cyDbl) {
-		h.lastLeftDownAt = time.Time{}
+	onOCR := h.ctrl.isPointOnOCRLine(cx, cy, clientW, clientH)
+	withinDbl := !h.lastClickAt.IsZero() &&
+		onOCR == h.lastClickOnOCR &&
+		now.Sub(h.lastClickAt) <= time.Duration(dblMs)*time.Millisecond &&
+		absInt32(cursor.X-h.lastClickPos.X) <= int32(cxDbl) &&
+		absInt32(cursor.Y-h.lastClickPos.Y) <= int32(cyDbl)
+	if withinDbl {
+		h.clickCount++
+	} else {
+		h.clickCount = 1
+	}
+	h.lastClickAt = now
+	h.lastClickPos = cursor
+	h.lastClickOnOCR = onOCR
+
+	if onOCR {
+		if parentHwnd := h.hwnd.Load(); parentHwnd != 0 {
+			procSetForegroundWindow.Call(parentHwnd)
+		}
+		procSetFocus.Call(targetHwnd)
+		switch {
+		case h.clickCount == 2:
+			h.ctrl.selectOCRLineAt(cx, cy, clientW, clientH)
+			return true
+		case h.clickCount >= 3:
+			h.lastClickAt = time.Time{}
+			h.clickCount = 0
+			h.ctrl.selectAllOCR()
+			return true
+		default:
+			if h.ctrl.beginOCRSelect(cx, cy, clientW, clientH) {
+				procSetCapture.Call(targetHwnd)
+				h.selectingOCR = true
+				h.ocrDragMoved = false
+				h.ocrDragStart = cursor
+				if cur, _, _ := procLoadCursorW.Call(0, idcIBeam); cur != 0 {
+					procSetCursor.Call(cur)
+				}
+				return true
+			}
+		}
+	}
+
+	if h.clickCount >= 2 {
+		h.lastClickAt = time.Time{}
+		h.clickCount = 0
 		h.closeAsync()
 		return true
 	}
 
-	h.lastLeftDownAt = now
-	h.lastLeftDownPos = cursor
+	h.ctrl.clearOCRSelection()
 
-	beforeRect, hadBefore := h.CurrentWindowRect()
-	procSetFocus.Call(hwnd)
-	procReleaseCapture.Call()
-	procSendMessageW.Call(hwnd, wmNCLButtonDown, htCaption, 0)
+	winRect, ok := h.CurrentWindowRect()
+	if !ok {
+		return false
+	}
 
-	if afterRect, ok := h.CurrentWindowRect(); ok && hadBefore {
-		if afterRect.X != beforeRect.X || afterRect.Y != beforeRect.Y {
-			// A drag occurred; clear double-click history so consecutive short drags never close the pin.
-			h.lastLeftDownAt = time.Time{}
+	if parentHwnd := h.hwnd.Load(); parentHwnd != 0 {
+		procSetForegroundWindow.Call(parentHwnd)
+	}
+	procSetFocus.Call(targetHwnd)
+	procSetCapture.Call(targetHwnd)
+	h.dragging = true
+	h.dragMoved = false
+	h.dragStartCursor = cursor
+	h.dragStartWin = winRect
+	return true
+}
+
+func (h *winPinHost) finishOCRSelect(releaseCapture bool) {
+	if !h.selectingOCR {
+		return
+	}
+	moved := h.ocrDragMoved
+	h.selectingOCR = false
+	h.ocrDragMoved = false
+	if releaseCapture {
+		procReleaseCapture.Call()
+	}
+	if moved {
+		h.lastClickAt = time.Time{}
+		h.clickCount = 0
+	}
+}
+
+func (h *winPinHost) updateDrag() {
+	if !h.dragging {
+		return
+	}
+	parentHwnd := h.hwnd.Load()
+	if parentHwnd == 0 {
+		return
+	}
+	var cursor winPoint
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&cursor)))
+	dx := cursor.X - h.dragStartCursor.X
+	dy := cursor.Y - h.dragStartCursor.Y
+	if !h.dragMoved {
+		if absInt32(dx) < dragThresholdPx && absInt32(dy) < dragThresholdPx {
+			return
+		}
+		h.dragMoved = true
+		// Clear click history so finishing a drag never triggers a double-click close.
+		h.lastClickAt = time.Time{}
+		h.clickCount = 0
+		if cur, _, _ := procLoadCursorW.Call(0, idcSizeAll); cur != 0 {
+			procSetCursor.Call(cur)
+		}
+	}
+	newX := h.dragStartWin.X + int(dx)
+	newY := h.dragStartWin.Y + int(dy)
+	procSetWindowPos.Call(
+		parentHwnd,
+		0,
+		uintptr(int32(newX)),
+		uintptr(int32(newY)),
+		0,
+		0,
+		swpNoSize|swpNoZOrder|swpNoActivate,
+	)
+}
+
+func (h *winPinHost) finishDrag(releaseCapture bool) {
+	if !h.dragging {
+		return
+	}
+	moved := h.dragMoved
+	h.dragging = false
+	h.dragMoved = false
+	if releaseCapture {
+		procReleaseCapture.Call()
+	}
+	if moved {
+		h.lastClickAt = time.Time{}
+		h.clickCount = 0
+		if afterRect, ok := h.CurrentWindowRect(); ok {
 			h.ctrl.syncMovedPosition(afterRect)
 		}
 	}
-	return true
 }
 
 func (h *winPinHost) handleKeyDown(vk uintptr) bool {
 	if vk == vkEscape {
+		if h.ctrl.handleEscapeShortcut() {
+			return true
+		}
 		h.closeAsync()
 		return true
 	}
@@ -524,8 +814,16 @@ func (h *winPinHost) handleKeyDown(vk uintptr) bool {
 	}
 	switch vk {
 	case vkC:
-		h.ctrl.copySource()
+		if h.ctrl.isOCRDrawerOpen() && !h.ctrl.hasOCRSelection() {
+			return false
+		}
+		h.ctrl.handleCopyShortcut()
 		return true
+	case vkA:
+		if h.ctrl.isOCRDrawerOpen() && !h.ctrl.hasOCRSelection() {
+			return false
+		}
+		return h.ctrl.selectAllOCR()
 	case vk0:
 		h.ctrl.resetZoom()
 		return true
@@ -552,6 +850,11 @@ func (h *winPinHost) showContextMenu() {
 	}
 	defer procDestroyMenu.Call(hMenu)
 
+	if state.HasOCRSelection {
+		appendMenuItem(hMenu, mfString, cmdCopyOCRSelection, "复制选中文字\tCtrl+C")
+		appendMenuSeparator(hMenu)
+	}
+
 	appendMenuItem(hMenu, mfString, cmdCopySource, state.CopyLabel)
 
 	ocrFlags := uintptr(mfString)
@@ -563,6 +866,15 @@ func (h *winPinHost) showContextMenu() {
 		ocrFlags |= mfGrayed | mfDisabled
 	}
 	appendMenuItem(hMenu, ocrFlags, cmdRunOCR, ocrLabel)
+
+	if state.HasOCRLines {
+		overlayFlags := uintptr(mfString)
+		if state.OCROverlayActive {
+			overlayFlags |= mfChecked
+		}
+		appendMenuItem(hMenu, overlayFlags, cmdToggleOCROverlay, "图上划选文字")
+		appendMenuItem(hMenu, mfString, cmdSelectAllOCR, "全选 OCR 文字\tCtrl+A")
+	}
 
 	copyOCRFlags := uintptr(mfString)
 	if !state.HasOCRText {
@@ -660,12 +972,23 @@ func (h *winPinHost) showContextMenu() {
 		0,
 	)
 	procPostMessageW.Call(hwnd, wmNull, 0, 0)
+	h.menuOpen.Store(false)
+
+	if cmd == 0 || h.detached.Load() || h.ctrl == nil || h.ctrl.closed.Load() {
+		return
+	}
 
 	switch cmd {
+	case cmdCopyOCRSelection:
+		h.ctrl.copySelectedOCRText()
 	case cmdCopySource:
 		h.ctrl.copySource()
 	case cmdRunOCR:
 		h.ctrl.runOCR()
+	case cmdToggleOCROverlay:
+		h.ctrl.toggleOCROverlay()
+	case cmdSelectAllOCR:
+		h.ctrl.selectAllOCR()
 	case cmdCopyOCRText:
 		h.ctrl.copyOCRText()
 	case cmdToggleOCRDrawer:

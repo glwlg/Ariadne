@@ -9,6 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -288,10 +292,12 @@ func (s *Service) RecognizePinnedCapture(captureID string) Result {
 	if entry.ID == "" || strings.TrimSpace(entry.ImagePath) == "" {
 		return s.record(Result{OK: false, Source: "pinned_capture", CaptureID: captureID, Error: "未找到截图记录"})
 	}
-	result := s.recognizeImage(entry.ImagePath, "pinned_capture")
+	result := s.recognizeImageWithOptions(entry.ImagePath, "pinned_capture", s.defaultPolicy(), regionPrefer)
 	result.CaptureID = entry.ID
-	result.Width = entry.Width
-	result.Height = entry.Height
+	if entry.Width > 0 && entry.Height > 0 {
+		result.Width = entry.Width
+		result.Height = entry.Height
+	}
 	return s.record(result)
 }
 
@@ -307,11 +313,17 @@ func (s *Service) RecognizePinnedClipboardImage(clipboardID string) Result {
 	if entry.ID == "" || entry.Type != clipboardhistory.EntryImage || strings.TrimSpace(entry.ImagePath) == "" {
 		return s.record(Result{OK: false, Source: "pinned_clipboard", ClipboardID: clipboardID, Error: "未找到剪贴板图片"})
 	}
-	result := s.recognizeImage(entry.ImagePath, "pinned_clipboard")
+	result := s.recognizeImageWithOptions(entry.ImagePath, "pinned_clipboard", s.defaultPolicy(), regionPrefer)
 	result.ClipboardID = entry.ID
-	result.Width = entry.Width
-	result.Height = entry.Height
+	if entry.Width > 0 && entry.Height > 0 {
+		result.Width = entry.Width
+		result.Height = entry.Height
+	}
 	return s.record(result)
+}
+
+func (s *Service) RecognizePinnedImagePath(path string) Result {
+	return s.record(s.recognizeImageWithOptions(path, "pinned_image", s.defaultPolicy(), regionPrefer))
 }
 
 func (s *Service) RecognizeImagePath(path string) Result {
@@ -321,11 +333,19 @@ func (s *Service) RecognizeImagePath(path string) Result {
 func (s *Service) RecognizeImageRegions(path string) Result {
 	policy := s.defaultPolicy()
 	if aiOCRPolicySupportsRegions(policy) {
-		return s.record(s.recognizeImageWithOptions(path, "image_regions", policy, true))
+		return s.record(s.recognizeImageWithOptions(path, "image_regions", policy, regionRequire))
 	}
 	// Generic vision models return plain text; keep local OCR for coordinate redaction.
-	return s.record(s.recognizeImageWithOptions(path, "image_regions", AIOCRPolicy{}, false))
+	return s.record(s.recognizeImageWithOptions(path, "image_regions", AIOCRPolicy{}, regionNone))
 }
+
+type regionMode uint8
+
+const (
+	regionNone regionMode = iota
+	regionPrefer
+	regionRequire
+)
 
 func aiOCRPolicySupportsRegions(policy AIOCRPolicy) bool {
 	if !aiOCRPolicyReady(policy) {
@@ -336,14 +356,14 @@ func aiOCRPolicySupportsRegions(policy AIOCRPolicy) bool {
 }
 
 func (s *Service) recognizeImage(path string, source string) Result {
-	return s.recognizeImageWithOptions(path, source, s.defaultPolicy(), false)
+	return s.recognizeImageWithOptions(path, source, s.defaultPolicy(), regionNone)
 }
 
 func (s *Service) recognizeImageWithPolicy(path string, source string, policy AIOCRPolicy) Result {
-	return s.recognizeImageWithOptions(path, source, policy, false)
+	return s.recognizeImageWithOptions(path, source, policy, regionNone)
 }
 
-func (s *Service) recognizeImageWithOptions(path string, source string, policy AIOCRPolicy, needRegions bool) Result {
+func (s *Service) recognizeImageWithOptions(path string, source string, policy AIOCRPolicy, mode regionMode) Result {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return Result{OK: false, Source: source, Error: "缺少图片路径"}
@@ -357,7 +377,7 @@ func (s *Service) recognizeImageWithOptions(path string, source string, policy A
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	output, status := s.runConfiguredOCR(ctx, path, policy, needRegions)
+	output, status := s.runConfiguredOCR(ctx, path, policy, mode)
 	result := Result{
 		OK:           output.OK,
 		Text:         strings.TrimSpace(output.Text),
@@ -370,6 +390,10 @@ func (s *Service) recognizeImageWithOptions(path string, source string, policy A
 		RecognizedAt: s.now().Unix(),
 	}
 	if result.OK {
+		if w, h := readImageDimensions(path); w > 0 && h > 0 {
+			result.Width = w
+			result.Height = h
+		}
 		result.Sensitive = looksSensitiveText(result.Text)
 		if result.Text == "" {
 			result.Error = ""
@@ -389,7 +413,7 @@ func (s *Service) recognizeImageWithOptions(path string, source string, policy A
 	return result
 }
 
-func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy AIOCRPolicy, needRegions bool) (bridgeOutput, Status) {
+func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy AIOCRPolicy, mode regionMode) (bridgeOutput, Status) {
 	s.mu.RLock()
 	client := s.aiClient
 	runner := s.runner
@@ -401,6 +425,9 @@ func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy
 		return runner(ctx, imagePath)
 	}
 
+	needRegions := mode == regionRequire || (mode == regionPrefer && aiOCRPolicySupportsRegions(policy))
+	requireRegions := mode == regionRequire
+
 	started := time.Now()
 	result, err := client.RecognizeImageOCR(ctx, AIOCRJob{
 		Provider:    policy.Provider,
@@ -410,28 +437,33 @@ func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy
 		NeedRegions: needRegions,
 	})
 	lines := cleanLines(result.Lines)
-	if err == nil && strings.TrimSpace(result.Text) != "" && (!needRegions || linesHaveGeometry(lines)) {
-		elapsed := result.ElapsedMs
-		if elapsed <= 0 {
-			elapsed = int(time.Since(started) / time.Millisecond)
+	if err == nil && strings.TrimSpace(result.Text) != "" && (!requireRegions || linesHaveGeometry(lines)) {
+		return buildAIBridgeOutput(policy, result, lines, started)
+	}
+
+	// If region-preferred prompting failed or returned empty text, retry once
+	// with standard OCR prompting before falling back to local OCR.
+	if mode == regionPrefer && needRegions {
+		fallbackRes, fallbackErr := client.RecognizeImageOCR(ctx, AIOCRJob{
+			Provider:    policy.Provider,
+			BaseURL:     policy.BaseURL,
+			Model:       policy.Model,
+			ImagePath:   imagePath,
+			NeedRegions: false,
+		})
+		fallbackLines := cleanLines(fallbackRes.Lines)
+		if fallbackErr == nil && strings.TrimSpace(fallbackRes.Text) != "" {
+			return buildAIBridgeOutput(policy, fallbackRes, fallbackLines, started)
 		}
-		return bridgeOutput{
-				OK:        true,
-				Provider:  firstNonEmpty(result.Provider, policy.Provider+":"+policy.Model),
-				Text:      strings.TrimSpace(result.Text),
-				Lines:     lines,
-				ElapsedMs: elapsed,
-			}, Status{
-				Available: true,
-				Provider:  firstNonEmpty(result.Provider, policy.Provider+":"+policy.Model),
-				Mode:      "vision_model",
-			}
+		if fallbackErr != nil && err == nil {
+			err = fallbackErr
+		}
 	}
 
 	aiError := "大模型 OCR 返回空内容"
 	if err != nil {
 		aiError = err.Error()
-	} else if needRegions && !linesHaveGeometry(lines) {
+	} else if requireRegions && !linesHaveGeometry(lines) {
 		aiError = "大模型 OCR 未返回文字坐标"
 	}
 	output, status := runner(ctx, imagePath)
@@ -441,6 +473,38 @@ func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy
 		status.LastError = output.Error
 	}
 	return output, status
+}
+
+func buildAIBridgeOutput(policy AIOCRPolicy, result AIResult, lines []Line, started time.Time) (bridgeOutput, Status) {
+	elapsed := result.ElapsedMs
+	if elapsed <= 0 {
+		elapsed = int(time.Since(started) / time.Millisecond)
+	}
+	provider := firstNonEmpty(result.Provider, policy.Provider+":"+policy.Model)
+	return bridgeOutput{
+			OK:        true,
+			Provider:  provider,
+			Text:      strings.TrimSpace(result.Text),
+			Lines:     lines,
+			ElapsedMs: elapsed,
+		}, Status{
+			Available: true,
+			Provider:  provider,
+			Mode:      "vision_model",
+		}
+}
+
+func readImageDimensions(path string) (int, int) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0
+	}
+	defer f.Close()
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0
+	}
+	return cfg.Width, cfg.Height
 }
 
 func linesHaveGeometry(lines []Line) bool {

@@ -269,6 +269,120 @@ func TestDetectStatusPrefersFancunOCRRuntime(t *testing.T) {
 	}
 }
 
+func TestRecognizePinnedPrefersRegionsForPaddleModelsAndAcceptsPlainText(t *testing.T) {
+	imagePath := testImage(t)
+	rect := Rect{X: 12, Y: 18, Width: 88, Height: 24}
+
+	t.Run("requests regions for ppocr model and keeps bounding boxes", func(t *testing.T) {
+		service := NewService(
+			fakeCaptures{entry: capturehistory.Entry{ID: "cap-1", ImagePath: imagePath, Width: 200, Height: 100}},
+			nil,
+		)
+		service.runner = func(_ context.Context, _ string) (bridgeOutput, Status) {
+			t.Fatal("local OCR should not run when AI succeeds")
+			return bridgeOutput{}, Status{}
+		}
+		client := &fakeAIClient{
+			result: AIResult{
+				Provider: "vision:ppocrv6-medium-ocr",
+				Text:     "第一行",
+				Lines:    []Line{{Text: "第一行", Confidence: 0.99, Rect: rect}},
+			},
+		}
+		RegisterAIClient(service, client)
+		service.ApplyAIOCRPolicy(AIOCRPolicy{
+			Enabled:  true,
+			Provider: "openai-compatible",
+			BaseURL:  "http://127.0.0.1:18000/v1",
+			Model:    "ppocrv6-medium-ocr",
+		})
+
+		res := service.RecognizePinnedCapture("cap-1")
+		if !res.OK || len(client.jobs) != 1 || !client.jobs[0].NeedRegions {
+			t.Fatalf("expected NeedRegions=true for ppocr pinned capture, res=%#v jobs=%#v", res, client.jobs)
+		}
+		if len(res.Lines) != 1 || res.Lines[0].Rect != rect {
+			t.Fatalf("expected geometry preserved, got %#v", res.Lines)
+		}
+	})
+
+	t.Run("accepts plain text without geometry instead of failing to missing local OCR", func(t *testing.T) {
+		service := NewService(nil, nil)
+		service.runner = func(_ context.Context, _ string) (bridgeOutput, Status) {
+			t.Fatal("local OCR should not run when AI returned valid plain text in regionPrefer mode")
+			return bridgeOutput{}, Status{}
+		}
+		client := &fakeAIClient{
+			result: AIResult{
+				Provider: "vision:ppocrv6-medium-ocr",
+				Text:     "无坐标文本",
+				Lines:    []Line{{Text: "无坐标文本", Confidence: 1}},
+			},
+		}
+		RegisterAIClient(service, client)
+		service.ApplyAIOCRPolicy(AIOCRPolicy{
+			Enabled:  true,
+			Provider: "openai-compatible",
+			BaseURL:  "http://127.0.0.1:18000/v1",
+			Model:    "ppocrv6-medium-ocr",
+		})
+
+		res := service.RecognizePinnedImagePath(imagePath)
+		if !res.OK || res.Text != "无坐标文本" || len(client.jobs) != 1 || !client.jobs[0].NeedRegions {
+			t.Fatalf("expected plain text accepted without local fallback, res=%#v jobs=%#v", res, client.jobs)
+		}
+	})
+
+	t.Run("retries without NeedRegions if spotting prompt errors", func(t *testing.T) {
+		service := NewService(nil, nil)
+		service.runner = func(_ context.Context, _ string) (bridgeOutput, Status) {
+			t.Fatal("local OCR should not run when standard prompt retry succeeds")
+			return bridgeOutput{}, Status{}
+		}
+		client := &sequenceAIClient{
+			responses: []struct {
+				res AIResult
+				err error
+			}{
+				{err: errors.New("spotting unsupported")},
+				{res: AIResult{Provider: "vision:ppocrv6-medium-ocr", Text: "回退普通模式成功"}},
+			},
+		}
+		RegisterAIClient(service, client)
+		service.ApplyAIOCRPolicy(AIOCRPolicy{
+			Enabled:  true,
+			Provider: "openai-compatible",
+			BaseURL:  "http://127.0.0.1:18000/v1",
+			Model:    "ppocrv6-medium-ocr",
+		})
+
+		res := service.RecognizePinnedImagePath(imagePath)
+		if !res.OK || res.Text != "回退普通模式成功" {
+			t.Fatalf("expected standard-prompt retry to succeed, got %#v", res)
+		}
+		if len(client.jobs) != 2 || !client.jobs[0].NeedRegions || client.jobs[1].NeedRegions {
+			t.Fatalf("expected first job NeedRegions=true then NeedRegions=false, got %#v", client.jobs)
+		}
+	})
+}
+
+type sequenceAIClient struct {
+	jobs      []AIOCRJob
+	responses []struct {
+		res AIResult
+		err error
+	}
+}
+
+func (s *sequenceAIClient) RecognizeImageOCR(_ context.Context, job AIOCRJob) (AIResult, error) {
+	idx := len(s.jobs)
+	s.jobs = append(s.jobs, job)
+	if idx >= len(s.responses) {
+		return AIResult{}, errors.New("unexpected extra call")
+	}
+	return s.responses[idx].res, s.responses[idx].err
+}
+
 func testImage(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "image.png")

@@ -35,6 +35,7 @@ type fakeNativeHost struct {
 	alwaysOnTop bool
 	placeCalls  int
 	detached    bool
+	onPlace     func(physRect)
 }
 
 func (f *fakeNativeHost) Detach() { f.detached = true }
@@ -48,6 +49,9 @@ func (f *fakeNativeHost) PlacePhysical(contentX, contentY, contentW, contentH, p
 		Height: contentH + padPhys*2,
 	}
 	f.alwaysOnTop = alwaysOnTop
+	if f.onPlace != nil {
+		f.onPlace(f.rect)
+	}
 }
 
 func (f *fakeNativeHost) CurrentWindowRect() (physRect, bool) {
@@ -88,8 +92,8 @@ func TestBorderlessInPlaceWindowOptionsAndHighDPISizing(t *testing.T) {
 	}
 
 	opts := windowOptionsWithMetrics(pin, metrics, true, nil)
-	if !opts.Frameless || !opts.Transparent || !opts.DisableShadow || !opts.AlwaysOnTop || !opts.SkipTaskbar {
-		t.Fatalf("expected frameless transparent shadowless always-on-top skip-taskbar window, got %+v", opts)
+	if !opts.Frameless || !opts.Transparent || !opts.DisableShadow || !opts.AlwaysOnTop || !opts.SkipTaskbar || !opts.Hidden || !opts.Panel {
+		t.Fatalf("expected hidden panel frameless transparent shadowless always-on-top skip-taskbar window, got %+v", opts)
 	}
 	if !opts.DisableResize || opts.CornerRadius != 0 {
 		t.Fatalf("expected DisableResize=true and CornerRadius=0, got DisableResize=%v CornerRadius=%d", opts.DisableResize, opts.CornerRadius)
@@ -160,6 +164,15 @@ func TestShadowTogglePreservesExactScreenOriginAndRemovesAllChrome(t *testing.T)
 
 	tt := ui.NewTester(c.render, 200+shadowPaddingDIP*2, 133+shadowPaddingDIP*2)
 	tt.Frame()
+	shadowRendered := tt.Image()
+	shadowCorner := shadowRendered.RGBAAt(0, 0)
+	if shadowCorner.A > 60 {
+		t.Fatalf("expected transparent outer shadow margin at (0,0) instead of opaque border, got %+v", shadowCorner)
+	}
+	shadowInterior := shadowRendered.RGBAAt(shadowPaddingDIP+2, shadowPaddingDIP+2)
+	if shadowInterior.R != 37 || shadowInterior.G != 99 || shadowInterior.B != 235 || shadowInterior.A != 255 {
+		t.Fatalf("expected exact image pixel inside shadow frame, got %+v", shadowInterior)
+	}
 
 	// Disable shadow: window must shrink to exact image rect (600, 300, 300, 200)
 	// with zero padding, zero shadows, and zero border!
@@ -310,5 +323,98 @@ func TestScrollableLongImageAndTextPin(t *testing.T) {
 	ttt.Frame()
 	if copied != "Hello Pinned Text" {
 		t.Fatalf("expected Ctrl+C to copy text pin content, got %q", copied)
+	}
+}
+
+// Regression test: on Windows, SetWindowPos synchronously delivers WM_SIZE ->
+// drawNow() -> WM_PAINT -> controller.render() on the UI thread, which calls
+// snapshotRender() and acquires c.mu. Geometry mutations must never hold c.mu
+// across PlacePhysical.
+func TestGeometryMutationsNeverDeadlockOnReentrantRender(t *testing.T) {
+	pin := pinnedimage.PinnedImage{
+		ID:                 "pin-reentrant",
+		Source:             "capture",
+		SourceID:           "cap-reentrant",
+		DataURL:            makeTestDataURL(t, 240, 160),
+		Width:              240,
+		Height:             160,
+		WindowW:            240,
+		WindowH:            160,
+		WindowX:            200,
+		WindowY:            150,
+		Positioned:         true,
+		PhysicalX:          200,
+		PhysicalY:          150,
+		PhysicalPositioned: true,
+		CanOCR:             true,
+	}
+	metrics := monitorMetrics{
+		Scale:   1.0,
+		Monitor: physRect{Width: 1920, Height: 1080},
+		Work:    physRect{Width: 1920, Height: 1040},
+	}
+
+	c := newControllerWithMetrics(Deps{Pinned: pinnedimage.NewService(nil, nil)}, pin, metrics)
+	tt := ui.NewTester(c.render, 240+shadowPaddingDIP*2, 160+shadowPaddingDIP*2)
+	reentrantFrames := 0
+	host := &fakeNativeHost{
+		scale: 1.0,
+		onPlace: func(r physRect) {
+			reentrantFrames++
+			tt.SetSize(r.Width, r.Height)
+			tt.Frame()
+		},
+	}
+	c.host = host
+	c.placeInitialNativeWindow()
+
+	// Toggle shadow OFF and ON: previously deadlocked inside SetWindowPos -> WM_SIZE -> render().
+	c.toggleShadow()
+	if c.menuState().ShadowEnabled {
+		t.Fatal("expected shadow disabled")
+	}
+	c.toggleShadow()
+	if !c.menuState().ShadowEnabled {
+		t.Fatal("expected shadow re-enabled")
+	}
+
+	// Zoom in/out/reset: also resizes synchronously via PlacePhysical.
+	anchor := [2]int{320, 230}
+	c.zoomByFactor(wheelZoomFactor, &anchor)
+	c.resetZoom()
+
+	// OCR drawer toggle: also resizes synchronously via PlacePhysical.
+	c.setOCRDrawerOpen(true)
+	c.setOCRDrawerOpen(false)
+
+	if reentrantFrames < 7 {
+		t.Fatalf("expected >=7 synchronous re-entrant render frames during geometry mutations, got %d", reentrantFrames)
+	}
+
+	// Re-entrant teardown (as happens when win.Close() synchronously invokes
+	// win.OnClosed -> ctrl.teardown(false) on the Win32 UI thread) must never deadlock.
+	reentrantHost := &reentrantCloseHost{
+		onDetach: func() {
+			c.teardown(false)
+		},
+	}
+	c.mu.Lock()
+	c.host = reentrantHost
+	c.mu.Unlock()
+	c.teardown(true)
+	if !c.closed.Load() || !reentrantHost.detached {
+		t.Fatal("expected re-entrant teardown to complete cleanly without deadlock")
+	}
+}
+
+type reentrantCloseHost struct {
+	fakeNativeHost
+	onDetach func()
+}
+
+func (h *reentrantCloseHost) Detach() {
+	h.detached = true
+	if h.onDetach != nil {
+		h.onDetach()
 	}
 }
