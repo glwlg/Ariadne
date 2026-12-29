@@ -97,6 +97,83 @@ func TestParseCommandOptionsDefaultsToAutostartAndFileSearchService(t *testing.T
 	if !command.InstallFileSearchService {
 		t.Fatal("file search service should be enabled by default")
 	}
+	if command.KeepPreviousBackups != defaultKeepPreviousInstalls {
+		t.Fatalf("KeepPreviousBackups = %d, want %d", command.KeepPreviousBackups, defaultKeepPreviousInstalls)
+	}
+}
+
+func TestParseCommandOptionsKeepPreviousBackups(t *testing.T) {
+	cmd1, err := parseCommandOptions([]string{"--keep-previous-backups", "1"})
+	if err != nil {
+		t.Fatalf("parse keep-previous-backups=1: %v", err)
+	}
+	if cmd1.KeepPreviousBackups != 1 {
+		t.Fatalf("KeepPreviousBackups = %d, want 1", cmd1.KeepPreviousBackups)
+	}
+	cmdNeg, err := parseCommandOptions([]string{"-KeepPreviousBackups", "-3"})
+	if err != nil {
+		t.Fatalf("parse negative keep-previous-backups: %v", err)
+	}
+	if cmdNeg.KeepPreviousBackups != 0 {
+		t.Fatalf("negative KeepPreviousBackups should clamp to 0, got %d", cmdNeg.KeepPreviousBackups)
+	}
+}
+
+func TestPrunePreviousInstallsKeepsLatestTwoAndIgnoresUnrelated(t *testing.T) {
+	parent := t.TempDir()
+	product := "TestBackupApp"
+	installDir := filepath.Join(parent, product)
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	backups := []string{
+		product + ".previous-20261117-130029",
+		product + ".previous-20261217-200058",
+		product + ".previous-20261225-180449",
+		product + ".previous-20261228-221206",
+		product + ".previous-20261228-222223",
+	}
+	for _, name := range backups {
+		dir := filepath.Join(parent, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "marker.txt"), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unrelatedDir := filepath.Join(parent, "OtherApp.previous-20260101-000000")
+	if err := os.MkdirAll(unrelatedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedFile := filepath.Join(parent, product+".previous-file")
+	if err := os.WriteFile(unrelatedFile, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prunePreviousInstalls(installDir, product, 2)
+
+	for _, kept := range []string{
+		installDir,
+		filepath.Join(parent, product+".previous-20261228-222223"),
+		filepath.Join(parent, product+".previous-20261228-221206"),
+		unrelatedDir,
+		unrelatedFile,
+	} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s to be preserved: %v", kept, err)
+		}
+	}
+	for _, removed := range []string{
+		filepath.Join(parent, product+".previous-20261117-130029"),
+		filepath.Join(parent, product+".previous-20261217-200058"),
+		filepath.Join(parent, product+".previous-20261225-180449"),
+	} {
+		if _, err := os.Stat(removed); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected old backup %s to be pruned, stat err=%v", removed, err)
+		}
+	}
 }
 
 func TestParseCommandOptionsAcceptsFileSearchServiceCommand(t *testing.T) {

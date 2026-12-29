@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,9 +23,10 @@ const (
 	ActionInstall            = "install"
 	ActionUninstall          = "uninstall"
 	ActionUninstallScheduled = "uninstall_scheduled"
-	ActionCancelled          = "cancelled"
-	processStopTimeout       = 10 * time.Second
-	processStopPollInterval  = 200 * time.Millisecond
+	ActionCancelled             = "cancelled"
+	processStopTimeout          = 10 * time.Second
+	processStopPollInterval     = 200 * time.Millisecond
+	defaultKeepPreviousInstalls = 2
 )
 
 type Options struct {
@@ -57,6 +59,7 @@ type commandOptions struct {
 	SkipProcessStop          bool
 	SkipServiceChanges       bool
 	ElevatedInstallRetry     bool
+	KeepPreviousBackups      int
 	InstallDir               string
 	StartMenuDir             string
 	DesktopDir               string
@@ -183,6 +186,7 @@ func parseCommandOptions(args []string) (commandOptions, error) {
 		CreateDesktopShortcut:    true,
 		AutoStart:                true,
 		InstallFileSearchService: true,
+		KeepPreviousBackups:      defaultKeepPreviousInstalls,
 	}
 	var ignored bool
 	var noShortcuts bool
@@ -241,6 +245,9 @@ func parseCommandOptions(args []string) (commandOptions, error) {
 	for _, name := range []string{"elevated-install-retry", "ElevatedInstallRetry"} {
 		flags.BoolVar(&command.ElevatedInstallRetry, name, false, "")
 	}
+	for _, name := range []string{"keep-previous-backups", "KeepPreviousBackups"} {
+		flags.IntVar(&command.KeepPreviousBackups, name, defaultKeepPreviousInstalls, "")
+	}
 	for _, name := range []string{"install-dir", "InstallDir"} {
 		flags.StringVar(&command.InstallDir, name, "", "")
 	}
@@ -290,6 +297,9 @@ func parseCommandOptions(args []string) (commandOptions, error) {
 	}
 	if noFileSearchService {
 		command.InstallFileSearchService = false
+	}
+	if command.KeepPreviousBackups < 0 {
+		command.KeepPreviousBackups = 0
 	}
 	return command, nil
 }
@@ -393,6 +403,7 @@ func install(packageRoot string, options Options, command commandOptions) (Resul
 	if err := writeReceipt(filepath.Join(installDir, "install_receipt.json"), receipt); err != nil {
 		return Result{}, err
 	}
+	prunePreviousInstalls(installDir, options.ProductName, command.KeepPreviousBackups)
 	if !command.ElevatedInstallRetry {
 		if err := applyUserAutostart(options.ProductName, exePath, command); err != nil {
 			return Result{}, err
@@ -552,6 +563,65 @@ func rotateExistingInstall(installDir string, productName string) error {
 		}
 	}
 	return fmt.Errorf("could not choose previous install directory for %s", installDir)
+}
+
+// prunePreviousInstalls removes older <ProductName>.previous-* sibling backup
+// directories, retaining only the newest keep backups. Best-effort so a locked
+// legacy backup never fails an already-completed install.
+func prunePreviousInstalls(installDir string, productName string, keep int) {
+	if strings.TrimSpace(installDir) == "" || strings.TrimSpace(productName) == "" {
+		return
+	}
+	if keep < 0 {
+		keep = 0
+	}
+	cleanInstall := filepath.Clean(installDir)
+	parent := filepath.Dir(cleanInstall)
+	activeBase := filepath.Base(cleanInstall)
+	prefix := strings.ToLower(productName + ".previous-")
+
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	type backupDir struct {
+		name    string
+		modTime time.Time
+	}
+	var backups []backupDir
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.EqualFold(name, activeBase) {
+			continue
+		}
+		lower := strings.ToLower(name)
+		if !strings.HasPrefix(lower, prefix) || len(lower) <= len(prefix) {
+			continue
+		}
+		var mt time.Time
+		if info, err := entry.Info(); err == nil {
+			mt = info.ModTime()
+		}
+		backups = append(backups, backupDir{name: name, modTime: mt})
+	}
+	if len(backups) <= keep {
+		return
+	}
+	// Sort newest-first by timestamped directory name descending (ModTime tie-breaker).
+	sort.Slice(backups, func(i, j int) bool {
+		li := strings.ToLower(backups[i].name)
+		lj := strings.ToLower(backups[j].name)
+		if li != lj {
+			return li > lj
+		}
+		return backups[i].modTime.After(backups[j].modTime)
+	})
+	for _, old := range backups[keep:] {
+		_ = os.RemoveAll(filepath.Join(parent, old.name))
+	}
 }
 
 func shouldRetryInstallElevated(command commandOptions, err error) bool {
