@@ -256,7 +256,7 @@ func (c *controller) render(ctx *ui.Context) {
 				c.handleClearUnpinnedClick()
 			}
 		})
-		mygoui.DividerH(ctx)
+		mygoui.ShimmerBar(ctx, "capture-busy", snap.batchRunning || snap.ocrRunning || snap.qrRunning, tk.Primary)
 
 		// Stats row
 		ui.Row(ctx).Padding(10, 18).Gap(10).AlignItems(ui.Stretch).Background(tk.BgLayout).Shrink(0).Children(func() {
@@ -369,18 +369,18 @@ func (c *controller) renderLeftPane(ctx *ui.Context, tk *theme.Tokens, snap view
 func (c *controller) renderListRow(ctx *ui.Context, tk *theme.Tokens, e capturehistory.Entry, selected bool) {
 	row := ui.ButtonBase(ctx.Key(e.ID)).
 		Row().
-		Padding(8, 10).
-		Gap(10).
+		Padding(8, 10, 8, 8).
+		Gap(9).
 		AlignItems(ui.Center).
 		AlignSelf(ui.Stretch).
-		Radius(tk.BorderRadius).
+		Radius(8).
 		Cursor(ui.CursorPointer)
 
 	switch {
 	case selected:
 		row.Background(tk.PrimaryBg).Border(1, tk.PrimaryBorder)
 	case row.Hovered():
-		row.Background(tk.FillQuaternary).Border(1, ui.Transparent)
+		row.Background(tk.BgContainer).Border(1, tk.Border)
 	default:
 		row.Background(tk.BgContainer).Border(1, tk.BorderSecondary)
 	}
@@ -390,6 +390,11 @@ func (c *controller) renderListRow(ctx *ui.Context, tk *theme.Tokens, e captureh
 	}
 
 	row.Children(func() {
+		if selected {
+			mygoui.AccentPill(ctx, tk.Primary, 22)
+		} else {
+			ui.Box(ctx).Width(3).Height(22).Shrink(0)
+		}
 		// Thumbnail if cached, otherwise crisp icon badge.
 		if bmp, ok := c.bitmaps.Get(e.ID); ok && bmp != nil {
 			ui.Image(ctx, bmp).Size(34, 34).Fit(ui.Cover).Radius(6).Clip().Shrink(0)

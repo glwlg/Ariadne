@@ -188,13 +188,14 @@ func (w *workbench) renderSSEResponseBody(c *ui.Context, tk *theme.Tokens, snap 
 		Padding(8, 10).
 		Gap(8).
 		AlignItems(ui.Center).
-		Radius(tk.BorderRadius).
+		Radius(8).
 		Background(tk.BgContainer).
 		Border(1, tk.BorderSecondary).
 		AlignSelf(ui.Stretch).
 		Shrink(0).
 		Children(func() {
-			ui.Box(c).Size(8, 8).Radius(4).Background(dotColor).Opacity(pulseAlpha).Shrink(0)
+			_ = pulseAlpha
+			mygoui.PulseDot(c, "sse-live", dotColor, snap.runningReq)
 			ui.Text(c, liveText).FontSize(12).FontWeight(600).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
 
 			if pingCount > 0 && !w.uiSSERawMode {

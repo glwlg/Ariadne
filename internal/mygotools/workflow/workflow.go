@@ -950,7 +950,7 @@ func (c *controller) render(ctx *ui.Context) {
 			}
 		})
 
-		mygoui.DividerH(ctx)
+		mygoui.ShimmerBar(ctx, "wf-running", snap.running, tk.Primary)
 
 		// Main Split Workspace
 		ui.Row(ctx).Grow(1).MinHeight(0).MinWidth(0).AlignItems(ui.Stretch).Children(func() {
@@ -1014,10 +1014,11 @@ func (c *controller) renderSidebar(ctx *ui.Context, tk *theme.Tokens, snap rende
 }
 
 func (c *controller) renderWorkflowRow(ctx *ui.Context, tk *theme.Tokens, wf workflows.Workflow, enabled bool, selected bool) {
-	row := ui.Column(ctx.Key("wf-row-"+wf.ID)).
-		Padding(8, 10).
-		Gap(5).
-		Radius(tk.BorderRadius).
+	row := ui.Row(ctx.Key("wf-row-"+wf.ID)).
+		Padding(8, 10, 8, 8).
+		Gap(8).
+		AlignItems(ui.Center).
+		Radius(8).
 		FillWidth().
 		Cursor(ui.CursorPointer)
 
@@ -1025,57 +1026,64 @@ func (c *controller) renderWorkflowRow(ctx *ui.Context, tk *theme.Tokens, wf wor
 	case selected:
 		row.Background(tk.PrimaryFillQuaternary).Border(1, tk.PrimaryBorder)
 	case row.Hovered():
-		row.Background(tk.FillTertiary).Border(1, tk.BorderSecondary)
+		row.Background(tk.BgContainer).Border(1, tk.Border)
 	default:
 		row.Background(tk.BgContainer).Border(1, tk.BorderSecondary)
 	}
 
 	row.Children(func() {
-		ui.Row(ctx).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-			ui.Text(ctx, mygoui.SingleLineText(wf.Name)).
-				FontSize(13).
-				FontWeight(600).
-				TextColor(tk.Text).
-				Grow(1).
-				MinWidth(0).
-				SingleLine()
-
-			if enabled {
-				display.Tag(ctx, "已启用", display.TagProps{
-					Variant: display.TagFilled,
-					Color:   display.TagSuccess,
-					Size:    theme.Small,
-				}).Shrink(0)
-			} else {
-				display.Tag(ctx, "已停用", display.TagProps{
-					Variant: display.TagFilled,
-					Color:   display.TagGray,
-					Size:    theme.Small,
-				}).Shrink(0)
-			}
-		})
-
-		ui.Row(ctx).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-			display.Tag(ctx, mygoui.SingleLineText(wf.ID), display.TagProps{
-				Variant: display.TagFilled,
-				Color:   display.TagInfo,
-				Size:    theme.Small,
-			}).Font("monospace").Shrink(0)
-
-			display.Tag(ctx, fmt.Sprintf("%d 步", len(wf.Steps)), display.TagProps{
-				Variant: display.TagOutlined,
-				Color:   display.TagGray,
-				Size:    theme.Small,
-			}).Shrink(0)
-
-			if desc := mygoui.SingleLineText(wf.Description); desc != "" {
-				ui.Text(ctx, desc).
-					FontSize(11).
-					TextColor(tk.TextSecondary).
+		if selected {
+			mygoui.AccentPill(ctx, tk.Primary, 24)
+		} else {
+			ui.Box(ctx).Width(3).Height(24).Shrink(0)
+		}
+		ui.Column(ctx).Gap(5).Grow(1).MinWidth(0).Children(func() {
+			ui.Row(ctx).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+				ui.Text(ctx, mygoui.SingleLineText(wf.Name)).
+					FontSize(13).
+					FontWeight(600).
+					TextColor(tk.Text).
 					Grow(1).
 					MinWidth(0).
 					SingleLine()
-			}
+
+				if enabled {
+					display.Tag(ctx, "已启用", display.TagProps{
+						Variant: display.TagFilled,
+						Color:   display.TagSuccess,
+						Size:    theme.Small,
+					}).Shrink(0)
+				} else {
+					display.Tag(ctx, "已停用", display.TagProps{
+						Variant: display.TagFilled,
+						Color:   display.TagGray,
+						Size:    theme.Small,
+					}).Shrink(0)
+				}
+			})
+
+			ui.Row(ctx).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+				display.Tag(ctx, mygoui.SingleLineText(wf.ID), display.TagProps{
+					Variant: display.TagFilled,
+					Color:   display.TagInfo,
+					Size:    theme.Small,
+				}).Font("monospace").Shrink(0)
+
+				display.Tag(ctx, fmt.Sprintf("%d 步", len(wf.Steps)), display.TagProps{
+					Variant: display.TagOutlined,
+					Color:   display.TagGray,
+					Size:    theme.Small,
+				}).Shrink(0)
+
+				if desc := mygoui.SingleLineText(wf.Description); desc != "" {
+					ui.Text(ctx, desc).
+						FontSize(11).
+						TextColor(tk.TextSecondary).
+						Grow(1).
+						MinWidth(0).
+						SingleLine()
+				}
+			})
 		})
 	})
 

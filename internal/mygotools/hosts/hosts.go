@@ -946,7 +946,7 @@ func (c *controller) render(ctx *ui.Context) {
 			}
 		})
 
-		mygoui.DividerH(ctx)
+		mygoui.ShimmerBar(ctx, "hosts-busy", snap.busy, tk.Primary)
 
 		// Main Split Workspace
 		ui.Row(ctx).Grow(1).MinHeight(0).MinWidth(0).AlignItems(ui.Stretch).Children(func() {
@@ -1030,22 +1030,27 @@ func (c *controller) renderSidebar(ctx *ui.Context, tk *theme.Tokens, snap rende
 
 func (c *controller) renderProfileRow(ctx *ui.Context, tk *theme.Tokens, p hostsservice.Profile, selected bool, busy bool) {
 	row := ui.Row(ctx.Key("hosts-row-"+p.ID)).
-		Padding(8, 10).
+		Padding(8, 10, 8, 8).
 		Gap(8).
 		AlignItems(ui.Center).
-		Radius(tk.BorderRadius).
+		Radius(8).
 		FillWidth()
 
 	switch {
 	case selected:
 		row.Background(tk.PrimaryFillQuaternary).Border(1, tk.PrimaryBorder)
 	case row.Hovered():
-		row.Background(tk.FillTertiary).Border(1, tk.BorderSecondary)
+		row.Background(tk.BgContainer).Border(1, tk.Border)
 	default:
 		row.Background(tk.BgContainer).Border(1, tk.BorderSecondary)
 	}
 
 	row.Children(func() {
+		if selected {
+			mygoui.AccentPill(ctx, tk.Primary, 22)
+		} else {
+			ui.Box(ctx).Width(3).Height(22).Shrink(0)
+		}
 		// Left clickable area for selecting this profile
 		infoCol := ui.Column(ctx.Key("hosts-select-"+p.ID)).
 			Gap(4).

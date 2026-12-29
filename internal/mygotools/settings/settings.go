@@ -613,10 +613,10 @@ func (c *controller) renderSidebar(ctx *ui.Context, tk *theme.Tokens) {
 				for _, sec := range allSections {
 					active := c.activeSection == sec.id
 					btn := ui.ButtonBase(ctx.Key(string(sec.id))).
-						Height(34).
-						PaddingX(10).
+						Height(36).
+						Padding(0, 10, 0, 8).
 						Gap(8).
-						Radius(tk.BorderRadius).
+						Radius(8).
 						AlignItems(ui.Center).
 						AlignSelf(ui.Stretch).
 						Cursor(ui.CursorPointer).
@@ -638,6 +638,11 @@ func (c *controller) renderSidebar(ctx *ui.Context, tk *theme.Tokens) {
 						iconColor = tk.TextSecondary
 					}
 					btn.Background(bg).Children(func() {
+						if active {
+							mygoui.AccentPill(ctx, tk.Primary, 16)
+						} else {
+							ui.Box(ctx).Width(3).Height(16).Shrink(0)
+						}
 						ui.Icon(ctx, sec.icon()).FontSize(15).TextColor(iconColor).Shrink(0)
 						ui.Text(ctx, sec.label).FontSize(13).FontWeight(weight).TextColor(fg).Grow(1).MinWidth(0).SingleLine()
 					})
@@ -666,17 +671,20 @@ func (c *controller) renderSidebar(ctx *ui.Context, tk *theme.Tokens) {
 // Reusable layout primitives guaranteed not to overflow horizontally.
 
 func renderToggleRow(ctx *ui.Context, tk *theme.Tokens, key, title, description string, value *bool, onChange func(bool)) {
-	ui.Row(ctx.Key(key)).
+	row := ui.Row(ctx.Key(key)).
 		Gap(12).
 		AlignItems(ui.Center).
 		Padding(10, 12).
-		Radius(tk.BorderRadius).
+		Radius(8).
 		Background(tk.FillQuaternary).
 		Border(1, tk.BorderSecondary).
 		AlignSelf(ui.Stretch).
 		MinWidth(0).
-		Shrink(0).
-		Children(func() {
+		Shrink(0)
+	if row.Hovered() {
+		row.Border(1, tk.Border)
+	}
+	row.Children(func() {
 			ui.Column(ctx).Gap(2).Grow(1).Basis(0).MinWidth(0).Children(func() {
 				ui.Text(ctx, mygoui.SingleLineText(title)).FontSize(13).FontWeight(600).TextColor(tk.Text).SingleLine()
 				if desc := mygoui.SingleLineText(description); desc != "" {

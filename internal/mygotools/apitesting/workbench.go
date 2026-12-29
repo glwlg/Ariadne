@@ -1909,6 +1909,11 @@ func (w *workbench) renderRequestListItem(c *ui.Context, tk *theme.Tokens, req a
 
 	var dupClicked, delClicked bool
 	row.Children(func() {
+		if active {
+			mygoui.AccentPill(c, tk.Primary, 18)
+		} else {
+			ui.Box(c).Width(3).Height(18).Shrink(0)
+		}
 		display.Tag(c, method, display.TagProps{
 			Color: methodTagColor(method),
 			Size:  theme.Small,
@@ -1953,7 +1958,7 @@ func (w *workbench) renderRequestListItem(c *ui.Context, tk *theme.Tokens, req a
 func (w *workbench) renderMainPane(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
 	ui.Column(c).Grow(1).Basis(0).MinWidth(0).AlignSelf(ui.Stretch).Clip().Children(func() {
 		w.renderTopRequestBar(c, tk, snap)
-		mygoui.DividerH(c)
+		mygoui.ShimmerBar(c, "api-busy", snap.runningReq || snap.runningCollection, tk.Primary)
 		ui.Row(c).Grow(1).MinHeight(0).AlignItems(ui.Stretch).AlignSelf(ui.Stretch).Clip().Children(func() {
 			w.renderRequestEditor(c, tk, snap)
 			mygoui.DividerV(c)

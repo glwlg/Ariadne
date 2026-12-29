@@ -460,14 +460,18 @@ func (c *controller) render(ctx *ui.Context) {
 }
 
 func (c *controller) renderToolbar(ctx *ui.Context, tk *theme.Tokens) {
-	ui.Row(ctx).
+	bar := ui.Row(ctx).
 		Padding(10, 14).
 		Gap(8).
 		AlignItems(ui.Center).
 		Wrap().
-		Radius(tk.BorderRadiusLG).
+		Radius(10).
 		Background(tk.BgContainer).
-		Border(1, tk.BorderSecondary).
+		Border(1, tk.BorderSecondary)
+	if !tk.Dark {
+		bar.Shadow(0, 1, 3, 0, ui.RGBA(15, 23, 42, 0.035))
+	}
+	bar.
 		AlignSelf(ui.Stretch).
 		Shrink(0).
 		Children(func() {

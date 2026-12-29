@@ -30,20 +30,20 @@ func DividerV(c *ui.Context) ui.Element {
 	return ui.Box(c).Width(1).AlignSelf(ui.Stretch).Background(tk.BorderSecondary).Shrink(0)
 }
 
-// PageHeader renders a standard Lobe-styled tool header bar with title, subtitle, and optional right actions.
+// PageHeader renders a modern crisp tool header bar with title, subtitle, and optional right actions.
 func PageHeader(c *ui.Context, title, subtitle string, right func()) ui.Element {
 	tk := Tokens(c)
 	return ui.Row(c).
-		Padding(14, 20).
+		Padding(12, 18).
 		Gap(12).
 		AlignItems(ui.Center).
 		Background(tk.BgContainer).
 		Shrink(0).
 		Children(func() {
 			ui.Column(c).Gap(2).Grow(1).MinWidth(0).Children(func() {
-				ui.Text(c, SingleLineText(title)).FontSize(17).FontWeight(700).TextColor(tk.Text).SingleLine()
+				ui.Text(c, SingleLineText(title)).FontSize(16).FontWeight(700).TextColor(tk.Text).SingleLine()
 				if sub := SingleLineText(subtitle); sub != "" {
-					ui.Text(c, sub).FontSize(12).TextColor(tk.TextSecondary).SingleLine()
+					ui.Text(c, sub).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
 				}
 			})
 			if right != nil {
@@ -52,67 +52,79 @@ func PageHeader(c *ui.Context, title, subtitle string, right func()) ui.Element 
 		})
 }
 
-// SectionCard renders a clean bordered Lobe surface card with optional title/subtitle.
+// SectionCard renders a clean elevated modern surface card with optional title/subtitle.
 func SectionCard(c *ui.Context, title, subtitle string, content func()) ui.Element {
 	tk := Tokens(c)
-	return ui.Column(c).
+	card := ui.Column(c).
 		Padding(16).
 		Gap(12).
-		Radius(tk.BorderRadiusLG).
+		Radius(10).
 		Background(tk.BgContainer).
 		Border(1, tk.BorderSecondary).
 		AlignSelf(ui.Stretch).
-		Shrink(0).
-		Children(func() {
-			if title != "" || subtitle != "" {
-				ui.Column(c).Gap(3).Children(func() {
-					if title != "" {
-						ui.Text(c, SingleLineText(title)).FontSize(14).FontWeight(600).TextColor(tk.Text).SingleLine()
-					}
-					if subtitle != "" {
-						ui.Text(c, SingleLineText(subtitle)).FontSize(12).TextColor(tk.TextSecondary)
-					}
-				})
-			}
-			if content != nil {
-				content()
-			}
-		})
+		Shrink(0)
+	if !tk.Dark {
+		card.Shadow(0, 1, 4, 0, ui.RGBA(15, 23, 42, 0.04))
+	}
+	return card.Children(func() {
+		if title != "" || subtitle != "" {
+			ui.Column(c).Gap(3).Children(func() {
+				if title != "" {
+					ui.Text(c, SingleLineText(title)).FontSize(14).FontWeight(600).TextColor(tk.Text).SingleLine()
+				}
+				if subtitle != "" {
+					ui.Text(c, SingleLineText(subtitle)).FontSize(12).TextColor(tk.TextSecondary)
+				}
+			})
+		}
+		if content != nil {
+			content()
+		}
+	})
 }
 
-// StatCard renders an equal-width summary KPI card that never causes horizontal overflow.
+// StatCard renders an equal-width summary KPI card with tabular numbers and subtle elevation.
 func StatCard(c *ui.Context, label, value string) ui.Element {
 	tk := Tokens(c)
-	return ui.Column(c).
+	card := ui.Column(c).
 		Padding(10, 14).
 		Gap(4).
-		Radius(tk.BorderRadius).
+		Radius(10).
 		Background(tk.BgContainer).
 		Border(1, tk.BorderSecondary).
 		Grow(1).
 		Basis(0).
-		MinWidth(0).
-		Children(func() {
-			ui.Text(c, SingleLineText(label)).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
-			ui.Text(c, SingleLineText(value)).FontSize(15).FontWeight(700).TextColor(tk.Text).SingleLine().Ellipsis("…")
-		})
+		MinWidth(0)
+	if !tk.Dark {
+		card.Shadow(0, 1, 3, 0, ui.RGBA(15, 23, 42, 0.035))
+	}
+	if card.Hovered() {
+		card.Border(1, tk.Border)
+	}
+	return card.Children(func() {
+		ui.Text(c, SingleLineText(label)).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
+		ui.Text(c, SingleLineText(value)).Font("monospace").FontFeatures("tnum").FontSize(15).FontWeight(700).TextColor(tk.Text).SingleLine().Ellipsis("…")
+	})
 }
 
 // MetaRow renders a compact key/value metadata row inside a detail pane.
 func MetaRow(c *ui.Context, label, value string) ui.Element {
 	tk := Tokens(c)
-	return ui.Row(c).
-		Padding(6, 10).
+	row := ui.Row(c).
+		Padding(7, 11).
 		Gap(8).
 		AlignItems(ui.Center).
-		Radius(tk.BorderRadiusSM).
+		Radius(6).
 		Background(tk.FillQuaternary).
 		AlignSelf(ui.Stretch).
-		Shrink(0).
-		Children(func() {
-			ui.Text(c, SingleLineText(label)).FontSize(11.5).TextColor(tk.TextSecondary).Width(84).Shrink(0).SingleLine().Ellipsis("…")
-			ui.Text(c, SingleLineText(value)).FontSize(12).FontWeight(500).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-		})
+		Shrink(0)
+	if row.Hovered() {
+		row.Background(tk.FillTertiary)
+	}
+	return row.Children(func() {
+		ui.Text(c, SingleLineText(label)).FontSize(11.5).TextColor(tk.TextSecondary).Width(84).Shrink(0).SingleLine().Ellipsis("…")
+		ui.Text(c, SingleLineText(value)).FontSize(12).FontWeight(500).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+	})
 }
 
 func FormatBytes(n int64) string {

@@ -83,6 +83,8 @@ type controller struct {
 	footerInfo      string
 	miniOpen        bool
 	lastNotifiedErr string
+	downHistory     []float64
+	upHistory       []float64
 
 	// UI-bound input (stable address across frames)
 	queryInput string
@@ -242,6 +244,15 @@ func (c *controller) applySnapshot(snap networkmonitor.ProcessTrafficSnapshot) {
 	c.rawProcs = snap.Processes
 	c.downSpeed = mygoui.FormatRate(snap.DownloadBytesPerSecond)
 	c.upSpeed = mygoui.FormatRate(snap.UploadBytesPerSecond)
+	const maxHistoryPoints = 45
+	c.downHistory = append(c.downHistory, snap.DownloadBytesPerSecond)
+	if len(c.downHistory) > maxHistoryPoints {
+		c.downHistory = c.downHistory[len(c.downHistory)-maxHistoryPoints:]
+	}
+	c.upHistory = append(c.upHistory, snap.UploadBytesPerSecond)
+	if len(c.upHistory) > maxHistoryPoints {
+		c.upHistory = c.upHistory[len(c.upHistory)-maxHistoryPoints:]
+	}
 	c.totalTraffic = fmt.Sprintf("↓ %s  ↑ %s", mygoui.FormatBytes(int64(totalRx)), mygoui.FormatBytes(int64(totalTx)))
 	c.activeProcs = fmt.Sprintf("%d 个 · %d 连接", snap.ProcessCount, snap.ConnectionCount)
 
@@ -380,8 +391,11 @@ func (c *controller) render(ctx *ui.Context) {
 	sortBy := c.sortBy
 	sortDesc := c.sortDesc
 	miniOpen := c.miniOpen
+	downHist := append([]float64(nil), c.downHistory...)
+	upHist := append([]float64(nil), c.upHistory...)
 	c.mu.Unlock()
 
+	liveOK := statusTone == display.TagSuccess
 	miniLabel := "打开迷你浮窗"
 	miniVariant := action.Default
 	if miniOpen {
@@ -391,9 +405,16 @@ func (c *controller) render(ctx *ui.Context) {
 
 	ui.Column(ctx).Fill().Background(tk.BgLayout).Children(func() {
 		mygoui.PageHeader(ctx, "进程网络监控", "各进程实时 TCP / UDP 上下行速率与流量统计 · 1s 刷新", func() {
-			display.Tag(ctx, statusBadge, display.TagProps{
-				Color: statusTone,
-				Size:  theme.Middle,
+			ui.Row(ctx).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+				dotCol := tk.Success
+				if !liveOK {
+					dotCol = tk.Warning
+				}
+				mygoui.PulseDot(ctx, "netmon-live", dotCol, liveOK)
+				display.Tag(ctx, statusBadge, display.TagProps{
+					Color: statusTone,
+					Size:  theme.Middle,
+				})
 			})
 			if action.Button(ctx, "刷新", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Clicked() {
 				c.refresh()
@@ -404,13 +425,31 @@ func (c *controller) render(ctx *ui.Context) {
 		})
 		mygoui.DividerH(ctx)
 
-		ui.Column(ctx).Padding(14, 18).Gap(12).Grow(1).MinHeight(0).Children(func() {
+		ui.Column(ctx).Padding(14, 18).Gap(10).Grow(1).MinHeight(0).Children(func() {
 			ui.Row(ctx).Gap(10).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
 				mygoui.StatCard(ctx, "下载速度", downSpeed)
 				mygoui.StatCard(ctx, "上传速度", upSpeed)
 				mygoui.StatCard(ctx, "累计流量", totalTraffic)
 				mygoui.StatCard(ctx, "活跃进程", activeProcs)
 			})
+
+			// Live GPU dual-channel throughput sparkline (last 45s)
+			if len(downHist) >= 2 {
+				ui.Column(ctx).Gap(4).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
+					ui.Row(ctx).Gap(12).AlignItems(ui.Center).Padding(0, 2).Children(func() {
+						ui.Text(ctx, "实时吞吐曲线").FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Grow(1).SingleLine()
+						ui.Row(ctx).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Box(ctx).Size(7, 7).Radius(4).Background(ui.Hex("#3B82F6"))
+							ui.Text(ctx, "下载").FontSize(11).TextColor(tk.TextSecondary).SingleLine()
+						})
+						ui.Row(ctx).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Box(ctx).Size(7, 7).Radius(4).Background(ui.Hex("#10B981"))
+							ui.Text(ctx, "上传").FontSize(11).TextColor(tk.TextSecondary).SingleLine()
+						})
+					})
+					mygoui.DualSparkline(ctx, "netmon-throughput", downHist, upHist, ui.Hex("#3B82F6"), ui.Hex("#10B981"))
+				})
+			}
 
 			c.renderToolbar(ctx, tk, sortBy, sortDesc)
 			c.renderProcessTable(ctx, tk, rows, emptyMsg)
@@ -511,17 +550,24 @@ func (c *controller) renderProcessTable(ctx *ui.Context, tk *theme.Tokens, rows 
 				return
 			}
 
+			maxProcRate := 1024.0
+			for _, r := range rows {
+				if sum := r.DownRate + r.UpRate; sum > maxProcRate {
+					maxProcRate = sum
+				}
+			}
+
 			layout.ScrollArea(ctx, layout.ScrollAreaProps{}, func() {
 				ui.Column(ctx).Padding(4, 6).Gap(2).AlignSelf(ui.Stretch).Children(func() {
 					for _, r := range rows {
-						c.renderProcessRow(ctx, tk, r)
+						c.renderProcessRow(ctx, tk, r, maxProcRate)
 					}
 				})
 			}).Grow(1).MinHeight(0).AlignSelf(ui.Stretch)
 		})
 }
 
-func (c *controller) renderProcessRow(ctx *ui.Context, tk *theme.Tokens, r processRow) {
+func (c *controller) renderProcessRow(ctx *ui.Context, tk *theme.Tokens, r processRow, maxProcRate float64) {
 	pathLabel := r.Path
 	if pathLabel == "" {
 		if r.ConnectionCnt > 0 {
@@ -538,11 +584,15 @@ func (c *controller) renderProcessRow(ctx *ui.Context, tk *theme.Tokens, r proce
 
 	downColor := tk.TextSecondary
 	if r.DownRate > 0 {
-		downColor = tk.Primary
+		downColor = ui.Hex("#3B82F6")
 	}
 	upColor := tk.TextSecondary
 	if r.UpRate > 0 {
-		upColor = tk.Info
+		upColor = ui.Hex("#10B981")
+	}
+	rateRatio := float32((r.DownRate + r.UpRate) / maxProcRate)
+	if rateRatio > 1 {
+		rateRatio = 1
 	}
 
 	row := ui.Row(ctx.Key(r.Key)).
@@ -550,7 +600,7 @@ func (c *controller) renderProcessRow(ctx *ui.Context, tk *theme.Tokens, r proce
 		Gap(10).
 		AlignItems(ui.Center).
 		AlignSelf(ui.Stretch).
-		Radius(tk.BorderRadiusSM)
+		Radius(7)
 	if row.Hovered() {
 		row.Background(tk.FillQuaternary)
 	}
@@ -569,9 +619,23 @@ func (c *controller) renderProcessRow(ctx *ui.Context, tk *theme.Tokens, r proce
 						ui.Icon(ctx, lucide.AppWindow()).FontSize(16).TextColor(tk.Primary).Shrink(0)
 					}
 				})
-			ui.Column(ctx).Gap(1).Grow(1).MinWidth(0).Children(func() {
+			ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
 				ui.Text(ctx, mygoui.SingleLineText(r.Name)).FontSize(13).FontWeight(600).TextColor(tk.Text).SingleLine().Ellipsis("…")
 				ui.Text(ctx, mygoui.SingleLineText(pathLabel)).FontSize(11).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
+				if rateRatio > 0.01 {
+					barCol := ui.Hex("#3B82F6")
+					if r.UpRate > r.DownRate {
+						barCol = ui.Hex("#10B981")
+					}
+					track := ui.Box(ctx).Height(2.5).Width(120).Radius(2).Background(tk.FillTertiary).Clip()
+					track.Draw(func(p *ui.Painter, br ui.Rect) {
+						fw := br.W * rateRatio
+						if fw < 3 {
+							fw = 3
+						}
+						p.Fill(ui.Rect{X: br.X, Y: br.Y, W: fw, H: br.H}, barCol, 2)
+					})
+				}
 			})
 		})
 
@@ -680,6 +744,7 @@ type miniController struct {
 	stopCh   chan struct{}
 	downText string
 	upText   string
+	active   bool
 }
 
 // NewMiniView builds the compact frameless network speed pill view.
@@ -759,10 +824,12 @@ func (m *miniController) refresh() {
 			m.mu.Unlock()
 		}()
 		down, up := "↓ 0 B/s", "↑ 0 B/s"
+		active := false
 		if monitor != nil {
 			snap := monitor.Snapshot()
 			down = "↓ " + mygoui.FormatRate(snap.DownloadBytesPerSecond)
 			up = "↑ " + mygoui.FormatRate(snap.UploadBytesPerSecond)
+			active = snap.DownloadBytesPerSecond > 1024 || snap.UploadBytesPerSecond > 1024
 		}
 		m.mu.Lock()
 		if m.stopped {
@@ -771,6 +838,7 @@ func (m *miniController) refresh() {
 		}
 		m.downText = down
 		m.upText = up
+		m.active = active
 		w := m.win
 		m.mu.Unlock()
 		mygoui.Invalidate(w)
@@ -784,22 +852,30 @@ func (m *miniController) render(ctx *ui.Context) {
 	m.mu.Lock()
 	down := m.downText
 	up := m.upText
+	active := m.active
 	m.mu.Unlock()
 
 	ui.Row(ctx).Fill().Padding(3).Children(func() {
-		ui.Row(ctx).
+		pill := ui.Row(ctx).
 			Fill().
-			Padding(6, 12).
-			Gap(8).
+			Padding(5, 12).
+			Gap(7).
 			Center().
 			Radius(999).
 			Background(tk.BgContainer).
-			Border(1, tk.Border).
-			Children(func() {
-				ui.Icon(ctx, lucide.Wifi()).FontSize(14).TextColor(tk.Primary).Shrink(0)
-				ui.Text(ctx, down).Font("monospace").FontFeatures("tnum").FontSize(12).FontWeight(600).TextColor(tk.Primary).Shrink(0).SingleLine()
-				ui.Text(ctx, "·").FontSize(11).TextColor(tk.TextTertiary).Shrink(0).SingleLine()
-				ui.Text(ctx, up).Font("monospace").FontFeatures("tnum").FontSize(12).FontWeight(600).TextColor(tk.Info).Shrink(0).SingleLine()
-			})
+			Border(1, tk.Border)
+		if !tk.Dark {
+			pill.Shadow(0, 2, 8, 0, ui.RGBA(15, 23, 42, 0.12))
+		}
+		pill.Children(func() {
+			dotCol := ui.Hex("#3B82F6")
+			if active {
+				dotCol = ui.Hex("#10B981")
+			}
+			mygoui.PulseDot(ctx, "net-mini-dot", dotCol, active)
+			ui.Text(ctx, down).Font("monospace").FontFeatures("tnum").FontSize(11.5).FontWeight(600).TextColor(ui.Hex("#3B82F6")).Shrink(0).SingleLine()
+			ui.Text(ctx, "·").FontSize(11).TextColor(tk.TextTertiary).Shrink(0).SingleLine()
+			ui.Text(ctx, up).Font("monospace").FontFeatures("tnum").FontSize(11.5).FontWeight(600).TextColor(ui.Hex("#10B981")).Shrink(0).SingleLine()
+		})
 	})
 }

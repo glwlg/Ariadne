@@ -390,10 +390,12 @@ func (c *Controller) render(ctx *ui.Context) {
 			Children(func() {
 				c.renderSearchBar(ctx, tk, snap)
 				if snap.expanded {
-					mygoui.DividerH(ctx)
+					mygoui.ShimmerBar(ctx, "launcher-search", snap.isSearching, tk.Primary)
 					c.renderBody(ctx, tk, snap)
 					mygoui.DividerH(ctx)
 					c.renderFooter(ctx, tk, snap)
+				} else if snap.isSearching {
+					mygoui.ShimmerBar(ctx, "launcher-search-collapsed", true, tk.Primary)
 				}
 			})
 	})
@@ -408,7 +410,11 @@ func (c *Controller) renderSearchBar(ctx *ui.Context, tk *theme.Tokens, snap ren
 		Background(tk.BgContainer).
 		Shrink(0).
 		Children(func() {
-			ui.Icon(ctx, lucide.Search()).Size(19, 19).TextColor(tk.TextTertiary).Shrink(0)
+			searchIconColor := tk.TextTertiary
+			if snap.isSearching {
+				searchIconColor = tk.Primary
+			}
+			ui.Icon(ctx, lucide.Search()).Size(19, 19).TextColor(searchIconColor).Shrink(0)
 
 			input := ui.TextInputBase(ctx.Key("launcher-search-input"), &c.renderQuery).
 				Placeholder("搜索，或输入命令：jsondiff / hosts / clip token / wf ...").
@@ -550,11 +556,11 @@ func (c *Controller) renderLeftPane(ctx *ui.Context, tk *theme.Tokens, snap rend
 
 func (c *Controller) renderResultRow(ctx *ui.Context, tk *theme.Tokens, rowKey string, query string, r contracts.SearchResult, selected bool) ui.Element {
 	row := ui.Row(ctx.Key(rowKey)).
-		Padding(7, 10).
-		Gap(10).
+		Padding(7, 10, 7, 8).
+		Gap(9).
 		AlignItems(ui.Center).
 		AlignSelf(ui.Stretch).
-		Radius(tk.BorderRadius).
+		Radius(8).
 		Cursor(ui.CursorPointer)
 
 	bg := ui.Transparent
@@ -574,11 +580,17 @@ func (c *Controller) renderResultRow(ctx *ui.Context, tk *theme.Tokens, rowKey s
 	subtitle := mygoui.SingleLineText(r.Subtitle)
 
 	row.Children(func() {
+		if selected {
+			mygoui.AccentPill(ctx, tk.Primary, 20)
+		} else {
+			ui.Box(ctx).Width(3).Height(20).Shrink(0)
+		}
+
 		ui.Row(ctx).
 			Size(32, 32).
 			AlignItems(ui.Center).
 			Justify(ui.Center).
-			Radius(tk.BorderRadius).
+			Radius(8).
 			Background(tk.BgContainer).
 			Border(1, tk.BorderSecondary).
 			Shrink(0).
@@ -842,11 +854,7 @@ func (c *Controller) renderFooter(ctx *ui.Context, tk *theme.Tokens, snap render
 						btn.Children(func() {
 							ui.Text(btnCtx, act.Label).SingleLine()
 							if shortcutHint != "" {
-								hintColor := tk.TextTertiary
-								if isPrimary {
-									hintColor = ui.RGBA(255, 255, 255, 0.72)
-								}
-								ui.Text(btnCtx, shortcutHint).FontSize(10.5).TextColor(hintColor).SingleLine()
+								mygoui.KbdChip(btnCtx, shortcutHint, isPrimary)
 							}
 						})
 						if btn.Clicked() {

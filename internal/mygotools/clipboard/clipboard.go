@@ -218,6 +218,12 @@ func (c *controller) render(ctx *ui.Context) {
 	ui.Column(ctx).Fill().Background(tk.BgLayout).Children(func() {
 		// Header bar
 		mygoui.PageHeader(ctx, "剪贴板历史", "本地文本与图片时间线 · 置顶复用", func() {
+			if snap.status.WatcherRunning {
+				ui.Row(ctx).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+					mygoui.PulseDot(ctx, "clip-watch", tk.Success, true)
+					ui.Text(ctx, "实时监听").FontSize(11.5).FontWeight(500).TextColor(tk.TextSecondary).SingleLine()
+				})
+			}
 			collectLabel := "采集当前剪贴板"
 			if snap.collectBusy {
 				collectLabel = "采集中..."
@@ -237,7 +243,7 @@ func (c *controller) render(ctx *ui.Context) {
 				c.handleClearUnpinnedClick()
 			}
 		})
-		mygoui.DividerH(ctx)
+		mygoui.ShimmerBar(ctx, "clip-busy", snap.collectBusy || snap.ocrRunning || snap.qrRunning, tk.Primary)
 
 		// Stats row
 		watcherText := "监听暂停"
@@ -333,18 +339,18 @@ func (c *controller) renderLeftPane(ctx *ui.Context, tk *theme.Tokens, snap view
 func (c *controller) renderListRow(ctx *ui.Context, tk *theme.Tokens, e clipboardhistory.Entry, selected bool) {
 	row := ui.ButtonBase(ctx.Key(e.ID)).
 		Row().
-		Padding(8, 10).
-		Gap(10).
+		Padding(8, 10, 8, 8).
+		Gap(9).
 		AlignItems(ui.Center).
 		AlignSelf(ui.Stretch).
-		Radius(tk.BorderRadius).
+		Radius(8).
 		Cursor(ui.CursorPointer)
 
 	switch {
 	case selected:
 		row.Background(tk.PrimaryBg).Border(1, tk.PrimaryBorder)
 	case row.Hovered():
-		row.Background(tk.FillQuaternary).Border(1, ui.Transparent)
+		row.Background(tk.BgContainer).Border(1, tk.Border)
 	default:
 		row.Background(tk.BgContainer).Border(1, tk.BorderSecondary)
 	}
@@ -357,6 +363,11 @@ func (c *controller) renderListRow(ctx *ui.Context, tk *theme.Tokens, e clipboar
 	}
 
 	row.Children(func() {
+		if selected {
+			mygoui.AccentPill(ctx, tk.Primary, 22)
+		} else {
+			ui.Box(ctx).Width(3).Height(22).Shrink(0)
+		}
 		if e.Type == clipboardhistory.EntryImage {
 			if bmp, ok := c.bitmaps.Get(e.ID); ok && bmp != nil {
 				ui.Image(ctx, bmp).Size(34, 34).Fit(ui.Cover).Radius(6).Clip().Shrink(0)

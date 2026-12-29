@@ -313,9 +313,18 @@ func (c *controller) render(ctx *ui.Context) {
 
 	ui.Column(ctx).Fill().Background(tk.BgLayout).Children(func() {
 		mygoui.PageHeader(ctx, "iPhone 投屏", "AirPlay 屏幕镜像、音频接收与蓝牙反控中心", func() {
-			display.Tag(ctx, stateBadge, display.TagProps{
-				Color: stateColor,
-				Size:  theme.Middle,
+			ui.Row(ctx).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+				dotCol := tk.TextTertiary
+				if status.Running && status.Phase == "mirroring" {
+					dotCol = tk.Success
+				} else if status.Running {
+					dotCol = tk.Primary
+				}
+				mygoui.PulseDot(ctx, "airplay-live", dotCol, status.Running)
+				display.Tag(ctx, stateBadge, display.TagProps{
+					Color: stateColor,
+					Size:  theme.Middle,
+				})
 			})
 			if status.Running {
 				if action.Button(ctx, "停止接收", action.ButtonProps{Variant: action.Default, Size: theme.Small}).
@@ -346,7 +355,7 @@ func (c *controller) render(ctx *ui.Context) {
 				c.copyDiagnostics()
 			}
 		})
-		mygoui.DividerH(ctx)
+		mygoui.ShimmerBar(ctx, "airplay-busy", busy, tk.Primary)
 
 		layout.ScrollArea(ctx, layout.ScrollAreaProps{}, func() {
 			ui.Column(ctx).Padding(14, 18).Gap(12).AlignSelf(ui.Stretch).Children(func() {
