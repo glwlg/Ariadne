@@ -79,6 +79,22 @@
     "minWidth": 720,
     "minHeight": 480
   },
+  "disk-radar": {
+    "title": "Fancun - 磁盘雷达",
+    "command": "open_disk_radar",
+    "width": 1240,
+    "height": 800,
+    "minWidth": 920,
+    "minHeight": 620
+  },
+  "image-viewer": {
+    "title": "Fancun - 极速看图",
+    "command": "open_image_viewer",
+    "width": 1120,
+    "height": 760,
+    "minWidth": 520,
+    "minHeight": 380
+  },
   "settings": {
     "title": "Fancun - 设置",
     "command": "open_settings",

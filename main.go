@@ -27,6 +27,7 @@ import (
 	"fancun/internal/clipboardhistory"
 	"fancun/internal/contracts"
 
+	"fancun/internal/diskradar"
 	"fancun/internal/filesearch"
 	"fancun/internal/hosts"
 	"fancun/internal/imageindex"
@@ -39,7 +40,9 @@ import (
 	apitestingui "fancun/internal/mygotools/apitesting"
 	captureui "fancun/internal/mygotools/capture"
 	clipboardui "fancun/internal/mygotools/clipboard"
+	diskradarui "fancun/internal/mygotools/diskradar"
 	hostsui "fancun/internal/mygotools/hosts"
+	imageviewerui "fancun/internal/mygotools/imageviewer"
 	"fancun/internal/mygotools/jsoncmp"
 	"fancun/internal/mygotools/netmon"
 	notepadui "fancun/internal/mygotools/notepad"
@@ -146,6 +149,7 @@ func main() {
 	jsonCompareService := jsoncompare.NewService()
 	apiTestingService := apitesting.NewService()
 	notepadService := notepad.NewService()
+	diskRadarService := diskradar.NewService()
 	networkMonitorService := networkmonitor.NewService()
 	networkMonitorService.SetProcessIconResolver(func(path string) string {
 		if icon := fileSearchService.ResolveFileIcon(path); icon != nil {
@@ -493,6 +497,21 @@ func main() {
 				Notepad:  notepadService,
 				CopyText: writeClipboardText,
 			})
+			return content, bind, refresh, cleanup, true
+		case "disk-radar":
+			content, bind, refresh, cleanup := diskradarui.NewView(diskradarui.Deps{
+				Service: diskRadarService,
+				CopyText: func(text string) error {
+					if !writeClipboardText(text) {
+						return fmt.Errorf("写入剪贴板失败")
+					}
+					return nil
+				},
+				OpenFolder: platform.RevealInExplorer,
+			})
+			return content, bind, refresh, cleanup, true
+		case "image-viewer":
+			content, bind, refresh, cleanup := imageviewerui.NewView(imageviewerui.Deps{})
 			return content, bind, refresh, cleanup, true
 		default:
 			return nil, nil, nil, nil, false

@@ -19,6 +19,11 @@ type revealTarget struct {
 	Mode revealMode
 }
 
+// RevealInExplorer opens the system file manager highlighting or opening path.
+func RevealInExplorer(path string) error {
+	return revealInExplorer(path)
+}
+
 func normalizeRevealPath(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {

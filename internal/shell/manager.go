@@ -340,6 +340,8 @@ func (m *Manager) configureTray(icon []byte) {
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "打开启动器", Click: func(*mygo.MenuItem, *mygo.Window) { m.ShowLauncher() }},
 		{Label: "记事本", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("notepad") }},
+		{Label: "极速看图", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("image-viewer") }},
+		{Label: "磁盘雷达", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("disk-radar") }},
 		{Label: "剪贴板历史", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("clipboard") }},
 		{Label: "截图历史", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("capture") }},
 		{Label: "API 测试", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("api-testing") }},

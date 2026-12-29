@@ -52,6 +52,21 @@ rm -rf -- bin/file-search
 mkdir -p bin/file-search
 cp native/fancun-search/target/x86_64-pc-windows-msvc/release/fancun_search.dll bin/file-search/fancun_search.dll
 
+# Build and test native Rust disk-radar engine DLL (fancun_diskradar.dll)
+(
+  cd native/fancun-diskradar
+  cargo test --release
+  MSVC_LIB=$(ls -d "/mnt/c/Program Files (x86)/Microsoft Visual Studio/2022"/*/VC/Tools/MSVC/*/lib/x64 | sort -V | tail -n 1)
+  UCRT_LIB=$(ls -d "/mnt/c/Program Files (x86)/Windows Kits/10/Lib"/*/ucrt/x64 | sort -V | tail -n 1)
+  UM_LIB=$(ls -d "/mnt/c/Program Files (x86)/Windows Kits/10/Lib"/*/um/x64 | sort -V | tail -n 1)
+  SEP=$(printf '\x1f')
+  CARGO_ENCODED_RUSTFLAGS="-C${SEP}target-feature=+crt-static${SEP}-C${SEP}linker=rust-lld${SEP}-C${SEP}linker-flavor=lld-link${SEP}-C${SEP}link-arg=/LIBPATH:${MSVC_LIB}${SEP}-C${SEP}link-arg=/LIBPATH:${UCRT_LIB}${SEP}-C${SEP}link-arg=/LIBPATH:${UM_LIB}" \
+    cargo build --release --target x86_64-pc-windows-msvc
+)
+rm -rf -- bin/disk-radar
+mkdir -p bin/disk-radar
+cp native/fancun-diskradar/target/x86_64-pc-windows-msvc/release/fancun_diskradar.dll bin/disk-radar/fancun_diskradar.dll
+
 dotnet run --project native/Fancun.CaptureHost.Tests/Fancun.CaptureHost.Tests.csproj -c Release
 dotnet run --project native/Fancun.iPhoneControl.Tests/Fancun.iPhoneControl.Tests.csproj -c Release
 rm -rf -- bin/native-capture bin/iphone-control
@@ -62,7 +77,9 @@ dotnet publish native/Fancun.iPhoneControl/Fancun.iPhoneControl.csproj -c Releas
   -p:EnableWindowsTargeting=true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
   -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -p:DebugSymbols=false -o bin/iphone-control
 go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/winres.json --arch amd64 --out fancun_resource.syso --no-suffix
+go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/viewer-winres.json --arch amd64 --out cmd/fancun-viewer/fancun_viewer_resource
 version=${FANCUN_VERSION:-dev}
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags mygo_noinspector -ldflags="-H windowsgui -s -w -X main.appVersion=$version" -o bin/fancun.exe .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags mygo_noinspector -ldflags="-H windowsgui -s -w" -o bin/fancun-viewer.exe ./cmd/fancun-viewer
 go run ./cmd/releasepack -version "$version" > /dev/null
 printf 'Windows installer and checksum: dist/release/FancunSetup-%s-windows-x64.exe, dist/release/SHA256SUMS\n' "$version"

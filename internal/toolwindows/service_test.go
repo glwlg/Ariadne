@@ -12,7 +12,7 @@ import (
 )
 
 func TestNormalizeViewAcceptsKnownToolViews(t *testing.T) {
-	for _, view := range []string{"clipboard", "capture", "hosts", "workflow", "json-compare", "api-testing", "airplay", "network-monitor", "network-mini", "notepad", "settings"} {
+	for _, view := range []string{"clipboard", "capture", "hosts", "workflow", "json-compare", "api-testing", "airplay", "network-monitor", "network-mini", "notepad", "disk-radar", "image-viewer", "settings"} {
 		if normalizeView(" "+view+" ") != view {
 			t.Fatalf("expected %q to be accepted", view)
 		}
@@ -69,7 +69,7 @@ func TestSettingsAndHostsUseDesignSpecificWindowGeometry(t *testing.T) {
 }
 
 func TestOnlyNetworkMiniUsesFramelessFixedUtilityWindow(t *testing.T) {
-	for _, view := range []string{"clipboard", "capture", "hosts", "workflow", "json-compare", "api-testing", "airplay", "network-monitor", "notepad", "settings"} {
+	for _, view := range []string{"clipboard", "capture", "hosts", "workflow", "json-compare", "api-testing", "airplay", "network-monitor", "notepad", "disk-radar", "image-viewer", "settings"} {
 		if frameless(view) {
 			t.Fatalf("%s should use native window chrome", view)
 		}
@@ -118,7 +118,7 @@ func TestOrdinaryWindowPolicyRetriesLateTaskbarRegistration(t *testing.T) {
 }
 
 func TestTaskbarToggleOnlyAppliesToOrdinaryToolWindows(t *testing.T) {
-	for _, view := range []string{"clipboard", "capture", "hosts", "workflow", "json-compare", "api-testing", "airplay", "network-monitor", "notepad", "settings"} {
+	for _, view := range []string{"clipboard", "capture", "hosts", "workflow", "json-compare", "api-testing", "airplay", "network-monitor", "notepad", "disk-radar", "image-viewer", "settings"} {
 		if !ordinaryTaskbarToggleAllowed(view) {
 			t.Fatalf("%s should keep ordinary taskbar minimise behaviour", view)
 		}

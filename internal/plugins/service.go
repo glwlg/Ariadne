@@ -99,6 +99,14 @@ func NewService() *Service {
 			Usage:    "note",
 			Examples: []string{"note", "notepad", "记事本"},
 		}, executeNotepad),
+		manifest("disk_radar", "磁盘雷达", "Rust NTFS MFT 极速磁盘空间扫描、云盘 0 占用免疫、稀疏文件物理实占、Treemap 热力图与开发者缓存雷达", []string{"disk", "space", "radar", "du", "磁盘", "磁盘雷达", "空间", "缓存", "清理", "spacesniffer"}, nil, CommandSchema{
+			Usage:    "disk",
+			Examples: []string{"disk", "磁盘雷达", "空间", "清理"},
+		}, executeDiskRadar),
+		manifest("image_viewer", "极速看图", "独立原生轻量看图器，支持多格式、前后预解码、鼠标中心无极缩放、1:1 像素视图、置顶、圈注马赛克写剪贴板与双图卷帘对比", []string{"img", "view", "viewer", "image", "photo", "pic", "看图", "图片", "imageglass"}, nil, CommandSchema{
+			Usage:    "img",
+			Examples: []string{"img", "看图", "图片"},
+		}, executeImageViewer),
 		manifest("url", "URL 编码/解码", "对 URL 进行编码或解码", []string{"u", "url"}, nil, CommandSchema{
 			Usage:    "url <text-or-url>",
 			Examples: []string{"url https://a.com?q=中文", "u hello world"},
@@ -504,6 +512,14 @@ func executeAPITesting(query string) []contracts.SearchResult {
 
 func executeNotepad(query string) []contracts.SearchResult {
 	return []contracts.SearchResult{toolWindowResult("notepad", "打开记事本", "记事本", "多标签自动存档草稿、JSON 格式化/压缩/折叠、Markdown 渲染、HTML 高亮和编码转换。", "open_notepad")}
+}
+
+func executeDiskRadar(query string) []contracts.SearchResult {
+	return []contracts.SearchResult{toolWindowResult("disk-radar", "打开磁盘雷达", "磁盘雷达", "NTFS MFT 极速扫描、云盘 0 占用免疫、稀疏文件物理实占、Treemap 与开发者缓存雷达。", "open_disk_radar")}
+}
+
+func executeImageViewer(query string) []contracts.SearchResult {
+	return []contracts.SearchResult{toolWindowResult("image-viewer", "打开极速看图", "极速看图", "独立原生轻量看图器，支持前后预解码、无极缩放、置顶 Pin、圈注马赛克写剪贴板与双图卷帘对比。", "open_image_viewer")}
 }
 
 func executeURL(query string) []contracts.SearchResult {

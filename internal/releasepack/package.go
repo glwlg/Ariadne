@@ -109,6 +109,19 @@ func Build(options Options) (Result, error) {
 		return Result{}, err
 	}
 	files = append(files, fileSearchFiles...)
+	diskRadarFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "disk-radar"), filepath.Join(appDir, "disk-radar"), packageDir, "fancun_diskradar.dll")
+	if err != nil {
+		return Result{}, err
+	}
+	files = append(files, diskRadarFiles...)
+	viewerExePath := filepath.Join(filepath.Dir(options.ExePath), "fancun-viewer.exe")
+	if info, statErr := os.Stat(viewerExePath); statErr == nil && !info.IsDir() {
+		if file, err := copyPackageFile(viewerExePath, filepath.Join(appDir, "fancun-viewer.exe"), packageDir); err != nil {
+			return Result{}, err
+		} else {
+			files = append(files, file)
+		}
+	}
 	if file, err := copyPackageFile(options.IconPath, filepath.Join(appDir, "logo.ico"), packageDir); err != nil {
 		return Result{}, err
 	} else {
@@ -130,7 +143,7 @@ func Build(options Options) (Result, error) {
 		ZipPath:     zipPath,
 		Files:       files,
 		RollbackNotes: []string{
-			"The installer moves an existing Fancun install directory to Fancun.previous-<timestamp> before copying new files.",
+			"The installer moves an existing Fancun install directory to Fancun.previous-<timestamp> before copying new files and automatically retains only the latest 2 backups.",
 			"User data under %APPDATA%\\Fancun is preserved by default.",
 			"Use Fancun Settings > rollback checkpoint before risky release tests.",
 			"Fancun Settings can restore the latest rollback checkpoint after confirmation.",

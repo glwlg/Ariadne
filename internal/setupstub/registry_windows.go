@@ -4,8 +4,11 @@ package setupstub
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
+	"fancun/internal/imageviewer"
 	"fancun/internal/notepad"
 
 	"golang.org/x/sys/windows/registry"
@@ -16,6 +19,10 @@ func registerNotepadShellAssoc(productName string, exePath string, iconPath stri
 		return
 	}
 	_ = notepad.RegisterShellIntegration(exePath, iconPath, true, true)
+	viewerExe := filepath.Join(filepath.Dir(exePath), "fancun-viewer.exe")
+	if info, err := os.Stat(viewerExe); err == nil && !info.IsDir() {
+		_ = imageviewer.RegisterShellIntegration(viewerExe, iconPath, true, true)
+	}
 }
 
 func cleanupNotepadShellAssoc(productName string) {
@@ -23,6 +30,7 @@ func cleanupNotepadShellAssoc(productName string) {
 		return
 	}
 	_ = notepad.UnregisterShellIntegration(true, true)
+	_ = imageviewer.UnregisterShellIntegration(true, true)
 }
 
 func setAutostart(productName string, exePath string) error {

@@ -103,7 +103,7 @@ func TestBuildCreatesReleasePackageWithSetupPayload(t *testing.T) {
 	if manifest.ProductName != "Fancun" || manifest.Version != "0.1.0-test" {
 		t.Fatalf("unexpected manifest identity: %#v", manifest)
 	}
-	if manifest.ZipPath == "" || manifest.PackageDir == "" || len(manifest.Files) != 9 {
+	if manifest.ZipPath == "" || manifest.PackageDir == "" || len(manifest.Files) != 11 {
 		t.Fatalf("manifest should describe package paths and files: %#v", manifest)
 	}
 	if manifest.SetupPath == "" || manifest.SetupFile == nil || manifest.SetupFile.Path != "FancunSetup-0.1.0-test-windows-x64.exe" {
@@ -354,6 +354,8 @@ func writeNativeCaptureHost(t *testing.T, exeDir string) {
 	writeFile(t, filepath.Join(exeDir, "iphone-control", "Fancun.iPhoneControl.exe"), "fake phone control")
 	writeFile(t, filepath.Join(exeDir, "iphone-control", "Vendor", "BleHid", "LICENSE"), "MIT")
 	writeFile(t, filepath.Join(exeDir, "file-search", "fancun_search.dll"), "fake rust search engine")
+	writeFile(t, filepath.Join(exeDir, "disk-radar", "fancun_diskradar.dll"), "fake rust disk radar engine")
+	writeFile(t, filepath.Join(exeDir, "fancun-viewer.exe"), "fake standalone image viewer")
 }
 
 func readFile(t *testing.T, path string) string {

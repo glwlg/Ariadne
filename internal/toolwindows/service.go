@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -892,6 +893,11 @@ func (s *Service) open(view string) error {
 	if factory == nil {
 		return errors.New("Fancun 原生窗口工厂尚未就绪")
 	}
+	if view == "image-viewer" {
+		if launchStandaloneImageViewer() {
+			return nil
+		}
+	}
 	content, bindWindow, refresh, cleanup, ok := factory(view)
 	if !ok || content == nil {
 		return fmt.Errorf("未注册原生窗口视图：%s", view)
@@ -928,7 +934,7 @@ func (s *Service) open(view string) error {
 		DisableResize: disableResize(view),
 		SkipTaskbar:   hiddenOnTaskbar(view),
 	}
-	if view == "notepad" {
+	if view == "notepad" || view == "image-viewer" {
 		opts.TitleBarStyle = mygo.TitleBarHidden
 		opts.TitleBarHeight = 34
 		opts.HideWindowButtons = true
@@ -1994,4 +2000,18 @@ func networkMiniScreenLabel(mode string, screen *screenInfo) string {
 	default:
 		return "跟随当前屏幕 · " + name
 	}
+}
+
+func launchStandaloneImageViewer() bool {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return false
+	}
+	viewerPath := filepath.Join(filepath.Dir(exe), "fancun-viewer.exe")
+	info, err := os.Stat(viewerPath)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	cmd := exec.Command(viewerPath)
+	return cmd.Start() == nil
 }
