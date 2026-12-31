@@ -13,7 +13,7 @@ if [[ "${PLIST_VERSION}" == "dev" ]]; then
   PLIST_VERSION="0.0.0"
 fi
 
-APP_NAME="方寸工作文档"
+APP_NAME="方寸安全工作台"
 BUNDLE_ID="io.fancun.workdocs"
 BIN_NAME="fancun-workdocs"
 

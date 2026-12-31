@@ -52,7 +52,7 @@ cat > "${STAGE_DIR}/winres.json" <<EOF
           "name": "FancunWorkDocs",
           "version": "0.0.0.0"
         },
-        "description": "方寸工作文档",
+        "description": "方寸安全工作台",
         "minimum-os": "win10",
         "execution-level": "as invoker",
         "ui-access": false,
@@ -73,7 +73,7 @@ cat > "${STAGE_DIR}/winres.json" <<EOF
         "info": {
           "0409": {
             "CompanyName": "Fancun",
-            "FileDescription": "方寸工作文档",
+            "FileDescription": "方寸安全工作台",
             "FileVersion": "0.0.0.0",
             "InternalName": "fancunworkdocs",
             "LegalCopyright": "Fancun contributors",
@@ -103,6 +103,17 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
   -o "${NATIVE_EXE_OUT}" \
   ./cmd/fancun-workdocs
 
+# Optional: build & bundle native Windows screenshot redaction host (Fancun.CaptureHost.exe)
+CAPTURE_PROJ="${REPO_ROOT}/native/Fancun.CaptureHost/Fancun.CaptureHost.csproj"
+if [[ -f "${CAPTURE_PROJ}" ]] && command -v dotnet >/dev/null 2>&1; then
+  echo "Building Windows native screenshot redaction host (Fancun.CaptureHost)..."
+  NATIVE_CAP_OUT="$(to_native_path "${STAGE_DIR}/native-capture")"
+  dotnet publish "$(to_native_path "${CAPTURE_PROJ}")" -c Release -r win-x64 --self-contained true \
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+    -p:PublishReadyToRun=false -p:DebugType=None -p:DebugSymbols=false \
+    -o "${NATIVE_CAP_OUT}"
+fi
+
 PACK_DIR="${STAGE_DIR}/pack"
 mkdir -p "${PACK_DIR}"
 NATIVE_PACK_DIR="$(to_native_path "${PACK_DIR}")"
@@ -111,7 +122,7 @@ echo "Packaging Windows Setup EXE + Portable ZIP..."
 go run ./cmd/releasepack \
   -standalone \
   -product "FancunWorkDocs" \
-  -display-name "方寸工作文档" \
+  -display-name "方寸安全工作台" \
   -version "${CLEAN_VERSION}" \
   -exe "${NATIVE_EXE_OUT}" \
   -icon "${NATIVE_ICON}" \

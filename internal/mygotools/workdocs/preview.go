@@ -532,7 +532,22 @@ func (c *controller) renderRightPreview(ctx *ui.Context, rev uint64, doc *wd.Doc
 							}
 						})
 
-					// Action 3: Copy Redacted Text
+					// Action 3: Redact & Copy File to OS Clipboard (Ctrl+V upload to browser AI)
+					if !d.CloudOnly {
+						if obsidianButton(ctx.Key("copy-redacted-file"), "脱敏复制文件", false).Clicked() {
+							path := d.FullPath
+							go func() {
+								res, err := c.deps.Service.CopyRedactedFilesToClipboard([]string{path}, "workbench")
+								if err != nil {
+									c.showToast("脱敏拦截：" + err.Error())
+									return
+								}
+								c.showToast("✓ " + res.FormatReceiptSummary())
+							}()
+						}
+					}
+
+					// Action 4: Copy Redacted Text
 					if obsidianButton(ctx.Key("copy-redacted"), "复制脱敏文本", false).Clicked() {
 						c.copyText(redResult.RedactedText, fmt.Sprintf("已复制脱敏文本（保护 %d 处）", redResult.HitCount))
 					}

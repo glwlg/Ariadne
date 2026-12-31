@@ -160,6 +160,20 @@ func buildAgentSpecs() []agentSpec {
 			},
 		},
 		{
+			id: "claude-desktop", name: "Claude Desktop", vendor: "Anthropic",
+			region: "global", regionLabel: "国际",
+			configFormat: "json", urlField: "url",
+			resolve: func(env agentHostEnv) (string, string, bool) {
+				dir := filepath.Join(env.appDataDir, "Claude")
+				mcpPath := filepath.Join(dir, "claude_desktop_config.json")
+				skillPath := filepath.Join(env.homeDir, ".claude", "skills", agentMCPServerKey, "SKILL.md")
+				det := pathExists(dir) ||
+					(env.goos == "darwin" && pathExists("/Applications/Claude.app")) ||
+					(env.goos == "windows" && env.localApp != "" && pathExists(filepath.Join(env.localApp, "AnthropicClaude")))
+				return mcpPath, skillPath, det
+			},
+		},
+		{
 			id: "codex", name: "Codex", vendor: "OpenAI",
 			region: "global", regionLabel: "国际",
 			configFormat: "toml", urlField: "url",
@@ -322,6 +336,24 @@ func buildAgentSpecs() []agentSpec {
 					(env.appDataDir != "" && pathExists(filepath.Join(env.appDataDir, "CodeBuddy"))) ||
 					(env.goos == "darwin" && pathExists("/Applications/CodeBuddy.app")) ||
 					binInPath(env, "codebuddy")
+				return mcpPath, skillPath, det
+			},
+		},
+		{
+			id: "cherry-studio", name: "Cherry Studio", vendor: "CherryHQ",
+			region: "domestic", regionLabel: "国内",
+			configFormat: "json", urlField: "url",
+			resolve: func(env agentHostEnv) (string, string, bool) {
+				appDir := filepath.Join(env.appDataDir, "CherryStudio")
+				homeDir := filepath.Join(env.homeDir, ".cherrystudio")
+				mcpPath := filepath.Join(appDir, "mcp.json")
+				if !pathExists(appDir) && pathExists(homeDir) {
+					mcpPath = filepath.Join(homeDir, "mcp.json")
+				}
+				skillPath := filepath.Join(homeDir, "skills", agentMCPServerKey, "SKILL.md")
+				det := pathExists(appDir) || pathExists(homeDir) ||
+					(env.goos == "darwin" && pathExists("/Applications/Cherry Studio.app")) ||
+					(env.goos == "windows" && env.localApp != "" && pathExists(filepath.Join(env.localApp, "Programs", "Cherry Studio")))
 				return mcpPath, skillPath, det
 			},
 		},

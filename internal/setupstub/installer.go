@@ -51,6 +51,7 @@ func (o Options) effectiveDisplayName() string {
 type Result struct {
 	Action     string
 	InstallDir string
+	UIHandled  bool
 }
 
 type ParsedArgs struct {

@@ -9,6 +9,8 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	_ "image/gif"
+	_ "image/jpeg"
 	"image/png"
 	"log"
 	"math"
@@ -130,16 +132,28 @@ var writeTextToClipboard = clipboardhistory.WriteTextToSystemClipboard
 var mobilePhonePattern = regexp.MustCompile(`1[3-9]\d{9}`)
 
 
+// SensitiveSpan represents a UTF-8 byte offset span [Start, End) of sensitive text detected
+// by an external unified redaction engine (e.g. workdocs dictionary + regex + local AI).
+type SensitiveSpan struct {
+	Start int
+	End   int
+}
+
+// SensitiveMatcherFunc detects sensitive text spans in a line or text block.
+type SensitiveMatcherFunc func(text string) []SensitiveSpan
+
 type Service struct {
-	mu       sync.RWMutex
-	attached bool
-	captures CaptureSink
-	pins     PinService
-	ocr      OCRProvider
-	native   *nativecapture.Manager
-	policy   ScreenshotPolicy
-	opening  bool
-	suspend  func(bool)
+	mu               sync.RWMutex
+	attached         bool
+	captures         CaptureSink
+	pins             PinService
+	ocr              OCRProvider
+	native           *nativecapture.Manager
+	policy           ScreenshotPolicy
+	opening          bool
+	suspend          func(bool)
+	sensitiveMatcher SensitiveMatcherFunc
+	onRedactionAudit func(redactedRegions int, blockedReason string)
 }
 
 func NewService(captures CaptureSink, pins PinService, ocrProviders ...OCRProvider) *Service {
@@ -167,6 +181,53 @@ func (s *Service) SetFocusSuspension(suspend func(bool)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.suspend = suspend
+}
+
+// SetSensitiveMatcher connects the unified redaction engine (workdocs global dictionary +
+// company pack + built-in secret/PII rules + local ONNX NER) so screenshot auto-redaction
+// shares the exact same sensitive rules as document and clipboard redaction.
+func (s *Service) SetSensitiveMatcher(fn SensitiveMatcherFunc) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sensitiveMatcher = fn
+}
+
+// SetOnRedactionAudit registers a zero-plaintext compliance audit callback for screenshot redaction.
+func (s *Service) SetOnRedactionAudit(fn func(redactedRegions int, blockedReason string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onRedactionAudit = fn
+}
+
+func (s *Service) getSensitiveMatcher() SensitiveMatcherFunc {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.sensitiveMatcher
+}
+
+func (s *Service) emitRedactionAudit(regions int, blockedReason string) {
+	s.mu.RLock()
+	cb := s.onRedactionAudit
+	s.mu.RUnlock()
+	if cb != nil {
+		cb(regions, blockedReason)
+	}
+}
+
+func (s *Service) redactionPolicyActive(policy ScreenshotPolicy) bool {
+	policy = normalizeScreenshotPolicy(policy)
+	if !policy.AutoRedact {
+		return false
+	}
+	return policy.RedactPhones || len(policy.RedactKeywords) > 0 || s.getSensitiveMatcher() != nil
+}
+
+func (s *Service) redactionPolicyForActionOnService(action string, policy ScreenshotPolicy) (ScreenshotPolicy, bool) {
+	policy = normalizeScreenshotPolicy(policy)
+	if action == "redact_copy" {
+		policy.AutoRedact = true
+	}
+	return policy, shouldRedactSelection(action, policy) && s.redactionPolicyActive(policy)
 }
 
 func (s *Service) Attach() {
@@ -197,7 +258,9 @@ func (s *Service) Open() OpenResult {
 
 func (s *Service) openNative(manager *nativecapture.Manager) OpenResult {
 	policy := s.screenshotPolicy()
-	response, err := manager.Capture(context.Background(), nativeCaptureRequest(policy))
+	req := nativeCaptureRequest(policy)
+	req.DirectClipboardCopy = !s.redactionPolicyActive(policy)
+	response, err := manager.Capture(context.Background(), req)
 	if err != nil {
 		return OpenResult{OK: false, Message: err.Error()}
 	}
@@ -335,12 +398,14 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 
 	redactedCount := 0
 	if !response.Redacted {
-		if redactionPolicy, ok := redactionPolicyForAction(action, policy); ok {
+		if redactionPolicy, ok := s.redactionPolicyForActionOnService(action, policy); ok {
 			var redactErr error
 			pngBytes, redactedCount, redactErr = s.redactSelectionPNG(pngBytes, redactionPolicy)
 			if redactErr != nil {
+				s.emitRedactionAudit(0, redactErr.Error())
 				return CaptureResult{OK: false, Message: "自动打码失败: " + redactErr.Error()}
 			}
+			s.emitRedactionAudit(redactedCount, "")
 		}
 	}
 
@@ -385,7 +450,7 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 	if shouldPin {
 		sideEffects = append(sideEffects, "pin")
 	}
-	clipboardWritten := response.ClipboardWritten && (!redactionPolicyEnabled(policy) || response.Redacted || action == "redact_copy")
+	clipboardWritten := response.ClipboardWritten && (!s.redactionPolicyActive(policy) || response.Redacted || action == "redact_copy")
 	if shouldCopy && !clipboardWritten {
 		if err := writePNGToClipboard(pngBytes); err != nil {
 			return CaptureResult{OK: false, Message: "复制失败: " + err.Error()}
@@ -519,11 +584,12 @@ func (s *Service) persistNativeCopiedSelection(response nativecapture.Response, 
 func (s *Service) persistNativePinnedSelection(response nativecapture.Response, policy ScreenshotPolicy, pngBytes []byte, width int, height int, action string, operations []AnnotationOperation, shouldCopy bool) {
 	redactedCount := 0
 	if !response.Redacted {
-		if redactionPolicy, ok := redactionPolicyForAction(action, policy); ok {
+		if redactionPolicy, ok := s.redactionPolicyForActionOnService(action, policy); ok {
 			redacted, count, err := s.redactSelectionPNG(pngBytes, redactionPolicy)
 			if err == nil {
 				pngBytes = redacted
 				redactedCount = count
+				s.emitRedactionAudit(redactedCount, "")
 			}
 		}
 	}
@@ -859,7 +925,7 @@ func redactionPolicyEnabled(policy ScreenshotPolicy) bool {
 
 func (s *Service) redactSelectionPNG(data []byte, policy ScreenshotPolicy) ([]byte, int, error) {
 	policy = normalizeScreenshotPolicy(policy)
-	if !redactionPolicyEnabled(policy) {
+	if !s.redactionPolicyActive(policy) {
 		return data, 0, nil
 	}
 	rects, missingGeometry, err := s.redactionRectsForPNG(data, policy)
@@ -873,7 +939,54 @@ func (s *Service) redactSelectionPNG(data []byte, policy ScreenshotPolicy) ([]by
 }
 
 func (s *Service) redactionRectsForPNG(data []byte, policy ScreenshotPolicy) ([]image.Rectangle, bool, error) {
-	provider := s.ocrProvider()
+	return redactionRectsForImageWithProvider(data, s.ocrProvider(), policy, s.getSensitiveMatcher())
+}
+
+// RedactImageBytesWithOCR is the shared Fail-Closed visual image redaction pipeline used
+// by both screenshot redaction and workdocs image/right-click redaction. It re-encodes
+// input PNG/JPEG/GIF bytes to clean metadata-free PNG, runs OCR region recognition,
+// matches spans via the unified matcher, and fails closed if OCR fails or lacks geometry.
+func RedactImageBytesWithOCR(imgBytes []byte, provider OCRProvider, matcher SensitiveMatcherFunc) ([]byte, int, error) {
+	if provider == nil {
+		return nil, 0, errors.New("OCR 服务未配置或不可用")
+	}
+	decoded, _, err := image.Decode(bytes.NewReader(imgBytes))
+	if err != nil {
+		return nil, 0, fmt.Errorf("解码图片失败: %w", err)
+	}
+	rgba := imageToRGBA(decoded)
+	cleanPNG, err := encodeOpaqueBestPNG(rgba)
+	if err != nil {
+		return nil, 0, fmt.Errorf("重编码图片失败: %w", err)
+	}
+	policy := ScreenshotPolicy{AutoRedact: true, RedactPhones: true}
+	rects, missingGeometry, err := redactionRectsForImageWithProvider(cleanPNG, provider, policy, matcher)
+	if err != nil {
+		return nil, 0, err
+	}
+	if missingGeometry {
+		return nil, 0, errors.New("OCR 未返回可打码坐标位置，已按 Fail-Closed 策略拦截")
+	}
+	return applyRedactionRectsToPNG(cleanPNG, rects)
+}
+
+func imageToRGBA(src image.Image) *image.RGBA {
+	if rgba, ok := src.(*image.RGBA); ok {
+		out := image.NewRGBA(rgba.Bounds())
+		copy(out.Pix, rgba.Pix)
+		return out
+	}
+	b := src.Bounds()
+	out := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	for y := 0; y < b.Dy(); y++ {
+		for x := 0; x < b.Dx(); x++ {
+			out.Set(x, y, src.At(b.Min.X+x, b.Min.Y+y))
+		}
+	}
+	return out
+}
+
+func redactionRectsForImageWithProvider(data []byte, provider OCRProvider, policy ScreenshotPolicy, extraMatcher SensitiveMatcherFunc) ([]image.Rectangle, bool, error) {
 	if provider == nil {
 		return nil, false, errors.New("OCR 服务不可用")
 	}
@@ -895,7 +1008,7 @@ func (s *Service) redactionRectsForPNG(data []byte, policy ScreenshotPolicy) ([]
 	if !result.OK {
 		return nil, false, errors.New(firstNonEmpty(result.Error, "OCR 识别失败"))
 	}
-	rects, missingGeometry := redactionRects(result, policy)
+	rects, missingGeometry := redactionRectsWithMatcher(result, policy, extraMatcher)
 	return rects, missingGeometry, nil
 }
 
@@ -918,11 +1031,15 @@ func applyRedactionRectsToPNG(data []byte, rects []image.Rectangle) ([]byte, int
 }
 
 func redactionRects(result ocr.Result, policy ScreenshotPolicy) ([]image.Rectangle, bool) {
+	return redactionRectsWithMatcher(result, policy, nil)
+}
+
+func redactionRectsWithMatcher(result ocr.Result, policy ScreenshotPolicy, extraMatcher SensitiveMatcherFunc) ([]image.Rectangle, bool) {
 	rects := []image.Rectangle{}
 	missingGeometry := false
 	lines := make([]redactionOCRLine, 0, len(result.Lines))
 	for _, line := range result.Lines {
-		matches := redactionMatches(line.Text, policy)
+		matches := redactionMatchesWithMatcher(line.Text, policy, extraMatcher)
 		lineText := strings.TrimSpace(line.Text)
 		rect := ocrRectToImageRect(line.Rect)
 		if lineText != "" && !rect.Empty() {
@@ -940,7 +1057,7 @@ func redactionRects(result ocr.Result, policy ScreenshotPolicy) ([]image.Rectang
 		}
 	}
 	rects = appendCrossLineKeywordRects(rects, lines, policy.RedactKeywords)
-	if len(result.Lines) == 0 && lineNeedsRedaction(result.Text, policy) {
+	if len(result.Lines) == 0 && len(redactionMatchesWithMatcher(result.Text, policy, extraMatcher)) > 0 {
 		missingGeometry = true
 	}
 	return rects, missingGeometry
@@ -972,6 +1089,10 @@ type lineMatchRange struct {
 }
 
 func redactionMatches(text string, policy ScreenshotPolicy) []textMatchRange {
+	return redactionMatchesWithMatcher(text, policy, nil)
+}
+
+func redactionMatchesWithMatcher(text string, policy ScreenshotPolicy, extraMatcher SensitiveMatcherFunc) []textMatchRange {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil
@@ -982,6 +1103,18 @@ func redactionMatches(text string, policy ScreenshotPolicy) []textMatchRange {
 	}
 	for _, keyword := range policy.RedactKeywords {
 		matches = append(matches, keywordMatchRanges(text, keyword)...)
+	}
+	if extraMatcher != nil {
+		for _, sp := range extraMatcher(text) {
+			if sp.Start < 0 || sp.End <= sp.Start || sp.End > len(text) {
+				continue
+			}
+			runeStart := len([]rune(text[:sp.Start]))
+			runeEnd := runeStart + len([]rune(text[sp.Start:sp.End]))
+			if runeEnd > runeStart {
+				matches = append(matches, textMatchRange{start: runeStart, end: runeEnd})
+			}
+		}
 	}
 	return mergeTextMatchRanges(matches)
 }

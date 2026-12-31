@@ -2,6 +2,7 @@ package workdocs
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -11,8 +12,10 @@ import (
 )
 
 var (
-	reToken       = regexp.MustCompile(`⟪([A-Z]+)_(\d{3,})(?:_(\d{2,}))?⟫`)
-	rePhoneCN     = regexp.MustCompile(`(?:^|[^0-9])(1[3-9]\d{9})(?:$|[^0-9])`)
+	reToken         = regexp.MustCompile(`⟪([A-Z]+)_(\d{3,})(?:_(\d{2,}))?⟫`)
+	reAnyToken      = regexp.MustCompile(`⟪([^⟪⟫\r\n]{1,48})⟫`)
+	reTolerantToken = regexp.MustCompile(`⟪([^⟪⟫\r\n]{1,48})⟫|<<([^<>\r\n]{1,48})>>|【([^【】\r\n]{1,48})】`)
+	rePhoneCN       = regexp.MustCompile(`(?:^|[^0-9])(1[3-9]\d{9})(?:$|[^0-9])`)
 	reIDCardCN    = regexp.MustCompile(`(?:^|[^0-9A-Za-z])([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx])(?:$|[^0-9A-Za-z])`)
 	reEmail       = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	reIPv4        = regexp.MustCompile(`(?:^|[^0-9.])((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})(?:$|[^0-9.])`)
@@ -118,11 +121,56 @@ func CategoryForTokenPrefix(prefix string) (RedactionCategory, bool) {
 }
 
 func tokenMatchesCategory(token string, cat RedactionCategory) bool {
+	if IsSemanticToken(token) {
+		return true
+	}
 	prefix, _, _, ok := ParseTokenParts(token)
 	if !ok {
 		return false
 	}
 	return prefix == CategoryTokenPrefix(cat)
+}
+
+// FormatSemanticToken normalizes a user-supplied semantic alias (e.g. "集团总部", "子公司A",
+// "⟪人员_P01⟫") into a canonical delimited token ("⟪集团总部⟫"). Returns "" when empty/invalid.
+func FormatSemanticToken(alias string) string {
+	s := strings.TrimSpace(alias)
+	for _, pair := range [][2]string{{"⟪", "⟫"}, {"<<", ">>"}, {"【", "】"}, {"[", "]"}} {
+		if strings.HasPrefix(s, pair[0]) && strings.HasSuffix(s, pair[1]) {
+			s = strings.TrimSpace(s[len(pair[0]) : len(s)-len(pair[1])])
+		}
+	}
+	s = strings.NewReplacer("\r", "", "\n", "", "\t", " ", "⟪", "", "⟫", "").Replace(s)
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) > 48 {
+		s = string(runes[:48])
+	}
+	return "⟪" + s + "⟫"
+}
+
+// IsSemanticToken reports whether token is a valid delimited semantic alias (e.g. ⟪集团总部⟫)
+// distinct from standard auto-numbered coded tokens (e.g. ⟪ORG_001⟫).
+func IsSemanticToken(token string) bool {
+	if !strings.HasPrefix(token, "⟪") || !strings.HasSuffix(token, "⟫") {
+		return false
+	}
+	if reToken.MatchString(token) {
+		return false
+	}
+	inner := strings.TrimSpace(token[len("⟪") : len(token)-len("⟫")])
+	return inner != "" && !strings.ContainsAny(inner, "\r\n⟪⟫")
+}
+
+// TokenInnerLabel strips the outer ⟪⟫ delimiters for concise UI display.
+func TokenInnerLabel(token string) string {
+	if strings.HasPrefix(token, "⟪") && strings.HasSuffix(token, "⟫") {
+		return token[len("⟪") : len(token)-len("⟫")]
+	}
+	return token
 }
 
 func nextTokenForEntries(entries []RedactionEntry, cat RedactionCategory) string {
@@ -710,7 +758,10 @@ func (r *Redactor) redactText(input string, allowExtra bool, isPath bool) Redact
 }
 
 func (r *Redactor) RehydrateText(input string) RehydrateResult {
-	if input == "" || !strings.Contains(input, "⟪") {
+	if input == "" {
+		return RehydrateResult{RestoredText: input}
+	}
+	if !strings.Contains(input, "⟪") && !strings.Contains(input, "<<") && !strings.Contains(input, "【") {
 		return RehydrateResult{RestoredText: input}
 	}
 	r.mu.RLock()
@@ -722,14 +773,26 @@ func (r *Redactor) RehydrateText(input string) RehydrateResult {
 
 	restoredCount := 0
 	blockedSecrets := 0
-	replaced := reToken.ReplaceAllStringFunc(input, func(tok string) string {
-		entry, ok := byToken[tok]
+	replaced := reTolerantToken.ReplaceAllStringFunc(input, func(match string) string {
+		inner := ""
+		switch {
+		case strings.HasPrefix(match, "⟪") && strings.HasSuffix(match, "⟫"):
+			inner = match[len("⟪") : len(match)-len("⟫")]
+		case strings.HasPrefix(match, "<<") && strings.HasSuffix(match, ">>"):
+			inner = match[2 : len(match)-2]
+		case strings.HasPrefix(match, "【") && strings.HasSuffix(match, "】"):
+			inner = match[len("【") : len(match)-len("】")]
+		default:
+			return match
+		}
+		canonical := "⟪" + strings.TrimSpace(inner) + "⟫"
+		entry, ok := byToken[canonical]
 		if !ok {
-			return tok
+			return match
 		}
 		if !entry.Rehydratable || entry.Category == CatSecret {
 			blockedSecrets++
-			return tok
+			return match
 		}
 		restoredCount++
 		return entry.Plaintext
@@ -740,6 +803,58 @@ func (r *Redactor) RehydrateText(input string) RehydrateResult {
 		RestoredCount:  restoredCount,
 		BlockedSecrets: blockedSecrets,
 	}
+}
+
+// ClearRuntimeTokens clears session/runtime auto-assigned tokens from memory while keeping
+// the curated dictionary intact.
+func (r *Redactor) ClearRuntimeTokens() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, ep := range r.modelByPlain {
+		if existing, ok := r.byToken[ep.Token]; ok && existing.Plaintext == ep.Plaintext {
+			if _, inDict := r.byPlain[ep.Plaintext]; !inDict {
+				delete(r.byToken, ep.Token)
+			}
+		}
+	}
+	r.modelByPlain = make(map[string]RedactionEntry)
+}
+
+// RedactFilename redacts sensitive terms in a file basename while preserving its extension
+// and sanitizing filesystem-illegal characters across Windows and macOS.
+func (r *Redactor) RedactFilename(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return name
+	}
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	redactedStem := r.redactText(stem, false, true).RedactedText
+	sanitized := sanitizeFilenameSegment(redactedStem)
+	if sanitized == "" {
+		sanitized = "document"
+	}
+	return sanitized + ext
+}
+
+func sanitizeFilenameSegment(s string) string {
+	repl := strings.NewReplacer(
+		"/", "_", "\\", "_", ":", "_", "*", "_", "?", "_",
+		"\"", "_", "<", "⟪", ">", "⟫", "|", "_", "\r", "", "\n", "",
+	)
+	out := strings.TrimSpace(repl.Replace(s))
+	out = strings.Trim(out, ".")
+	return out
+}
+
+// FindSensitiveSpans detects all sensitive spans in input using the unified redactor
+// (company dictionary + personal dictionary + built-in rules + local ONNX NER).
+func (r *Redactor) FindSensitiveSpans(input string) []RedactionSpan {
+	if strings.TrimSpace(input) == "" {
+		return nil
+	}
+	res := r.RedactText(input)
+	return res.Spans
 }
 
 func (r *Redactor) RedactRelPath(relPath string) string {

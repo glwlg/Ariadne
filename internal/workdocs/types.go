@@ -110,6 +110,7 @@ type RedactionEntry struct {
 	Plaintext    string            `json:"plaintext"`
 	Category     RedactionCategory `json:"category"`
 	Token        string            `json:"token"`
+	Source       string            `json:"source,omitempty"` // "company" | "personal" (empty treated as "personal")
 	GroupKey     string            `json:"groupKey,omitempty"`
 	IsGroupAlias bool              `json:"isGroupAlias,omitempty"`
 	Rehydratable bool              `json:"rehydratable"`

@@ -22,6 +22,7 @@ func (c *controller) openAddDictModal(prefill string, cat wd.RedactionCategory) 
 
 	c.editingDictID = ""
 	c.addDictPlain = strings.TrimSpace(prefill)
+	c.addDictAlias = ""
 	c.addDictCat = cat
 	c.addDictRehyd = cat != wd.CatSecret
 	c.addDictGroupBase = ""
@@ -38,6 +39,10 @@ func (c *controller) openEditDictModal(e wd.RedactionEntry) {
 
 	c.editingDictID = e.ID
 	c.addDictPlain = e.Plaintext
+	c.addDictAlias = ""
+	if wd.IsSemanticToken(e.Token) {
+		c.addDictAlias = wd.TokenInnerLabel(e.Token)
+	}
 	c.addDictCat = e.Category
 	if c.addDictCat == "" {
 		c.addDictCat = wd.CatTerm
@@ -67,14 +72,29 @@ func (c *controller) submitDictModal() {
 		return
 	}
 	if c.editingDictID != "" {
-		entry, err := c.deps.Service.UpdateRedactionEntry(c.editingDictID, c.addDictPlain, c.addDictCat, c.addDictRehyd)
+		entry, err := c.deps.Service.UpdateRedactionEntryWithAlias(c.editingDictID, c.addDictPlain, c.addDictCat, c.addDictAlias, c.addDictRehyd, true)
 		if err != nil {
 			c.showToast(err.Error())
 			return
 		}
 		c.addDictPlain = ""
+		c.addDictAlias = ""
 		c.closeDictModal()
 		c.showToast("已更新词条 " + entry.Token)
+		return
+	}
+
+	// Single-item semantic alias entry path
+	if strings.TrimSpace(c.addDictAlias) != "" && !strings.ContainsAny(c.addDictPlain, "\r\n|｜;；") {
+		entry, err := c.deps.Service.AddRedactionEntryWithOptions(c.addDictPlain, c.addDictCat, c.addDictAlias, "personal", c.addDictRehyd)
+		if err != nil {
+			c.showToast(err.Error())
+			return
+		}
+		c.addDictPlain = ""
+		c.addDictAlias = ""
+		c.closeDictModal()
+		c.showToast("已添加语义脱敏词 → " + entry.Token)
 		return
 	}
 
@@ -368,6 +388,20 @@ func (c *controller) renderDictEntryModal(ctx *ui.Context) {
 								})
 							}
 						})
+				}
+
+				// Semantic delimited alias input (e.g. "集团总部" -> "⟪集团总部⟫", optional)
+				if c.addDictCat != wd.CatSecret && (isEdit || totalItems <= 1) {
+					ui.Column(ctx).Gap(5).AlignSelf(ui.Stretch).Children(func() {
+						ui.Text(ctx, "语义代号（选填，留空则自动编号 ⟪ORG_001⟫）").FontSize(12).FontWeight(600).TextColor(pal.inkPrimary)
+						aliasInp := field.Input(ctx.Key("dict-modal-alias-inp"), &c.addDictAlias, field.InputProps{
+							Size:        theme.Middle,
+							Placeholder: "例如 集团总部、子公司A、人员_P01（自动包裹为 ⟪...⟫）",
+						}).AlignSelf(ui.Stretch)
+						if aliasInp.Changed() {
+							c.invalidate()
+						}
+					})
 				}
 
 				// Rehydration policy row

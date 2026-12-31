@@ -1,4 +1,4 @@
-name: Release 方寸工作文档 (Windows & macOS)
+name: Release 方寸安全工作台 (Windows & macOS)
 
 on:
   push:
@@ -74,6 +74,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
       - name: Verify Windows tests & vet
         shell: bash
         run: |
@@ -168,35 +171,37 @@ jobs:
           VER: ${{ needs.resolve-meta.outputs.version }}
         run: |
           cat > release-notes.md <<EOF
-          ## 方寸工作文档 v${VER}（独立桌面版 · Windows & macOS）
+          ## 方寸安全工作台 v${VER}（独立桌面版 · Windows & macOS）
 
-          本地优先的工作文档管理、双向自动脱敏与主流 AI Agent MCP/Skill 接入工作台。数据独立存放在用户目录（Windows: \`%APPDATA%\\FancunWorkDocs\`，macOS: \`~/Library/Application Support/FancunWorkDocs\`），与主程序 Fancun 互不干扰。
+          本地优先的企业级办公 AI 安全工作台（工作文档 + 全局文字安全粘贴/还原 + 自动打码截图 + 零驱动安全镜像 + MCP 零配置接入）。数据独立存放在用户目录（Windows: \`%APPDATA%\\FancunWorkDocs\`，macOS: \`~/Library/Application Support/FancunWorkDocs\`），与主程序 Fancun 互不干扰。
 
           ### 下载说明
-          - **Windows 安装版**：\`FancunWorkDocsSetup-${VER}-windows-x64.exe\`（纯用户目录安装，无需管理员权限，自动创建开始菜单与卸载入口）
+          - **Windows 安装版**：\`FancunWorkDocsSetup-${VER}-windows-x64.exe\`（全新 Win11 暖纸安装向导，纯用户目录免管理员安装，内置原生打码截图宿主）
           - **Windows 绿色便携版**：\`FancunWorkDocs-${VER}-windows-x64-portable.zip\`（解压即可运行 \`app/fancunworkdocs.exe\`）
-          - **macOS 通用安装包（Apple Silicon + Intel）**：\`FancunWorkDocs-${VER}-macos-universal.dmg\`（或 \`.zip\`）
+          - **macOS 通用安装包（Apple Silicon + Intel）**：\`FancunWorkDocs-${VER}-macos-universal.dmg\`（或 \`.zip\`，内置原生交互式打码截图）
 
           ### 主要特性
-          - 支持 Word / Excel / PPT / PDF / Markdown / HTML / Draw.io / Mermaid / Excalidraw / XMind / 3D / 音视频一站式预览与全文检索
-          - 全局脱敏词典 + 内置凭证规则 + **Windows & macOS 本地 ONNX AI 智能脱敏**，支持无损导出脱敏副本与 MCP 覆盖回写自动还原
-          - 内置 **国际（Claude Code / Codex / Cursor / Windsurf / Antigravity）与国内（WorkBuddy / 千问办公 / Trae / Qwen Code / Qoder / CodeBuddy / Kimi Code）** Agent 一键自动安装 MCP + Skill
+          - **统一脱敏引擎 & 语义定界符**：支持可读语义代号（如 \`⟪集团总部⟫\`、\`⟪子公司A⟫\`、\`⟪人员_P01⟫\`），Office 全量隐形数据洗白（\`docProps\` / 批注作者 / 修订删除 \`<w:delText>\` / Sheet 名 / 透视表缓存 / 内嵌对象递归拦截）+ ZIP 全条目二次回扫 Fail-Closed 自检
+          - **本地加密映射库 + 合规自证日志**：Windows DPAPI / macOS Keychain + AES-256-GCM 透明加密本地映射；零明文合规自证流水支持导出 CSV/JSON 报表
+          - **零切换交互闭环**：资源管理器右键「脱敏并复制文件」、桌面悬浮投递角、全局 \`Ctrl+Shift+V\` 安全粘贴 / \`Ctrl+Shift+R\` 一键还原（可自定义）、统一敏感词自动打码截图 + 公司自建 OCR 配置包导入导出
+          - **零驱动安全镜像目录 + \`00_AI输出还原区/\`**：纯用户态增量同步、非文本/扫描件自动拦截记入 \`_跳过清单.txt\`，AI 输出丢入还原区自动吐出正式交付版
+          - **14 款国际与国内主流 AI Agent 一键接入**：内置 Claude Code / Claude Desktop / Codex / Cursor / Windsurf / Antigravity / WorkBuddy / 千问办公 / Trae / Qwen Code / Qoder / CodeBuddy / Cherry Studio / Kimi Code
 
           ### 首次运行提示（未签名构建）
-          - **macOS**：将 \`方寸工作文档.app\` 拖入「应用程序」后，若提示无法验证开发者，在终端执行一次：
+          - **macOS**：将 \`方寸安全工作台.app\` 拖入「应用程序」后，若提示无法验证开发者，在终端执行一次：
             \`\`\`bash
-            xattr -cr /Applications/方寸工作文档.app
+            xattr -cr /Applications/方寸安全工作台.app
             \`\`\`
           - **Windows**：若 SmartScreen 弹窗，点击「更多信息」→「仍要运行」。
           EOF
 
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" release-files/* --repo "$GH_REPO" --clobber
-            gh release edit "$TAG" --repo "$GH_REPO" --title "方寸工作文档 v${VER}" --notes-file release-notes.md
+            gh release edit "$TAG" --repo "$GH_REPO" --title "方寸安全工作台 v${VER}" --notes-file release-notes.md
           else
             gh release create "$TAG" release-files/* \
               --repo "$GH_REPO" \
               --target "${GITHUB_SHA}" \
-              --title "方寸工作文档 v${VER}" \
+              --title "方寸安全工作台 v${VER}" \
               --notes-file release-notes.md
           fi

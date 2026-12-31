@@ -24,6 +24,12 @@ const (
 
 func settingsTabTitle(tab string) string {
 	switch tab {
+	case settingsTabSafeDesk:
+		return "脱敏入口与截图"
+	case settingsTabMirror:
+		return "安全镜像与还原"
+	case settingsTabCompliance:
+		return "合规自证日志"
 	case settingsTabPolicy:
 		return "网络与安全"
 	case settingsTabDict:
@@ -85,6 +91,12 @@ func (c *controller) renderSettingsPage(ctx *ui.Context) {
 
 		ui.Column(ctx).Fill().Grow(1).MinWidth(0).MinHeight(0).Children(func() {
 			switch c.settingsTab {
+			case settingsTabSafeDesk:
+				c.renderSettingsSafeDeskTab(ctx)
+			case settingsTabMirror:
+				c.renderSettingsMirrorTab(ctx)
+			case settingsTabCompliance:
+				c.renderSettingsComplianceTab(ctx)
 			case settingsTabPolicy:
 				c.renderMCPPolicyTab(ctx, st, cfg, stats)
 			case settingsTabDict:
@@ -232,13 +244,14 @@ func (c *controller) renderSettingsSidebar(
 						})
 					}
 
-					navGroup("AI 与 MCP", func() {
-						navItem(settingsTabConnect, "Agent 接入", lucide.Plug(), "", false)
-						deniedBadge := ""
-						if deniedDirs > 0 {
-							deniedBadge = fmt.Sprintf("%d", deniedDirs)
+					navGroup("安全工作台", func() {
+						navItem(settingsTabSafeDesk, "脱敏入口与截图", lucide.ShieldCheck(), "", false)
+						mirrorSt := c.deps.Service.SafeMirrorStatus()
+						mBadge := ""
+						if mirrorSt.Running {
+							mBadge = "ON"
 						}
-						navItem(settingsTabPolicy, "网络与安全", lucide.SlidersHorizontal(), deniedBadge, false)
+						navItem(settingsTabMirror, "安全镜像与还原", lucide.FolderSync(), mBadge, mirrorSt.Running)
 					})
 
 					navGroup("隐私与脱敏", func() {
@@ -254,8 +267,23 @@ func (c *controller) renderSettingsSidebar(
 						navItem(settingsTabRulesAI, "识别与本地 AI", lucide.Sparkles(), aiBadge, localAIActive)
 					})
 
+					navGroup("AI 与 MCP", func() {
+						navItem(settingsTabConnect, "Agent 接入", lucide.Plug(), "", false)
+						deniedBadge := ""
+						if deniedDirs > 0 {
+							deniedBadge = fmt.Sprintf("%d", deniedDirs)
+						}
+						navItem(settingsTabPolicy, "网络与安全", lucide.SlidersHorizontal(), deniedBadge, false)
+					})
+
 					navGroup("洞察与审计", func() {
 						navItem(settingsTabStats, "统计概览", lucide.BarChart3(), "", false)
+						cmpSum := c.deps.Service.ComplianceSummary()
+						cmpBadge := ""
+						if cmpSum.TotalEvents > 0 {
+							cmpBadge = fmt.Sprintf("%d", cmpSum.TotalEvents)
+						}
+						navItem(settingsTabCompliance, "合规自证日志", lucide.FileCheck2(), cmpBadge, false)
 						auditBadge := ""
 						if auditCount > 0 {
 							auditBadge = fmt.Sprintf("%d", auditCount)

@@ -152,101 +152,11 @@ func pruneRedactedOfficeCache(dir string, maxKeep int) {
 	}
 }
 
-// WriteRedactedOOXML creates a lossless redacted .docx / .pptx / .xlsx / .xlsm
-// copy at dstPath by patching only text run inner bytes across XML paragraphs
-// while re-packing every entry with clean, Excel-compatible PKZIP 2.0 headers
-// (no stale ZIP64/extra fields or mismatched data descriptors) and committing
-// atomically via a verified temp file so a partial/corrupt file can never appear.
+// WriteRedactedOOXML creates a lossless, metadata-scrubbed, post-audit-verified redacted
+// .docx / .pptx / .xlsx / .xlsm copy at dstPath without modifying the original file.
 func (s *Service) WriteRedactedOOXML(srcPath, dstPath string) (int, error) {
-	zr, closer, err := openZipSharedRead(srcPath)
-	if err != nil {
-		return 0, fmt.Errorf("打开 Office 文件失败: %w", err)
-	}
-	defer closer.Close()
-
-	dstDir := filepath.Dir(dstPath)
-	if err := os.MkdirAll(dstDir, 0o755); err != nil {
-		return 0, err
-	}
-	tmpFile, err := os.CreateTemp(dstDir, ".fancun-export-*.tmp")
-	if err != nil {
-		return 0, err
-	}
-	tmpPath := tmpFile.Name()
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tmpFile.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	zw := zip.NewWriter(tmpFile)
-
-	ext := strings.ToLower(filepath.Ext(srcPath))
-	totalHits := 0
-	cellCache := make(map[string]RedactResult, 256)
-	seen := make(map[string]struct{}, len(zr.File))
-
-	for _, f := range zr.File {
-		cleanName := normalizeOOXMLZipName(f.Name)
-		if cleanName == "" || f.FileInfo().IsDir() || strings.HasSuffix(cleanName, "/") {
-			continue
-		}
-		if _, dup := seen[cleanName]; dup {
-			continue
-		}
-		seen[cleanName] = struct{}{}
-
-		rc, err := f.Open()
-		if err != nil {
-			_ = zw.Close()
-			return 0, err
-		}
-		raw, err := io.ReadAll(rc)
-		_ = rc.Close()
-		if err != nil {
-			_ = zw.Close()
-			return 0, err
-		}
-
-		payload := raw
-		containerTag, textTag, shouldRedact := ooxmlTargetTags(ext, cleanName)
-		if shouldRedact {
-			patched, hits := s.redactXMLContainersCached(raw, containerTag, textTag, cellCache)
-			if hits > 0 {
-				if err := validateXMLBytes(patched); err != nil {
-					_ = zw.Close()
-					return 0, fmt.Errorf("脱敏后 XML 校验失败 (%s): %w", cleanName, err)
-				}
-				payload = patched
-				totalHits += hits
-			}
-		}
-
-		if err := writeCleanZipEntry(zw, cleanName, payload, f.Modified); err != nil {
-			_ = zw.Close()
-			return 0, err
-		}
-	}
-
-	if err := zw.Close(); err != nil {
-		return 0, err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return 0, err
-	}
-	// Self-verify the written ZIP archive before exposing it at dstPath.
-	if vr, err := zip.OpenReader(tmpPath); err != nil {
-		return 0, fmt.Errorf("导出归档自检失败: %w", err)
-	} else {
-		_ = vr.Close()
-	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
-		return 0, err
-	}
-	committed = true
-	return totalHits, nil
+	rep, err := s.WriteRedactedOOXMLWithAudit(srcPath, dstPath)
+	return rep.HitTotal, err
 }
 
 func normalizeOOXMLZipName(name string) string {

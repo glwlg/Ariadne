@@ -16,7 +16,7 @@ import (
 )
 
 func (c *controller) isPreviewOccluded() bool {
-	return c.wsMenuOpen || c.anyTopMenuOpen() || c.overflowOpen || c.addDictOpen || c.entitiesPopoverOpen || c.tabMenuOpen || c.moveModalOpen || c.shareModalOpen || c.modelScanModalOpen
+	return c.wsMenuOpen || c.anyTopMenuOpen() || c.overflowOpen || c.addDictOpen || c.entitiesPopoverOpen || c.tabMenuOpen || c.moveModalOpen || c.shareModalOpen || c.modelScanModalOpen || c.sniffModalOpen
 }
 
 func (c *controller) clearInlineListBars() {

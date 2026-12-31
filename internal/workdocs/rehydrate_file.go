@@ -15,8 +15,8 @@ import (
 
 var (
 	utf8TokenPrefixBytes = []byte("⟪")
-	reEncodedXMLToken    = regexp.MustCompile(`(?:⟪|&#10218;|&#[xX]27[eE][aA];|%[eE]2%9[fF]%[aA][aA])([A-Z][A-Z0-9_]{1,31})(?:⟫|&#10219;|&#[xX]27[eE][bB];|%[eE]2%9[fF]%[aA][bB])`)
-	reEncodedJSONToken   = regexp.MustCompile(`(?:⟪|\\u27[eE][aA])([A-Z][A-Z0-9_]{1,31})(?:⟫|\\u27[eE][bB])`)
+	reEncodedXMLToken    = regexp.MustCompile(`(?:⟪|&#10218;|&#[xX]27[eE][aA];|%[eE]2%9[fF]%[aA][aA]|&lt;&lt;|【)([^⟪⟫<>&\r\n【】]{1,48})(?:⟫|&#10219;|&#[xX]27[eE][bB];|%[eE]2%9[fF]%[aA][bB]|&gt;&gt;|】)`)
+	reEncodedJSONToken   = regexp.MustCompile(`(?:⟪|\\u27[eE][aA]|<<|【)([^⟪⟫<>"\\\r\n【】]{1,48})(?:⟫|\\u27[eE][bB]|>>|】)`)
 )
 
 func mayContainTokenBytes(data []byte) bool {
@@ -27,13 +27,17 @@ func mayContainTokenBytes(data []byte) bool {
 		bytes.Contains(data, []byte("&#X27EA;")) ||
 		bytes.Contains(data, []byte("&#X27ea;")) ||
 		bytes.Contains(data, []byte("%E2%9F%AA")) ||
-		bytes.Contains(data, []byte("%e2%9f%aa"))
+		bytes.Contains(data, []byte("%e2%9f%aa")) ||
+		bytes.Contains(data, []byte("&lt;&lt;")) ||
+		bytes.Contains(data, []byte("【"))
 }
 
 func mayContainJSONTokenBytes(data []byte) bool {
 	return bytes.Contains(data, utf8TokenPrefixBytes) ||
 		bytes.Contains(data, []byte(`\u27ea`)) ||
-		bytes.Contains(data, []byte(`\u27EA`))
+		bytes.Contains(data, []byte(`\u27EA`)) ||
+		bytes.Contains(data, []byte("<<")) ||
+		bytes.Contains(data, []byte("【"))
 }
 
 // RehydrateBinaryPayload restores reversible deterministic tokens (`⟪ORG_001⟫`, `⟪IP_004⟫`, etc.)
@@ -55,7 +59,7 @@ func (s *Service) RehydrateBinaryPayload(targetPath string, rawPayload []byte) (
 	case ".xmind":
 		return s.rehydrateXMindBytes(rawPayload)
 	default:
-		if isUTF8TextExtension(ext) && utf8.Valid(rawPayload) && bytes.Contains(rawPayload, utf8TokenPrefixBytes) {
+		if isUTF8TextExtension(ext) && utf8.Valid(rawPayload) && mayContainJSONTokenBytes(rawPayload) {
 			res := s.RehydrateText(string(rawPayload))
 			return []byte(res.RestoredText), res.RestoredCount, res.BlockedSecrets, nil
 		}
@@ -268,17 +272,27 @@ func (s *Service) rehydrateXMLContainers(data []byte, containerTag, textTag stri
 			runs[idx].fullEnd = joined.Len()
 		}
 		fullStr := joined.String()
-		if !strings.Contains(fullStr, "⟪") {
+		if !strings.Contains(fullStr, "⟪") && !strings.Contains(fullStr, "<<") && !strings.Contains(fullStr, "【") {
 			continue
 		}
 
-		locs := reToken.FindAllStringIndex(fullStr, -1)
+		locs := reTolerantToken.FindAllStringSubmatchIndex(fullStr, -1)
 		if len(locs) == 0 {
 			continue
 		}
 		var spans []RedactionSpan
 		for _, loc := range locs {
-			tok := fullStr[loc[0]:loc[1]]
+			inner := ""
+			for g := 2; g+1 < len(loc); g += 2 {
+				if loc[g] >= 0 && loc[g+1] >= loc[g] {
+					inner = strings.TrimSpace(fullStr[loc[g]:loc[g+1]])
+					break
+				}
+			}
+			if inner == "" {
+				continue
+			}
+			tok := "⟪" + inner + "⟫"
 			entry, ok := s.redactor.LookupToken(tok)
 			if !ok {
 				continue

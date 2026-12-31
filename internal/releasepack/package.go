@@ -103,7 +103,17 @@ func Build(options Options) (Result, error) {
 		return Result{}, err
 	}
 	files = append(files, runtimeFiles...)
-	if !options.Standalone {
+	if options.Standalone {
+		// Bundle native Windows screenshot redaction host into standalone 方寸安全工作台 when present beside exe.
+		nativeCaptureDir := filepath.Join(filepath.Dir(options.ExePath), "native-capture")
+		if info, statErr := os.Stat(filepath.Join(nativeCaptureDir, "Fancun.CaptureHost.exe")); statErr == nil && !info.IsDir() {
+			if nativeCaptureFiles, err := copyRequiredDirectory(nativeCaptureDir, filepath.Join(appDir, "native-capture"), packageDir, "Fancun.CaptureHost.exe"); err != nil {
+				return Result{}, err
+			} else {
+				files = append(files, nativeCaptureFiles...)
+			}
+		}
+	} else {
 		nativeCaptureFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "native-capture"), filepath.Join(appDir, "native-capture"), packageDir, "Fancun.CaptureHost.exe")
 		if err != nil {
 			return Result{}, err

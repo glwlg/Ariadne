@@ -35,33 +35,43 @@ type Service struct {
 	dictEntries  []RedactionEntry
 	dirPolicies  []DirPolicy
 	excludedDirs []ExcludedDir
-	rules         BuiltInRulesConfig
-	mcpConfig     MCPConfig
-	localModelCfg LocalModelConfig
-	uiState       UIState
-	snapshots     []OverwriteSnapshot
-	audits        []AuditEntry
+	rules          BuiltInRulesConfig
+	mcpConfig      MCPConfig
+	localModelCfg  LocalModelConfig
+	safeDeskCfg    SafeDeskConfig
+	uiState        UIState
+	snapshots      []OverwriteSnapshot
+	audits         []AuditEntry
+	complianceLogs []ComplianceLogEntry
 
-	indexing     bool
-	lastIndexAt  time.Time
-	redactor     *Redactor
-	localModel   *localModelManager
-	mcpServer    *http.Server
-	mcpRunning   bool
-	mcpLastErr   string
-	listenersMu  sync.Mutex
-	listeners    map[int]func()
-	nextListenID int
-	rev          atomic.Uint64
+	cipher              *mappingCipher
+	indexing            bool
+	lastIndexAt         time.Time
+	redactor            *Redactor
+	localModel          *localModelManager
+	mcpServer           *http.Server
+	mcpRunning          bool
+	mcpLastErr          string
+	listenersMu         sync.Mutex
+	listeners           map[int]func()
+	nextListenID        int
+	rev                 atomic.Uint64
 
-	watchMu      sync.Mutex
-	watchers     map[string]*workspaceWatcher
-	watchPending map[string]*watchDebounce
+	watchMu             sync.Mutex
+	watchers            map[string]*workspaceWatcher
+	watchPending        map[string]*watchDebounce
 	closed              bool
 	createdDirs         map[string]map[string]struct{}
 	pendingShareFocusID string
 	agentEnvOverride    *agentHostEnv
 	astrorderDetector   func() bool
+	imageRedactor       ImageRedactorFunc
+	onSafeDeskCfgChange func(SafeDeskConfig)
+	mirrorMu            sync.Mutex
+	mirrorRunning       bool
+	mirrorStatus        SafeMirrorStatus
+	mirrorStopCh        chan struct{}
+	onMirrorNotify      func(title, body string)
 }
 
 type watchDebounce struct {
@@ -82,19 +92,22 @@ func NewServiceWithDir(storageDir string, ocr OCRProvider) *Service {
 	snapDir := filepath.Join(storageDir, "workdocs-snapshots")
 	_ = os.MkdirAll(snapDir, 0o755)
 
+	cipher, _ := newMappingCipher(storageDir)
 	s := &Service{
-		storageDir:  storageDir,
-		dbPath:      filepath.Join(storageDir, "fancun.sqlite"),
-		snapshotDir: snapDir,
-		ocr:         ocr,
-		docs:        make(map[string]Document),
+		storageDir:    storageDir,
+		dbPath:        filepath.Join(storageDir, "fancun.sqlite"),
+		snapshotDir:   snapDir,
+		ocr:           ocr,
+		cipher:        cipher,
+		docs:          make(map[string]Document),
 		rules:         DefaultBuiltInRules(),
 		mcpConfig:     DefaultMCPConfig(),
 		localModelCfg: DefaultLocalModelConfig(),
+		safeDeskCfg:   DefaultSafeDeskConfig(),
 		listeners:     make(map[int]func()),
-		watchers:     make(map[string]*workspaceWatcher),
-		watchPending: make(map[string]*watchDebounce),
-		createdDirs:  make(map[string]map[string]struct{}),
+		watchers:      make(map[string]*workspaceWatcher),
+		watchPending:  make(map[string]*watchDebounce),
+		createdDirs:   make(map[string]map[string]struct{}),
 	}
 	s.redactor = NewRedactor(s.rules, nil, nil)
 	s.redactor.SetOnRuntimeToken(func(entry RedactionEntry) {
@@ -134,6 +147,7 @@ func NewServiceWithDir(storageDir string, ocr OCRProvider) *Service {
 	_ = s.loadAllFromDB()
 	_, _ = s.EnsureAstrorderPluginMaterialized()
 	s.startAllWatchers()
+	s.syncMirrorRuntimeState()
 	return s
 }
 
@@ -174,6 +188,7 @@ func (s *Service) notifyChange() {
 }
 
 func (s *Service) Close() {
+	s.stopMirrorRuntime()
 	s.stopAllWatchers()
 	s.StopMCP()
 	if s.localModel != nil {
@@ -1477,6 +1492,13 @@ func (s *Service) RedactionEntries() []RedactionEntry {
 }
 
 func (s *Service) AddRedactionEntry(plaintext string, cat RedactionCategory, rehydratable bool) (RedactionEntry, error) {
+	return s.AddRedactionEntryWithOptions(plaintext, cat, "", "personal", rehydratable)
+}
+
+// AddRedactionEntryWithOptions adds or updates a curated redaction entry with an optional
+// human-readable semantic delimited alias (e.g. "集团总部" -> "⟪集团总部⟫") and layer source
+// ("company" or "personal").
+func (s *Service) AddRedactionEntryWithOptions(plaintext string, cat RedactionCategory, semanticAlias string, source string, rehydratable bool) (RedactionEntry, error) {
 	plaintext = strings.TrimSpace(plaintext)
 	if plaintext == "" {
 		return RedactionEntry{}, errors.New("敏感词明文不能为空")
@@ -1487,15 +1509,36 @@ func (s *Service) AddRedactionEntry(plaintext string, cat RedactionCategory, reh
 	if cat == CatSecret {
 		rehydratable = false
 	}
-	entry := s.redactor.ensureEntry(plaintext, cat, false, rehydratable)
+	if source != "company" {
+		source = "personal"
+	}
+	desiredToken := FormatSemanticToken(semanticAlias)
+
 	s.mu.Lock()
+	var entry RedactionEntry
 	updated := false
+	tokenTakenByOther := func(tok, excludeID string) bool {
+		if tok == "" {
+			return false
+		}
+		for _, e := range s.dictEntries {
+			if e.Token == tok && e.ID != excludeID {
+				return true
+			}
+		}
+		return false
+	}
 	for i := range s.dictEntries {
 		if s.dictEntries[i].Plaintext == plaintext {
 			s.dictEntries[i].Category = cat
 			s.dictEntries[i].Rehydratable = rehydratable
 			s.dictEntries[i].BuiltIn = false
-			if !tokenMatchesCategory(s.dictEntries[i].Token, cat) {
+			if source == "company" || s.dictEntries[i].Source == "" {
+				s.dictEntries[i].Source = source
+			}
+			if desiredToken != "" && !tokenTakenByOther(desiredToken, s.dictEntries[i].ID) {
+				s.dictEntries[i].Token = desiredToken
+			} else if !tokenMatchesCategory(s.dictEntries[i].Token, cat) {
 				s.dictEntries[i].Token = nextTokenForEntries(s.dictEntries, cat)
 			}
 			entry = enrichRedactionEntry(s.dictEntries[i])
@@ -1505,7 +1548,23 @@ func (s *Service) AddRedactionEntry(plaintext string, cat RedactionCategory, reh
 		}
 	}
 	if !updated {
-		entry = enrichRedactionEntry(entry)
+		id := "red_" + shortHex(string(cat)+":"+plaintext+":"+randomHex(2))
+		tok := ""
+		if desiredToken != "" && !tokenTakenByOther(desiredToken, "") {
+			tok = desiredToken
+		} else {
+			tok = nextTokenForEntries(s.dictEntries, cat)
+		}
+		entry = enrichRedactionEntry(RedactionEntry{
+			ID:           id,
+			Plaintext:    plaintext,
+			Category:     cat,
+			Token:        tok,
+			Source:       source,
+			Rehydratable: rehydratable,
+			BuiltIn:      false,
+			CreatedAt:    time.Now().Unix(),
+		})
 		s.dictEntries = append(s.dictEntries, entry)
 	}
 	entries := append([]RedactionEntry(nil), s.dictEntries...)
@@ -1516,6 +1575,35 @@ func (s *Service) AddRedactionEntry(plaintext string, cat RedactionCategory, reh
 	err := s.persistRedactionEntry(entry)
 	s.notifyChange()
 	return entry, err
+}
+
+func (s *Service) removeCompanyLayerEntries() int {
+	s.mu.Lock()
+	var kept []RedactionEntry
+	var removedIDs []string
+	for _, e := range s.dictEntries {
+		if e.Source == "company" {
+			removedIDs = append(removedIDs, e.ID)
+			continue
+		}
+		kept = append(kept, e)
+	}
+	s.dictEntries = kept
+	entries := append([]RedactionEntry(nil), s.dictEntries...)
+	rules := s.rules
+	s.mu.Unlock()
+
+	if len(removedIDs) > 0 {
+		_ = s.withDB(func(conn *sqlite.Conn) error {
+			for _, id := range removedIDs {
+				_ = sqlitex.Execute(conn, `DELETE FROM wd_redaction_entries WHERE id = ?1;`, &sqlitex.ExecOptions{Args: []any{id}})
+			}
+			return nil
+		})
+		s.redactor.Reload(rules, entries)
+		s.notifyChange()
+	}
+	return len(removedIDs)
 }
 
 // AddRedactionGroup adds one or more related sensitive plaintexts under a shared entity prefix
@@ -1914,6 +2002,12 @@ func (s *Service) AutoSuggestRedactionGroups() []RedactionGroupSuggestion {
 }
 
 func (s *Service) UpdateRedactionEntry(id string, plaintext string, cat RedactionCategory, rehydratable bool) (RedactionEntry, error) {
+	return s.UpdateRedactionEntryWithAlias(id, plaintext, cat, "", rehydratable, false)
+}
+
+// UpdateRedactionEntryWithAlias updates plaintext, category, rehydratability, and optionally
+// sets or clears the entry's semantic delimited alias (when updateAlias is true).
+func (s *Service) UpdateRedactionEntryWithAlias(id string, plaintext string, cat RedactionCategory, semanticAlias string, rehydratable bool, updateAlias bool) (RedactionEntry, error) {
 	plaintext = strings.TrimSpace(plaintext)
 	if plaintext == "" {
 		return RedactionEntry{}, errors.New("敏感词明文不能为空")
@@ -1938,7 +2032,20 @@ func (s *Service) UpdateRedactionEntry(id string, plaintext string, cat Redactio
 	entry.Category = cat
 	entry.Rehydratable = rehydratable
 	entry.BuiltIn = false
-	if !tokenMatchesCategory(entry.Token, cat) {
+	if updateAlias {
+		desired := FormatSemanticToken(semanticAlias)
+		if desired != "" {
+			for _, other := range s.dictEntries {
+				if other.ID != id && other.Token == desired {
+					s.mu.Unlock()
+					return RedactionEntry{}, fmt.Errorf("语义代号 %s 已被其他词条使用", desired)
+				}
+			}
+			entry.Token = desired
+		} else {
+			entry.Token = nextTokenForEntries(s.dictEntries, cat)
+		}
+	} else if !tokenMatchesCategory(entry.Token, cat) {
 		entry.Token = nextTokenForEntries(s.dictEntries, cat)
 	}
 	entry = enrichRedactionEntry(entry)

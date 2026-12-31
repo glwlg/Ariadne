@@ -373,7 +373,7 @@ func main() {
 		}
 		os.Exit(1)
 	}
-	if parsed.Quiet {
+	if parsed.Quiet || result.UIHandled {
 		return
 	}
 	switch result.Action {

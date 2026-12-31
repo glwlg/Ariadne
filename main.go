@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"fancun/internal/aiclient"
@@ -112,6 +113,30 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && strings.EqualFold(os.Args[1], "--redact-copy") {
+		ocrSvc := ocr.NewService(nil, nil)
+		ocr.RegisterAIClient(ocrSvc, aiclient.NewOpenAICompatibleImageOCR())
+		applyOCRAIRuntime(ocrSvc, settings.NewService().GetSettings().AI)
+		tmpSvc := workdocs.NewService(workDocsOCRAdapter{ocr: ocrSvc})
+		matcher := func(text string) []captureoverlay.SensitiveSpan {
+			spans := tmpSvc.FindSensitiveSpans(text)
+			out := make([]captureoverlay.SensitiveSpan, 0, len(spans))
+			for _, sp := range spans {
+				out = append(out, captureoverlay.SensitiveSpan{Start: sp.OrigStart, End: sp.OrigEnd})
+			}
+			return out
+		}
+		tmpSvc.Close()
+		summary, err := workdocs.RunCLIFileRedactCopy("", workDocsOCRAdapter{ocr: ocrSvc}, func(img []byte) ([]byte, int, error) {
+			return captureoverlay.RedactImageBytesWithOCR(img, ocrSvc, matcher)
+		}, os.Args[2:])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Fancun redact-copy: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(summary)
+		return
+	}
 	if len(os.Args) > 1 && strings.EqualFold(os.Args[1], "mcp-docs") {
 		var remoteURL, remoteToken string
 		for i := 2; i < len(os.Args); i++ {
@@ -201,6 +226,79 @@ func main() {
 	}
 	captureOverlayService := captureoverlay.NewServiceWithNative(captureService, pinnedImageService, nativeCaptureManager, ocrService)
 	captureOverlayService.SetFocusSuspension(toolWindowService.SetCaptureFocusSuspended)
+
+	// Unify screenshot redaction and workdocs redaction on ONE shared sensitive engine & OCR model.
+	unifiedSpanMatcher := func(text string) []captureoverlay.SensitiveSpan {
+		spans := workDocsService.FindSensitiveSpans(text)
+		if len(spans) == 0 {
+			return nil
+		}
+		out := make([]captureoverlay.SensitiveSpan, 0, len(spans))
+		for _, sp := range spans {
+			out = append(out, captureoverlay.SensitiveSpan{Start: sp.OrigStart, End: sp.OrigEnd})
+		}
+		return out
+	}
+	captureOverlayService.SetSensitiveMatcher(unifiedSpanMatcher)
+	captureOverlayService.SetOnRedactionAudit(workDocsService.RecordScreenshotRedactionEvent)
+	workDocsService.SetImageRedactor(func(img []byte) ([]byte, int, error) {
+		return captureoverlay.RedactImageBytesWithOCR(img, ocrService, unifiedSpanMatcher)
+	})
+	// One-time gentle migration of legacy screenshot-only RedactKeywords into the unified dictionary.
+	for _, kw := range settingsService.GetSettings().Screenshot.RedactKeywords {
+		if strings.TrimSpace(kw) != "" {
+			_, _ = workDocsService.AddRedactionEntryWithOptions(kw, workdocs.CatTerm, "", "personal", true)
+		}
+	}
+	stopRedactIPC := workDocsService.StartRedactCopyIPCServer(func(ok bool, summary string) {
+		if !ok {
+			log.Printf("workdocs redact-copy blocked: %s", summary)
+		}
+	})
+	defer stopRedactIPC()
+	safeHotkeyMgr := workdocs.StartSafeHotkeyManager(workDocsService.SafeDeskConfig(), workdocs.SafeHotkeyCallbacks{
+		OnSafePaste: func() {
+			txt, err := workdocs.ReadSystemClipboardText()
+			if err != nil || strings.TrimSpace(txt) == "" {
+				return
+			}
+			res, err := workDocsService.SafePasteText(txt)
+			if err != nil {
+				return
+			}
+			if err := workdocs.WriteSystemClipboardText(res.RedactedText); err == nil {
+				_ = workdocs.SimulatePasteKeystroke()
+			}
+		},
+		OnSafeRestore: func() {
+			txt, err := workdocs.ReadSystemClipboardText()
+			if err != nil || strings.TrimSpace(txt) == "" {
+				return
+			}
+			res, err := workDocsService.SafeRestoreText(txt)
+			if err != nil {
+				return
+			}
+			if err := workdocs.WriteSystemClipboardText(res.RestoredText); err == nil {
+				_ = workdocs.SimulatePasteKeystroke()
+			}
+		},
+	})
+	defer safeHotkeyMgr.Close()
+	workDocsService.SetOnSafeDeskConfigChanged(func(cfg workdocs.SafeDeskConfig) {
+		safeHotkeyMgr.UpdateConfig(cfg)
+		if cfg.OCR.Enabled && cfg.OCR.BaseURL != "" {
+			if cfg.OCR.APIKey != "" {
+				_ = os.Setenv("FANCUN_OCR_API_KEY", cfg.OCR.APIKey)
+			}
+			ocrService.ApplyAIOCRPolicy(ocr.AIOCRPolicy{
+				Enabled:  cfg.OCR.Enabled,
+				Provider: firstNonEmpty(cfg.OCR.Provider, "openai-compatible"),
+				BaseURL:  cfg.OCR.BaseURL,
+				Model:    cfg.OCR.Model,
+			})
+		}
+	})
 	imageIndexService := imageindex.NewService(captureService, clipboardService, ocrService)
 	searchService := search.NewService(fileSearchService, appService, launcherService, captureService, imageIndexService, workflowService, pluginService)
 	initialHotkeys := settingsService.GetSettings().Hotkeys
@@ -545,10 +643,51 @@ func main() {
 			content, bind, refresh, cleanup := imageviewerui.NewView(imageviewerui.Deps{})
 			return content, bind, refresh, cleanup, true
 		case "work-docs":
+			var mainQDWin *mygo.Window
+			var mainQDMu sync.Mutex
 			content, bind, refresh, cleanup := workdocsui.NewView(workdocsui.Deps{
 				Service:       workDocsService,
 				CopyText:      writeClipboardText,
 				ReadClipboard: readClipboardText,
+				TriggerScreenshot: func() {
+					go func() {
+						res := captureOverlayService.Open()
+						if !res.OK {
+							log.Printf("workdocs trigger screenshot: %s", res.Message)
+						}
+					}()
+				},
+				QueryHotkeyStatuses: safeHotkeyMgr.Statuses,
+				ToggleQuickDrop: func(show bool) {
+					mainQDMu.Lock()
+					existing := mainQDWin
+					mainQDMu.Unlock()
+					if !show {
+						if existing != nil {
+							existing.Close()
+						}
+						return
+					}
+					if existing != nil {
+						existing.Focus()
+						return
+					}
+					w := workdocsui.OpenQuickDropWindow(workdocsui.QuickDropDeps{
+						Service: workDocsService,
+						TriggerScreenshot: func() {
+							go func() { _ = captureOverlayService.Open() }()
+						},
+						RevealInExplorer: platform.RevealInExplorer,
+						OnClose: func() {
+							mainQDMu.Lock()
+							mainQDWin = nil
+							mainQDMu.Unlock()
+						},
+					})
+					mainQDMu.Lock()
+					mainQDWin = w
+					mainQDMu.Unlock()
+				},
 				OpenInNotepad: func(path string) {
 					if _, err := notepadService.OpenFile(path); err != nil {
 						log.Printf("workdocs open in notepad %s: %v", path, err)

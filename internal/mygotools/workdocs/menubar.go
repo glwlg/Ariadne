@@ -428,6 +428,38 @@ func (c *controller) renderSubToolbar(ctx *ui.Context, workspaces []wd.Workspace
 				}
 			}
 
+			// Compact quick-access buttons: Screenshot Redact & Floating Quick Drop
+			if c.deps.TriggerScreenshot != nil {
+				shotBtn := ui.Row(ctx.Key("tb-safe-shot")).
+					Height(26).Padding(0, 9).Gap(5).Radius(6).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+				if shotBtn.Hovered() {
+					shotBtn.Background(pal.accentBg).Border(1, pal.accentBorder)
+				}
+				shotBtn.Children(func() {
+					ui.Icon(ctx, lucide.Scissors()).Size(13, 13).TextColor(pal.accent)
+					ui.Text(ctx, "打码截图").FontSize(12).FontWeight(500).TextColor(pal.inkPrimary).SingleLine()
+				})
+				if shotBtn.Clicked() {
+					c.deps.TriggerScreenshot()
+				}
+			}
+			if c.deps.ToggleQuickDrop != nil {
+				qdBtn := ui.Row(ctx.Key("tb-quick-drop")).
+					Height(26).Padding(0, 9).Gap(5).Radius(6).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+				if qdBtn.Hovered() {
+					qdBtn.Background(pal.hover)
+				}
+				qdBtn.Children(func() {
+					ui.Icon(ctx, lucide.Inbox()).Size(13, 13).TextColor(pal.inkSecondary)
+					ui.Text(ctx, "投递角").FontSize(12).FontWeight(500).TextColor(pal.inkSecondary).SingleLine()
+				})
+				if qdBtn.Clicked() {
+					c.deps.ToggleQuickDrop(true)
+				}
+			}
+
 			// Right view toggle (Outline)
 			outlineBtn := ui.Row(ctx.Key("tb-toggle-outline")).
 				Height(26).Padding(0, 9).Gap(5).Radius(6).

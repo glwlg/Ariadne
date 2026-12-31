@@ -36,6 +36,15 @@ func (c *controller) renderSettingsDictTab(ctx *ui.Context) {
 				})
 				ui.Text(ctx, "维护手动添加的专有词条与同实体词组（如 ⟪ORG_001⟫、⟪ORG_001_001⟫），全局工作区与 MCP 统一生效").FontSize(12).TextColor(pal.inkMuted)
 			})
+			if obsidianButton(ctx.Key("dict-sniff-btn"), "目录嗅探", false).Height(28).Clicked() {
+				c.openSnifferModal(c.activeWorkspaceID)
+			}
+			if obsidianButton(ctx.Key("dict-import-pack"), "导入配置包", false).Height(28).Clicked() {
+				c.importEnterprisePackDialog()
+			}
+			if obsidianButton(ctx.Key("dict-export-pack"), "导出配置包", false).Height(28).Clicked() {
+				c.exportEnterprisePackDialog()
+			}
 			if c.deps.ReadClipboard != nil {
 				if obsidianButton(ctx.Key("dict-clip-btn"), "从剪贴板添加", false).Height(28).Clicked() {
 					clip := strings.TrimSpace(c.deps.ReadClipboard())

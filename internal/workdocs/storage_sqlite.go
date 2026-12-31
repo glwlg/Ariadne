@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS wd_redaction_entries (
   plaintext TEXT NOT NULL UNIQUE,
   category TEXT NOT NULL,
   token TEXT NOT NULL UNIQUE,
+  source TEXT NOT NULL DEFAULT 'personal',
   rehydratable INTEGER NOT NULL DEFAULT 1,
   built_in INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
@@ -134,10 +135,29 @@ CREATE TABLE IF NOT EXISTS wd_audit_log (
   detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_wd_audit_ts ON wd_audit_log(timestamp DESC);
+
+CREATE TABLE IF NOT EXISTS wd_compliance_logs (
+  id TEXT PRIMARY KEY,
+  timestamp INTEGER NOT NULL,
+  channel TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_name TEXT NOT NULL DEFAULT '',
+  hit_total INTEGER NOT NULL DEFAULT 0,
+  category_counts_json TEXT NOT NULL DEFAULT '{}',
+  scrubbed_metadata INTEGER NOT NULL DEFAULT 0,
+  audit_status TEXT NOT NULL DEFAULT 'passed',
+  reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_wd_compliance_ts ON wd_compliance_logs(timestamp DESC);
 `
 
 func ensureWorkdocsSchema(conn *sqlite.Conn) error {
-	return sqlitex.ExecScript(conn, workdocsSchemaSQL)
+	if err := sqlitex.ExecScript(conn, workdocsSchemaSQL); err != nil {
+		return err
+	}
+	// Backfill `source` column for pre-existing databases without failing if already present.
+	_ = sqlitex.Execute(conn, `ALTER TABLE wd_redaction_entries ADD COLUMN source TEXT NOT NULL DEFAULT 'personal';`, nil)
+	return nil
 }
 
 func defaultStorageDir() string {
@@ -254,24 +274,52 @@ FROM wd_documents;`, &sqlitex.ExecOptions{
 			return err
 		}
 
-		// Redaction entries
+		// Redaction entries (transparently decrypts AES-256-GCM rows & migrates legacy plaintext rows)
 		var entries []RedactionEntry
-		err = sqlitex.Execute(conn, `SELECT id, plaintext, category, token, rehydratable, built_in, created_at FROM wd_redaction_entries ORDER BY created_at ASC;`, &sqlitex.ExecOptions{
+		var legacyMigrateIDs []int
+		err = sqlitex.Execute(conn, `SELECT id, plaintext, category, token, source, rehydratable, built_in, created_at FROM wd_redaction_entries ORDER BY created_at ASC;`, &sqlitex.ExecOptions{
 			ResultFunc: func(stmt *sqlite.Stmt) error {
-				entries = append(entries, RedactionEntry{
+				rawPlain := stmt.ColumnText(1)
+				plain := rawPlain
+				wasLegacy := false
+				if s.cipher != nil {
+					if dec, legacy, decErr := s.cipher.Decrypt(rawPlain); decErr == nil {
+						plain = dec
+						wasLegacy = legacy
+					}
+				}
+				src := strings.TrimSpace(stmt.ColumnText(4))
+				if src == "" {
+					src = "personal"
+				}
+				e := RedactionEntry{
 					ID:           stmt.ColumnText(0),
-					Plaintext:    stmt.ColumnText(1),
+					Plaintext:    plain,
 					Category:     RedactionCategory(stmt.ColumnText(2)),
 					Token:        stmt.ColumnText(3),
-					Rehydratable: appdb.IntBool(stmt.ColumnInt(4)),
-					BuiltIn:      appdb.IntBool(stmt.ColumnInt(5)),
-					CreatedAt:    stmt.ColumnInt64(6),
-				})
+					Source:       src,
+					Rehydratable: appdb.IntBool(stmt.ColumnInt(5)),
+					BuiltIn:      appdb.IntBool(stmt.ColumnInt(6)),
+					CreatedAt:    stmt.ColumnInt64(7),
+				}
+				if wasLegacy && s.cipher != nil && !e.BuiltIn {
+					legacyMigrateIDs = append(legacyMigrateIDs, len(entries))
+				}
+				entries = append(entries, e)
 				return nil
 			},
 		})
 		if err != nil {
 			return err
+		}
+		if len(legacyMigrateIDs) > 0 && s.cipher != nil {
+			for _, idx := range legacyMigrateIDs {
+				e := entries[idx]
+				enc := s.cipher.Encrypt(e.Plaintext)
+				_ = sqlitex.Execute(conn, `UPDATE wd_redaction_entries SET plaintext = ?1 WHERE id = ?2;`, &sqlitex.ExecOptions{
+					Args: []any{enc, e.ID},
+				})
+			}
 		}
 		// Auto-clean legacy built_in=1 auto-learned rows so the Global Dictionary stays
 		// strictly user-curated (real-time regex & local AI interception run directly without
@@ -317,10 +365,11 @@ FROM wd_documents;`, &sqlitex.ExecOptions{
 			return err
 		}
 
-		// Config (rules, mcp, excluded_dirs, ui_state, local_model_config)
+		// Config (rules, mcp, excluded_dirs, ui_state, local_model_config, safe_desk_config)
 		rules := DefaultBuiltInRules()
 		mcpCfg := DefaultMCPConfig()
 		localModelCfg := DefaultLocalModelConfig()
+		safeDeskCfg := DefaultSafeDeskConfig()
 		var excludedDirs []ExcludedDir
 		var uiState UIState
 		_ = sqlitex.Execute(conn, `SELECT key, value FROM wd_config;`, &sqlitex.ExecOptions{
@@ -332,6 +381,8 @@ FROM wd_documents;`, &sqlitex.ExecOptions{
 					_ = json.Unmarshal([]byte(stmt.ColumnText(1)), &mcpCfg)
 				case "local_model_config":
 					_ = json.Unmarshal([]byte(stmt.ColumnText(1)), &localModelCfg)
+				case "safe_desk_config":
+					_ = json.Unmarshal([]byte(stmt.ColumnText(1)), &safeDeskCfg)
 				case "excluded_dirs":
 					_ = json.Unmarshal([]byte(stmt.ColumnText(1)), &excludedDirs)
 				case "ui_state":
@@ -340,6 +391,7 @@ FROM wd_documents;`, &sqlitex.ExecOptions{
 				return nil
 			},
 		})
+		safeDeskCfg = normalizeSafeDeskConfig(safeDeskCfg)
 		localModelCfg.Threshold = clampModelThreshold(localModelCfg.Threshold)
 		if mcpCfg.Token == "" {
 			mcpCfg.Token = "fc_mcp_" + randomHex(16)
@@ -416,15 +468,58 @@ FROM wd_audit_log ORDER BY timestamp DESC LIMIT 300;`, &sqlitex.ExecOptions{
 
 		// Persisted reversible runtime tokens (kept completely separate from Global Dictionary UI)
 		var runtimeTokens []RedactionEntry
+		var legacyRuntime []RedactionEntry
 		_ = sqlitex.Execute(conn, `SELECT token, plaintext, category, rehydratable, created_at FROM wd_runtime_tokens ORDER BY created_at ASC;`, &sqlitex.ExecOptions{
 			ResultFunc: func(stmt *sqlite.Stmt) error {
-				runtimeTokens = append(runtimeTokens, RedactionEntry{
+				rawPlain := stmt.ColumnText(1)
+				plain := rawPlain
+				wasLegacy := false
+				if s.cipher != nil {
+					if dec, legacy, decErr := s.cipher.Decrypt(rawPlain); decErr == nil {
+						plain = dec
+						wasLegacy = legacy
+					}
+				}
+				e := RedactionEntry{
 					Token:        stmt.ColumnText(0),
-					Plaintext:    stmt.ColumnText(1),
+					Plaintext:    plain,
 					Category:     RedactionCategory(stmt.ColumnText(2)),
 					Rehydratable: appdb.IntBool(stmt.ColumnInt(3)),
 					BuiltIn:      true,
 					CreatedAt:    stmt.ColumnInt64(4),
+				}
+				if wasLegacy && s.cipher != nil {
+					legacyRuntime = append(legacyRuntime, e)
+				}
+				runtimeTokens = append(runtimeTokens, e)
+				return nil
+			},
+		})
+		if len(legacyRuntime) > 0 && s.cipher != nil {
+			for _, e := range legacyRuntime {
+				_ = sqlitex.Execute(conn, `UPDATE wd_runtime_tokens SET plaintext = ?1 WHERE token = ?2;`, &sqlitex.ExecOptions{
+					Args: []any{s.cipher.Encrypt(e.Plaintext), e.Token},
+				})
+			}
+		}
+
+		// Zero-plaintext local compliance proof logs
+		var complianceLogs []ComplianceLogEntry
+		_ = sqlitex.Execute(conn, `SELECT id, timestamp, channel, action, target_name, hit_total, category_counts_json, scrubbed_metadata, audit_status, reason FROM wd_compliance_logs ORDER BY timestamp DESC LIMIT 1000;`, &sqlitex.ExecOptions{
+			ResultFunc: func(stmt *sqlite.Stmt) error {
+				var cats map[string]int
+				_ = json.Unmarshal([]byte(stmt.ColumnText(6)), &cats)
+				complianceLogs = append(complianceLogs, ComplianceLogEntry{
+					ID:               stmt.ColumnText(0),
+					Timestamp:        stmt.ColumnInt64(1),
+					Channel:          stmt.ColumnText(2),
+					Action:           stmt.ColumnText(3),
+					TargetName:       stmt.ColumnText(4),
+					HitTotal:         stmt.ColumnInt(5),
+					CategoryCounts:   cats,
+					ScrubbedMetadata: stmt.ColumnInt(7),
+					AuditStatus:      stmt.ColumnText(8),
+					Reason:           stmt.ColumnText(9),
 				})
 				return nil
 			},
@@ -440,9 +535,11 @@ FROM wd_audit_log ORDER BY timestamp DESC LIMIT 300;`, &sqlitex.ExecOptions{
 		s.rules = rules
 		s.mcpConfig = mcpCfg
 		s.localModelCfg = localModelCfg
+		s.safeDeskCfg = safeDeskCfg
 		s.uiState = uiState
 		s.snapshots = snaps
 		s.audits = audits
+		s.complianceLogs = complianceLogs
 		s.recountWorkspaceDocsLocked()
 		s.mu.Unlock()
 
@@ -475,11 +572,19 @@ INSERT OR REPLACE INTO wd_documents(
 }
 
 func (s *Service) persistRedactionEntry(e RedactionEntry) error {
+	storedPlain := e.Plaintext
+	if s.cipher != nil {
+		storedPlain = s.cipher.Encrypt(e.Plaintext)
+	}
+	src := strings.TrimSpace(e.Source)
+	if src == "" {
+		src = "personal"
+	}
 	return s.withDB(func(conn *sqlite.Conn) error {
 		return sqlitex.Execute(conn, `
-INSERT OR REPLACE INTO wd_redaction_entries(id, plaintext, category, token, rehydratable, built_in, created_at)
-VALUES(?1,?2,?3,?4,?5,?6,?7);`, &sqlitex.ExecOptions{
-			Args: []any{e.ID, e.Plaintext, string(e.Category), e.Token, appdb.BoolInt(e.Rehydratable), appdb.BoolInt(e.BuiltIn), e.CreatedAt},
+INSERT OR REPLACE INTO wd_redaction_entries(id, plaintext, category, token, source, rehydratable, built_in, created_at)
+VALUES(?1,?2,?3,?4,?5,?6,?7,?8);`, &sqlitex.ExecOptions{
+			Args: []any{e.ID, storedPlain, string(e.Category), e.Token, src, appdb.BoolInt(e.Rehydratable), appdb.BoolInt(e.BuiltIn), e.CreatedAt},
 		})
 	})
 }
@@ -499,10 +604,18 @@ func (s *Service) persistRedactionEntriesBatch(entries []RedactionEntry) error {
 				}
 			}
 			for _, e := range entries {
+				storedPlain := e.Plaintext
+				if s.cipher != nil {
+					storedPlain = s.cipher.Encrypt(e.Plaintext)
+				}
+				src := strings.TrimSpace(e.Source)
+				if src == "" {
+					src = "personal"
+				}
 				if err := sqlitex.Execute(conn, `
-INSERT OR REPLACE INTO wd_redaction_entries(id, plaintext, category, token, rehydratable, built_in, created_at)
-VALUES(?1,?2,?3,?4,?5,?6,?7);`, &sqlitex.ExecOptions{
-					Args: []any{e.ID, e.Plaintext, string(e.Category), e.Token, appdb.BoolInt(e.Rehydratable), appdb.BoolInt(e.BuiltIn), e.CreatedAt},
+INSERT OR REPLACE INTO wd_redaction_entries(id, plaintext, category, token, source, rehydratable, built_in, created_at)
+VALUES(?1,?2,?3,?4,?5,?6,?7,?8);`, &sqlitex.ExecOptions{
+					Args: []any{e.ID, storedPlain, string(e.Category), e.Token, src, appdb.BoolInt(e.Rehydratable), appdb.BoolInt(e.BuiltIn), e.CreatedAt},
 				}); err != nil {
 					return err
 				}
@@ -544,12 +657,22 @@ func (s *Service) persistRuntimeToken(e RedactionEntry) error {
 	if !e.Rehydratable || e.Category == CatSecret || strings.TrimSpace(e.Token) == "" || strings.TrimSpace(e.Plaintext) == "" {
 		return nil
 	}
+	storedPlain := e.Plaintext
+	if s.cipher != nil {
+		storedPlain = s.cipher.Encrypt(e.Plaintext)
+	}
 	return s.withDB(func(conn *sqlite.Conn) error {
 		return sqlitex.Execute(conn, `
 INSERT OR IGNORE INTO wd_runtime_tokens(token, plaintext, category, rehydratable, created_at)
 VALUES(?1,?2,?3,?4,?5);`, &sqlitex.ExecOptions{
-			Args: []any{e.Token, e.Plaintext, string(e.Category), appdb.BoolInt(e.Rehydratable), e.CreatedAt},
+			Args: []any{e.Token, storedPlain, string(e.Category), appdb.BoolInt(e.Rehydratable), e.CreatedAt},
 		})
+	})
+}
+
+func (s *Service) clearRuntimeTokensDB() error {
+	return s.withDB(func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `DELETE FROM wd_runtime_tokens;`, nil)
 	})
 }
 

@@ -18,17 +18,23 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-// Deps holds backend service and host integration callbacks for Work Docs.
+// Deps holds backend service and host integration callbacks for Work Docs / SafeDesk.
 type Deps struct {
-	AppTitle          string // Optional window title suffix (defaults to "Fancun 工作文档")
-	Service           *wd.Service
-	CopyText          func(string) bool
-	ReadClipboard     func() string
-	OpenInNotepad     func(path string)
-	OpenInImageViewer func(path string)
-	OpenWithSystem    func(path string)
-	RevealInExplorer  func(path string) error
-	PickDirectory     func() (string, error)
+	AppTitle                string // Optional window title suffix (defaults to "Fancun 工作文档")
+	Service                 *wd.Service
+	CopyText                func(string) bool
+	ReadClipboard           func() string
+	OpenInNotepad           func(path string)
+	OpenInImageViewer       func(path string)
+	OpenWithSystem          func(path string)
+	RevealInExplorer        func(path string) error
+	PickDirectory           func() (string, error)
+	PickFile                func(title string, exts []string) (string, error)
+	SaveFile                func(title, defaultName string) (string, error)
+	TriggerScreenshot       func()
+	QueryHotkeyStatuses     func() []wd.HotkeyBindStatus
+	ToggleQuickDrop         func(show bool)
+	OnSafeDeskConfigUpdated func(cfg wd.SafeDeskConfig)
 }
 
 type pageMode int
@@ -265,12 +271,25 @@ type controller struct {
 	dictSelectedIDs    map[string]bool
 	addDictOpen          bool
 	addDictPlain         string
+	addDictAlias         string
 	addDictCat           wd.RedactionCategory
 	addDictGroupBase     string
 	addDictGroupAllLines bool
 	addDictFocusNext     bool
 	addDictRehyd         bool
 	editingDictID        string
+	sniffModalOpen       bool
+	sniffCandidates      []wd.SniffedCandidate
+	sniffSelected        map[int]bool
+	sdDraftsLoaded       bool
+	sdPasteHKDraft       string
+	sdRestoreHKDraft     string
+	sdShotHKDraft        string
+	sdOCRProviderDraft   string
+	sdOCRURLDraft        string
+	sdOCRModelDraft      string
+	sdOCRKeyDraft        string
+	sdMirrorRootDraft    string
 	addPolicyOpen        bool
 	addPolicyRel       string
 	addPolicyAccess    wd.DirAccess
@@ -1102,6 +1121,10 @@ func (c *controller) pickAndMountWorkspace() {
 		c.smartView = "all"
 		c.persistUIState()
 		c.showToast(fmt.Sprintf("已挂载「%s」（%d 份文档）", ws.Name, ws.DocCount))
+		// 0-second cold-start onboarding: automatically sniff high-frequency candidate sensitive words.
+		if cands := c.deps.Service.SniffWorkspaceCandidates(ws.ID, 20); len(cands) > 0 {
+			c.openSnifferModal(ws.ID)
+		}
 	}()
 }
 
@@ -1208,6 +1231,8 @@ func (c *controller) render(ctx *ui.Context) {
 	})
 	ctx.OnWindowShortcut(0, ui.KeyEscape, func() {
 		switch {
+		case c.sniffModalOpen:
+			c.closeSnifferModal()
 		case c.addDictOpen:
 			c.closeDictModal()
 		case c.modelScanModalOpen:
@@ -1269,6 +1294,8 @@ func (c *controller) render(ctx *ui.Context) {
 		c.renderModelScanModal(ctx)
 		// Add / Batch / Edit Sensitive Word Modal
 		c.renderDictEntryModal(ctx)
+		// Directory High-Frequency Candidate Sniffer Onboarding Modal
+		c.renderSnifferModal(ctx)
 
 		// Non-layout-shifting toast feedback pill (with interactive 1-click Undo for moves).
 		if toastMsg, toastUndo := c.currentToast(); toastMsg != "" {
@@ -2319,7 +2346,7 @@ func (c *controller) renderMiddleList(ctx *ui.Context, rev uint64, hits []wd.Sea
 }
 
 func (c *controller) hasInlineTextPrompt() bool {
-	return c.createMode != "" || c.renameDocID != "" || c.moveDocID != "" || c.moveModalOpen || c.shareModalOpen || c.addDictOpen || c.modelScanModalOpen || c.tagInputOpen || c.noteEditOpen || c.treeFilterOpen
+	return c.createMode != "" || c.renameDocID != "" || c.moveDocID != "" || c.moveModalOpen || c.shareModalOpen || c.addDictOpen || c.modelScanModalOpen || c.sniffModalOpen || c.tagInputOpen || c.noteEditOpen || c.treeFilterOpen
 }
 
 func (c *controller) stepDocSelection(delta int) {

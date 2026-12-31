@@ -48,10 +48,10 @@ func TestAgentIntegrationsGlobalAndDomesticAndAstrorderDetection(t *testing.T) {
 		t.Fatal("expected DetectAstrorderInstalled() == false when Astrorder is absent")
 	}
 
-	// 2. Listing agents returns 5 global + 7 domestic (12 total) and detects the 6 seeded ones.
+	// 2. Listing agents returns 6 global + 8 domestic (14 total) and detects the 6 seeded ones.
 	list := svc.ListAgentIntegrations()
-	if len(list) != 12 {
-		t.Fatalf("expected 12 agents (5 global + 7 domestic), got %d", len(list))
+	if len(list) != 14 {
+		t.Fatalf("expected 14 agents (6 global + 8 domestic), got %d", len(list))
 	}
 	detected := map[string]bool{}
 	for _, it := range list {

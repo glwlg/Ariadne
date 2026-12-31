@@ -116,3 +116,33 @@ func TestUpdateSelectionPreservesRecordedInstallOptions(t *testing.T) {
 		t.Fatal("interactive update should launch the refreshed application")
 	}
 }
+
+func TestInstallerColorAndDPIScalingHelpers(t *testing.T) {
+	if got := rgbColor(0xB8, 0x64, 0x17); got != 0x001764B8 {
+		t.Fatalf("rgbColor BGR layout mismatch: got 0x%08x", got)
+	}
+	w := &installerWindow{dpi: 144} // 150% DPI
+	if got := w.s(100); got != 150 {
+		t.Fatalf("expected 150%% DPI scale of 100 to be 150, got %d", got)
+	}
+	w96 := &installerWindow{dpi: 96}
+	if got := w96.s(100); got != 100 {
+		t.Fatalf("expected 100%% DPI scale of 100 to be 100, got %d", got)
+	}
+	installOnly := interactiveInstallSelection{
+		InstallDir:            `C:\Apps\FancunWorkDocs`,
+		CreateDesktopShortcut: true,
+		AutoStart:             true,
+		LaunchAfterInstall:    true,
+	}.installOnlyArgs()
+	joined := " " + strings.Join(installOnly, " ") + " "
+	if strings.Contains(joined, " --launch-after-install ") {
+		t.Fatalf("installOnlyArgs must defer launch until completion UI: %#v", installOnly)
+	}
+	if highlights := installerFeatureHighlights(true); len(highlights) != 3 {
+		t.Fatalf("expected 3 standalone highlights, got %d", len(highlights))
+	}
+	if agree := installerAgreementContent("方寸工作文档", "FancunWorkDocs"); !strings.Contains(agree, "%APPDATA%\\FancunWorkDocs") {
+		t.Fatalf("agreement must document isolated APPDATA path: %q", agree)
+	}
+}
