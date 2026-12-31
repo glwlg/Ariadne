@@ -14,7 +14,26 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
+
+func normalizeWindowsTestPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	src, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	buf := make([]uint16, 32768)
+	n, err := windows.GetLongPathName(src, &buf[0], uint32(len(buf)))
+	if err != nil || n == 0 || int(n) >= len(buf) {
+		return filepath.Clean(p)
+	}
+	return filepath.Clean(windows.UTF16ToString(buf[:n]))
+}
 
 // Exercise the generated setup EXE, with no access to Fancun's real shortcuts, services or data.
 func TestPackagedSetupRepairsShortcutsAndPreservesData(t *testing.T) {
@@ -89,7 +108,7 @@ func TestPackagedSetupRepairsShortcutsAndPreservesData(t *testing.T) {
 			cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
 			cmd.Env = append(os.Environ(), "FANCUN_TEST_SHORTCUT="+path)
 			output, err := cmd.CombinedOutput()
-			if err != nil || !strings.EqualFold(strings.TrimSpace(string(output)), target) {
+			if err != nil || !strings.EqualFold(normalizeWindowsTestPath(string(output)), normalizeWindowsTestPath(target)) {
 				t.Fatalf("shortcut %s must target %s, got %q: %v", path, target, output, err)
 			}
 		}
