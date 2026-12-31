@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -30,6 +31,7 @@ import (
 	"fancun/internal/filesearch"
 	"fancun/internal/hosts"
 	"fancun/internal/imageindex"
+	"fancun/internal/imageviewer"
 	"fancun/internal/jsoncompare"
 	"fancun/internal/launchers"
 	"fancun/internal/launcherwindow"
@@ -46,6 +48,7 @@ import (
 	notepadui "fancun/internal/mygotools/notepad"
 	pinnedui "fancun/internal/mygotools/pinned"
 	settingsui "fancun/internal/mygotools/settings"
+	workdocsui "fancun/internal/mygotools/workdocs"
 	workflowui "fancun/internal/mygotools/workflow"
 	"fancun/internal/mygoui"
 	"fancun/internal/nativecapture"
@@ -62,6 +65,7 @@ import (
 	"fancun/internal/settings"
 	"fancun/internal/shell"
 	"fancun/internal/toolwindows"
+	"fancun/internal/workdocs"
 	"fancun/internal/workflows"
 
 	"github.com/egoist/mygo"
@@ -104,6 +108,35 @@ func main() {
 	if len(os.Args) > 1 && strings.EqualFold(os.Args[1], "filesearch-service-remove") {
 		if err := filesearch.RemoveWindowsService(); err != nil {
 			fmt.Fprintf(os.Stderr, "Fancun search service remove: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && strings.EqualFold(os.Args[1], "mcp-docs") {
+		var remoteURL, remoteToken string
+		for i := 2; i < len(os.Args); i++ {
+			arg := os.Args[i]
+			switch {
+			case arg == "--url" && i+1 < len(os.Args):
+				i++
+				remoteURL = os.Args[i]
+			case strings.HasPrefix(arg, "--url="):
+				remoteURL = strings.TrimPrefix(arg, "--url=")
+			case arg == "--token" && i+1 < len(os.Args):
+				i++
+				remoteToken = os.Args[i]
+			case strings.HasPrefix(arg, "--token="):
+				remoteToken = strings.TrimPrefix(arg, "--token=")
+			}
+		}
+		var err error
+		if strings.TrimSpace(remoteURL) != "" {
+			err = workdocs.RunStdioMCPBridge(context.Background(), os.Stdin, os.Stdout, remoteURL, remoteToken)
+		} else {
+			err = workdocs.RunStdioMCP(context.Background(), os.Stdin, os.Stdout, nil)
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Fancun workdocs mcp: %v\n", err)
 			os.Exit(1)
 		}
 		return
@@ -158,6 +191,7 @@ func main() {
 	releaseService := release.NewService()
 	ocrService := ocr.NewService(captureService, clipboardService)
 	ocr.RegisterAIClient(ocrService, aiclient.NewOpenAICompatibleImageOCR())
+	workDocsService := workdocs.NewService(workDocsOCRAdapter{ocr: ocrService})
 	toolWindowService := toolwindows.NewService()
 	toolWindowService.SetWindowIcon(appIcon)
 	var nativeCaptureManager *nativecapture.Manager
@@ -245,7 +279,14 @@ func main() {
 
 	maintenanceCtx, stopMaintenance := context.WithCancel(context.Background())
 
-	openNotepadFiles := func(args []string, cwd string) {
+	handleLaunchArgs := func(args []string, cwd string) {
+		if batchID, hasShare := extractShareInboxArg(args); hasShare {
+			workDocsService.NotifyShareInboxArrived(batchID)
+			_ = toolWindowService.Open("work-docs")
+		}
+		if view := extractLaunchViewArg(args); view != "" {
+			_ = toolWindowService.Open(view)
+		}
 		files := notepad.ExtractOpenFileArgs(args, cwd)
 		if len(files) == 0 {
 			return
@@ -262,7 +303,7 @@ func main() {
 			_ = toolWindowService.Open("notepad")
 		}
 	}
-	shellManager.SetSecondInstanceHandler(openNotepadFiles)
+	shellManager.SetSecondInstanceHandler(handleLaunchArgs)
 
 	mygo.App.SetName("Fancun")
 	mygo.App.SetVersion(appVersion)
@@ -296,6 +337,7 @@ func main() {
 		clipboardService.StopWatcher()
 		captureService.Flush()
 		notepadService.Close()
+		workDocsService.Close()
 		appdb.CloseAll()
 		if err := logService.Stop(); err != nil {
 			log.Printf("stop app log: %v", err)
@@ -502,6 +544,38 @@ func main() {
 		case "image-viewer":
 			content, bind, refresh, cleanup := imageviewerui.NewView(imageviewerui.Deps{})
 			return content, bind, refresh, cleanup, true
+		case "work-docs":
+			content, bind, refresh, cleanup := workdocsui.NewView(workdocsui.Deps{
+				Service:       workDocsService,
+				CopyText:      writeClipboardText,
+				ReadClipboard: readClipboardText,
+				OpenInNotepad: func(path string) {
+					if _, err := notepadService.OpenFile(path); err != nil {
+						log.Printf("workdocs open in notepad %s: %v", path, err)
+						return
+					}
+					_ = toolWindowService.Open("notepad")
+				},
+				OpenInImageViewer: func(path string) {
+					if launchStandaloneImageViewerWithPath(path) {
+						return
+					}
+					_ = platformService.ExecuteAction(contracts.PreviewAction{
+						ID:      "open",
+						Kind:    contracts.ActionOpen,
+						Payload: map[string]interface{}{"path": path},
+					})
+				},
+				OpenWithSystem: func(path string) {
+					_ = platformService.ExecuteAction(contracts.PreviewAction{
+						ID:      "open",
+						Kind:    contracts.ActionOpen,
+						Payload: map[string]interface{}{"path": path},
+					})
+				},
+				RevealInExplorer: platform.RevealInExplorer,
+			})
+			return content, bind, refresh, cleanup, true
 		default:
 			return nil, nil, nil, nil, false
 		}
@@ -531,7 +605,15 @@ func main() {
 		pinnedImageService.Attach()
 		toolWindowService.Attach()
 		shellManager.Attach(trayIcon)
-		openNotepadFiles(os.Args[1:], "")
+		handleLaunchArgs(os.Args[1:], "")
+		go func() {
+			if st := notepad.QueryShellIntegration(); st.Supported && (st.ContextMenuRegistered || st.DefaultAppRegistered) {
+				_ = notepad.RegisterShellIntegration("", "", st.ContextMenuRegistered, st.DefaultAppRegistered)
+			}
+			if st := imageviewer.QueryShellIntegration(); st.Supported && (st.ContextMenuRegistered || st.DefaultAppRegistered) {
+				_ = imageviewer.RegisterShellIntegration("", "", st.ContextMenuRegistered, st.DefaultAppRegistered)
+			}
+		}()
 		if err := shellManager.ApplyAutostart(initialSettings.General.RunOnStartup); err != nil {
 			log.Printf("apply autostart: %v", err)
 		}
@@ -542,6 +624,13 @@ func main() {
 				}
 			}()
 		}
+		go func() {
+			if workDocsService.MCPConfig().Enabled {
+				if err := workDocsService.StartMCP(); err != nil {
+					log.Printf("start workdocs mcp: %v", err)
+				}
+			}
+		}()
 		deferStartupMaintenance(func() {
 			latest := settingsService.GetSettings()
 			applyOCRAIRuntime(ocrService, latest.AI)
@@ -550,6 +639,7 @@ func main() {
 			go appService.Shortcuts()
 			go toolwindows.WarmLauncher(toolWindowService)
 			go fileSearchService.StartIndexing()
+			go workDocsService.IndexAllAsync()
 			go appService.Warmup()
 
 			applyRetentionPolicies(captureService, clipboardService, imageIndexService, latest.History)
@@ -771,4 +861,77 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func extractLaunchViewArg(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		lower := strings.ToLower(arg)
+		if lower == "--view" || lower == "-view" {
+			if i+1 < len(args) {
+				return strings.TrimSpace(args[i+1])
+			}
+			return ""
+		}
+		if strings.HasPrefix(lower, "--view=") {
+			return strings.TrimSpace(arg[len("--view="):])
+		}
+		if strings.HasPrefix(lower, "-view=") {
+			return strings.TrimSpace(arg[len("-view="):])
+		}
+	}
+	return ""
+}
+
+func extractShareInboxArg(args []string) (string, bool) {
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		lower := strings.ToLower(arg)
+		if lower == "--share-inbox" || lower == "-share-inbox" {
+			if i+1 < len(args) && !strings.HasPrefix(strings.TrimSpace(args[i+1]), "-") {
+				return strings.TrimSpace(args[i+1]), true
+			}
+			return "", true
+		}
+		if strings.HasPrefix(lower, "--share-inbox=") {
+			return strings.TrimSpace(arg[len("--share-inbox="):]), true
+		}
+		if strings.HasPrefix(lower, "-share-inbox=") {
+			return strings.TrimSpace(arg[len("-share-inbox="):]), true
+		}
+	}
+	return "", false
+}
+
+type workDocsOCRAdapter struct {
+	ocr *ocr.Service
+}
+
+func (a workDocsOCRAdapter) RecognizeImagePath(path string) workdocs.OCRTextResult {
+	if a.ocr == nil {
+		return workdocs.OCRTextResult{OK: false, Error: "OCR 服务未初始化"}
+	}
+	res := a.ocr.RecognizeImagePath(path)
+	return workdocs.OCRTextResult{
+		OK:    res.OK,
+		Text:  res.Text,
+		Error: res.Error,
+	}
+}
+
+func launchStandaloneImageViewerWithPath(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return false
+	}
+	viewerPath := filepath.Join(filepath.Dir(exe), "fancun-viewer.exe")
+	info, err := os.Stat(viewerPath)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	cmd := exec.Command(viewerPath, path)
+	return cmd.Start() == nil
 }

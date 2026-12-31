@@ -184,7 +184,7 @@ func JSONBlock(c *ui.Context, src string, fontSize float32) ui.Element {
 
 	root.Children(func() {
 		ui.RichText(c, cache.spans...).
-			Font("monospace").
+			Font(MonoFont).
 			FontSize(fontSize).
 			LineHeight(1.6).
 			AlignSelf(ui.Stretch)

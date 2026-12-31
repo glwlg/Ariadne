@@ -7,6 +7,7 @@ import (
 
 	"fancun/internal/mygoui"
 	"fancun/internal/notepad"
+	"fancun/internal/windowidentity"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -671,6 +672,7 @@ func openDetachedNotepadWindow(deps Deps, windowID string, pos *mygo.Point) {
 		cleanup()
 		return
 	}
+	windowidentity.Apply(win, "notepad")
 	bindWin(win)
 	win.OnClose(func(*mygo.CloseEvent) {
 		cleanup()
@@ -815,17 +817,11 @@ func (c *controller) renderTabContextMenu(ctx *ui.Context, pal *notepadPalette) 
 			}
 			if menuActionRow(ctx, pal, "关闭其他标签页", "", !hasOtherUnpinned).Clicked() && hasOtherUnpinned {
 				c.tabMenu.open = false
-				if c.deps.Notepad != nil {
-					c.deps.Notepad.CloseOtherTabs(target.ID)
-					c.refreshFromService()
-				}
+				c.closeOtherTabs(target.ID)
 			}
 			if menuActionRow(ctx, pal, "关闭右侧标签页", "", !hasRightUnpinned).Clicked() && hasRightUnpinned {
 				c.tabMenu.open = false
-				if c.deps.Notepad != nil {
-					c.deps.Notepad.CloseTabsToRight(target.ID)
-					c.refreshFromService()
-				}
+				c.closeTabsToRight(target.ID)
 			}
 		})
 }
@@ -980,7 +976,7 @@ func renderSplitDropZone(ctx *ui.Context, pal *notepadPalette, winW, editorTop, 
 				PassThrough().
 				Children(func() {
 					ui.Icon(ctx, lucide.Columns2()).Size(15, 15).TextColor(pal.synLink).PassThrough()
-					ui.Text(ctx, hint).FontSize(12.5).FontWeight(600).TextColor(pal.text).SingleLine().PassThrough()
+					ui.Text(ctx, hint).FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine().PassThrough()
 				})
 		})
 }
@@ -1144,7 +1140,7 @@ func (c *controller) renderSecondarySplitPane(ctx *ui.Context, pal *notepadPalet
 			Width(gutterWidth).
 			FillHeight().
 			Clip().
-			Background(pal.chromeBg).
+			Background(pal.gutterBg).
 			Shrink(0)
 		gutter.Children(func() {
 			totalLines := c.split.editorLines.Count()
@@ -1182,7 +1178,7 @@ func (c *controller) renderSecondarySplitPane(ctx *ui.Context, pal *notepadPalet
 					Absolute().
 					Top(top).
 					Right(10).
-					Font("monospace").
+					Font(mygoui.MonoFont).
 					FontSize(editorFontSize).
 					LineHeight(editorLineHeight).
 					FontWeight(weight).
@@ -1197,7 +1193,7 @@ func (c *controller) renderSecondarySplitPane(ctx *ui.Context, pal *notepadPalet
 			MinHeight(0).
 			MinWidth(0).
 			Padding(editorPadTop, editorPadRight, 24, editorPadLeft).
-			Font("monospace").
+			Font(mygoui.MonoFont).
 			FontSize(editorFontSize).
 			LineHeight(editorLineHeight).
 			TextColor(pal.text).
@@ -1316,12 +1312,12 @@ func (c *controller) renderSecondaryLargePane(ctx *ui.Context, pal *notepadPalet
 				Padding(0, 10, 0, 6).
 				AlignItems(ui.Center).
 				Justify(ui.End).
-				Background(pal.chromeBg).
+				Background(pal.gutterBg).
 				Unselectable().
 				Shrink(0).
 				Children(func() {
 					ui.Text(ctx, strconv.Itoa(rowIdx+1)).
-						Font("monospace").
+						Font(mygoui.MonoFont).
 						FontSize(max(10, fontSize-1)).
 						TextColor(pal.lineNum).
 						SingleLine()
@@ -1330,11 +1326,11 @@ func (c *controller) renderSecondaryLargePane(ctx *ui.Context, pal *notepadPalet
 			spans := buildLargeLineSpans(pal, lineText, tab.Language, urls, nil, -1, rowIdx)
 			ui.Row(ctx).Grow(1).MinWidth(0).FillHeight().Padding(0, 10).AlignItems(ui.Center).Clip().Children(func() {
 				if len(spans) == 0 {
-					ui.Text(ctx, " ").Font("monospace").FontSize(fontSize).SingleLine()
+					ui.Text(ctx, " ").Font(mygoui.MonoFont).FontSize(fontSize).SingleLine()
 				} else if len(spans) == 1 && spans[0].Color == pal.text && spans[0].Weight == 0 && !spans[0].Underline {
-					ui.Text(ctx, spans[0].Text).Font("monospace").FontSize(fontSize).TextColor(pal.text).SingleLine()
+					ui.Text(ctx, spans[0].Text).Font(mygoui.MonoFont).FontSize(fontSize).TextColor(pal.text).SingleLine()
 				} else {
-					ui.RichText(ctx, spans...).Font("monospace").FontSize(fontSize).SingleLine()
+					ui.RichText(ctx, spans...).Font(mygoui.MonoFont).FontSize(fontSize).SingleLine()
 				}
 			})
 		})

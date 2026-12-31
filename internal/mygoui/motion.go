@@ -111,7 +111,7 @@ func KbdChip(c *ui.Context, label string, inverted bool) ui.Element {
 		Shrink(0).
 		Children(func() {
 			ui.Text(c, label).
-				Font("monospace").
+				Font(MonoFont).
 				FontSize(10).
 				FontWeight(600).
 				TextColor(fg).

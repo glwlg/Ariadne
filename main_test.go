@@ -39,3 +39,15 @@ func TestFileSearchSettingsConfigPathMapsSQLiteStorageToConfigScope(t *testing.T
 		t.Fatalf("settings config path = %q, want %q", got, want)
 	}
 }
+
+func TestExtractLaunchViewArg(t *testing.T) {
+	if got := extractLaunchViewArg([]string{"--view", "notepad"}); got != "notepad" {
+		t.Fatalf("got %q, want notepad", got)
+	}
+	if got := extractLaunchViewArg([]string{"--view=disk-radar"}); got != "disk-radar" {
+		t.Fatalf("got %q, want disk-radar", got)
+	}
+	if got := extractLaunchViewArg([]string{"--hidden", "notes.txt"}); got != "" {
+		t.Fatalf("got %q, want empty", got)
+	}
+}

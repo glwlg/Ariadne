@@ -85,6 +85,11 @@ func TestBuildCreatesReleasePackageWithSetupPayload(t *testing.T) {
 	outputDir := filepath.Join(base, "dist", "release")
 	writeFile(t, exePath, "fake exe")
 	writeFile(t, iconPath, readFile(t, filepath.Join("..", "..", "assets", "logo.ico")))
+	writeFile(t, filepath.Join(base, "assets", "logo-notepad.ico"), "fake notepad ico")
+	writeFile(t, filepath.Join(base, "assets", "logo-image-viewer.ico"), "fake viewer ico")
+	writeFile(t, filepath.Join(base, "assets", "logo-disk-radar.ico"), "fake disk ico")
+	writeFile(t, filepath.Join(base, "assets", "logo-api-testing.ico"), "fake api ico")
+	writeFile(t, filepath.Join(base, "assets", "logo-work-docs.ico"), "fake work docs ico")
 	writeNativeCaptureHost(t, filepath.Dir(exePath))
 
 	result, err := Build(Options{
@@ -103,7 +108,7 @@ func TestBuildCreatesReleasePackageWithSetupPayload(t *testing.T) {
 	if manifest.ProductName != "Fancun" || manifest.Version != "0.1.0-test" {
 		t.Fatalf("unexpected manifest identity: %#v", manifest)
 	}
-	if manifest.ZipPath == "" || manifest.PackageDir == "" || len(manifest.Files) != 11 {
+	if manifest.ZipPath == "" || manifest.PackageDir == "" || len(manifest.Files) != 17 {
 		t.Fatalf("manifest should describe package paths and files: %#v", manifest)
 	}
 	if manifest.SetupPath == "" || manifest.SetupFile == nil || manifest.SetupFile.Path != "FancunSetup-0.1.0-test-windows-x64.exe" {
@@ -148,6 +153,11 @@ func TestBuildCreatesReleasePackageWithSetupPayload(t *testing.T) {
 		packageRoot + "/app/iphone-control/Vendor/BleHid/LICENSE",
 		packageRoot + "/app/file-search/fancun_search.dll",
 		packageRoot + "/app/logo.ico",
+		packageRoot + "/app/logo-notepad.ico",
+		packageRoot + "/app/logo-image-viewer.ico",
+		packageRoot + "/app/logo-disk-radar.ico",
+		packageRoot + "/app/logo-api-testing.ico",
+		packageRoot + "/app/logo-work-docs.ico",
 		packageRoot + "/manifest.json",
 		packageRoot + "/README.txt",
 	} {
@@ -201,6 +211,11 @@ func TestBuildDefaultsToSetupOnlyAndWritesUpdaterChecksum(t *testing.T) {
 	outputDir := filepath.Join(base, "dist", "release")
 	writeFile(t, exePath, "fake exe")
 	writeFile(t, iconPath, readFile(t, filepath.Join("..", "..", "assets", "logo.ico")))
+	writeFile(t, filepath.Join(base, "assets", "logo-notepad.ico"), "fake notepad ico")
+	writeFile(t, filepath.Join(base, "assets", "logo-image-viewer.ico"), "fake viewer ico")
+	writeFile(t, filepath.Join(base, "assets", "logo-disk-radar.ico"), "fake disk ico")
+	writeFile(t, filepath.Join(base, "assets", "logo-api-testing.ico"), "fake api ico")
+	writeFile(t, filepath.Join(base, "assets", "logo-work-docs.ico"), "fake work docs ico")
 	writeNativeCaptureHost(t, filepath.Dir(exePath))
 
 	result, err := Build(Options{
@@ -256,6 +271,11 @@ func TestSetupInstallerRequiresAdministratorAndEmbedsPayload(t *testing.T) {
 	outputDir := filepath.Join(base, "dist", "release")
 	writeFile(t, exePath, "fake exe")
 	writeFile(t, iconPath, readFile(t, filepath.Join("..", "..", "assets", "logo.ico")))
+	writeFile(t, filepath.Join(base, "assets", "logo-notepad.ico"), "fake notepad ico")
+	writeFile(t, filepath.Join(base, "assets", "logo-image-viewer.ico"), "fake viewer ico")
+	writeFile(t, filepath.Join(base, "assets", "logo-disk-radar.ico"), "fake disk ico")
+	writeFile(t, filepath.Join(base, "assets", "logo-api-testing.ico"), "fake api ico")
+	writeFile(t, filepath.Join(base, "assets", "logo-work-docs.ico"), "fake work docs ico")
 	writeNativeCaptureHost(t, filepath.Dir(exePath))
 
 	result, err := Build(Options{
@@ -278,6 +298,16 @@ func TestSetupInstallerRequiresAdministratorAndEmbedsPayload(t *testing.T) {
 	assertContains(t, strings.Join(result.Manifest.VerificationNotes, "\n"), "FancunFileSearch")
 	if result.Manifest.SetupFile == nil || result.Manifest.SetupFile.Bytes <= 0 || result.Manifest.SetupFile.SHA256 == "" {
 		t.Fatalf("setup file should include size and hash: %#v", result.Manifest.SetupFile)
+	}
+	var slimUninstaller *PackageFile
+	for i := range result.Manifest.Files {
+		if result.Manifest.Files[i].Path == "app/FancunUninstall.exe" {
+			slimUninstaller = &result.Manifest.Files[i]
+			break
+		}
+	}
+	if slimUninstaller == nil || slimUninstaller.Bytes <= 0 || slimUninstaller.Bytes > 20<<20 {
+		t.Fatalf("expected lightweight app/FancunUninstall.exe (< 20 MiB) in package manifest, got %#v", slimUninstaller)
 	}
 }
 
@@ -403,4 +433,52 @@ func zipEntries(t *testing.T, path string) map[string]bool {
 		entries[file.Name] = true
 	}
 	return entries
+}
+
+func TestBuildStandaloneWorkDocsOmitsSuiteSidecars(t *testing.T) {
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	outDir := filepath.Join(root, "dist")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exePath := filepath.Join(binDir, "fancunworkdocs.exe")
+	iconPath := filepath.Join(binDir, "logo-work-docs.ico")
+	if err := os.WriteFile(exePath, []byte("MZ-workdocs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(iconPath, []byte("ICO"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := Build(Options{
+		ProductName: "FancunWorkDocs",
+		DisplayName: "方寸工作文档",
+		Version:     "1.0.0",
+		ExePath:     exePath,
+		IconPath:    iconPath,
+		OutputDir:   outDir,
+		Standalone:  true,
+		SkipSetup:   true,
+		KeepZip:     true,
+	})
+	if err != nil {
+		t.Fatalf("Build standalone failed: %v", err)
+	}
+	if res.Manifest.ZipPath == "" {
+		t.Fatal("expected portable zip path when KeepZip=true")
+	}
+	if res.Manifest.InstallDir != `%LOCALAPPDATA%\Programs\FancunWorkDocs` {
+		t.Fatalf("unexpected InstallDir: %q", res.Manifest.InstallDir)
+	}
+	entries := zipEntries(t, res.Manifest.ZipPath)
+	pkgPrefix := filepath.Base(res.Manifest.PackageDir) + "/"
+	if !entries[pkgPrefix+"app/fancunworkdocs.exe"] || !entries[pkgPrefix+"app/logo.ico"] {
+		t.Fatalf("missing standalone exe/icon in zip: %+v", entries)
+	}
+	for name := range entries {
+		if strings.Contains(name, "native-capture") || strings.Contains(name, "uxplay") || strings.Contains(name, "disk-radar") {
+			t.Fatalf("standalone package must not bundle Fancun suite sidecars: %s", name)
+		}
+	}
 }

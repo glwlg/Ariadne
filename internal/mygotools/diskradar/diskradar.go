@@ -751,7 +751,7 @@ func (c *controller) executeDelete(path string) {
 }
 
 func (c *controller) render(ctx *ui.Context) {
-	mygoui.Apply(ctx)
+	mygoui.ApplyPreset(ctx, mygoui.PresetDiskRadar)
 	tk := mygoui.Tokens(ctx)
 
 	if ctx.Shortcut(0, ui.KeyEscape) {

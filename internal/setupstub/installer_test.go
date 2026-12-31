@@ -546,6 +546,120 @@ func TestElevatedInstallResolvesCallerPathsAppliesAutostartAndLaunchesUnelevated
 	}
 }
 
+func TestRunPrefersSlimUninstallerWithoutCopyingSetupExe(t *testing.T) {
+	base := t.TempDir()
+	const productName = "FancunSlimTest"
+	installDir := filepath.Join(base, "install")
+	startMenuDir := filepath.Join(base, "start-menu")
+	desktopDir := filepath.Join(base, "desktop")
+	payload := zipPayload(t, map[string]string{
+		"fancun-dev-windows-x64/app/fancunslimtest.exe":         "fake exe",
+		"fancun-dev-windows-x64/app/" + productName + "Uninstall.exe": "slim uninstaller",
+		"fancun-dev-windows-x64/app/logo.ico":                   "fake icon",
+		"fancun-dev-windows-x64/manifest.json":                  "{}",
+	})
+
+	options := Options{
+		ProductName: productName,
+		Version:     "0.1.0-test",
+		Args: []string{
+			"-InstallDir", installDir, "-StartMenuDir", startMenuDir, "-DesktopDir", desktopDir,
+			"-NoShortcuts", "-NoAutoStart", "-SkipProcessStop", "-SkipServiceChanges",
+		},
+	}
+	res, err := Run(payload, options)
+	if err != nil {
+		t.Fatalf("run installer: %v", err)
+	}
+	if res.Action != ActionInstall {
+		t.Fatalf("action = %s, want %s", res.Action, ActionInstall)
+	}
+	wantUninstaller := filepath.Join(installDir, productName+"Uninstall.exe")
+	if got := readFile(t, wantUninstaller); got != "slim uninstaller" {
+		t.Fatalf("expected bundled slim uninstaller content, got %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(installDir, productName+"Setup.exe")); !os.IsNotExist(err) {
+		t.Fatalf("install dir must NOT contain bloated %sSetup.exe when slim uninstaller is bundled", productName)
+	}
+	rec := readReceipt(filepath.Join(installDir, "install_receipt.json"))
+	if rec.InstallerPath != wantUninstaller {
+		t.Fatalf("receipt.InstallerPath = %q, want %q", rec.InstallerPath, wantUninstaller)
+	}
+	if !HasFlag([]string{"--Uninstall", "-Quiet"}, "uninstall") || HasFlag([]string{"--quiet"}, "uninstall") {
+		t.Fatal("HasFlag returned unexpected result")
+	}
+}
+
+func TestStandaloneWorkDocsDisplayNameAndNoServiceOrNotepadAssoc(t *testing.T) {
+	root := t.TempDir()
+	installDir := filepath.Join(root, "install")
+	startMenuDir := filepath.Join(root, "startmenu")
+	desktopDir := filepath.Join(root, "desktop")
+	_ = os.MkdirAll(startMenuDir, 0o755)
+	_ = os.MkdirAll(desktopDir, 0o755)
+
+	origNotepadReg := registerNotepadShellAssocFn
+	origNotepadClean := cleanupNotepadShellAssocFn
+	origAutostart := setAutostartFn
+	origCleanAutostart := cleanupAutostartFn
+	notepadCalled := false
+	registerNotepadShellAssocFn = func(string, string, string) { notepadCalled = true }
+	cleanupNotepadShellAssocFn = func(string) { notepadCalled = true }
+	setAutostartFn = func(string, string) error { return nil }
+	cleanupAutostartFn = func(string) {}
+	defer func() {
+		registerNotepadShellAssocFn = origNotepadReg
+		cleanupNotepadShellAssocFn = origNotepadClean
+		setAutostartFn = origAutostart
+		cleanupAutostartFn = origCleanAutostart
+	}()
+
+	const prod = "TestWorkDocsIsolated"
+	const disp = "测试工作文档"
+	payload := zipPayload(t, map[string]string{
+		prod + "/app/" + strings.ToLower(prod) + ".exe": "MZ-test",
+		prod + "/app/logo.ico":                          "ICO",
+		prod + "/app/" + prod + "Uninstall.exe":         "MZ-uninst",
+	})
+
+	opts := Options{
+		ProductName:              prod,
+		DisplayName:              disp,
+		Version:                  "1.0.0",
+		DisableFileSearchService: true,
+		DisableNotepadShellAssoc: true,
+		Args: []string{
+			"--install-dir", installDir,
+			"--start-menu-dir", startMenuDir,
+			"--desktop-dir", desktopDir,
+			"--skip-process-stop",
+			"--no-autostart",
+		},
+	}
+	res, err := Run(payload, opts)
+	if err != nil {
+		t.Fatalf("standalone Run install failed: %v", err)
+	}
+	if res.Action != ActionInstall {
+		t.Fatalf("expected ActionInstall, got %q", res.Action)
+	}
+	if notepadCalled {
+		t.Fatal("standalone installer must not register notepad shell associations")
+	}
+	rec := readReceipt(filepath.Join(installDir, "install_receipt.json"))
+	if rec.InstallOptions == nil || rec.InstallOptions.InstallFileSearchService {
+		t.Fatalf("standalone installer must disable file search service, got %+v", rec.InstallOptions)
+	}
+	wantAppLnk := filepath.Join(startMenuDir, disp+".lnk")
+	wantUninstLnk := filepath.Join(startMenuDir, "Uninstall "+disp+".lnk")
+	wantDesktopLnk := filepath.Join(desktopDir, disp+".lnk")
+	for _, sc := range []string{wantAppLnk, wantUninstLnk, wantDesktopLnk} {
+		if !contains(rec.Shortcuts, sc) {
+			t.Fatalf("receipt missing DisplayName shortcut %q; got %v", sc, rec.Shortcuts)
+		}
+	}
+}
+
 func zipPayload(t *testing.T, files map[string]string) []byte {
 	t.Helper()
 	var buffer bytes.Buffer

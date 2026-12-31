@@ -74,7 +74,10 @@ func TestPackagedSetupRepairsShortcutsAndPreservesData(t *testing.T) {
 		}
 		expected := map[string]string{
 			filepath.Join(startMenu, product+".lnk"):              filepath.Join(installDir, strings.ToLower(product)+".exe"),
-			filepath.Join(startMenu, "Uninstall "+product+".lnk"): filepath.Join(installDir, product+"Setup.exe"),
+			filepath.Join(startMenu, "Uninstall "+product+".lnk"): filepath.Join(installDir, product+"Uninstall.exe"),
+		}
+		if _, err := os.Stat(filepath.Join(installDir, product+"Setup.exe")); !os.IsNotExist(err) {
+			t.Fatalf("install dir must not store bloated %sSetup.exe", product)
 		}
 		for _, path := range receipt.Shortcuts {
 			target, ok := expected[path]
@@ -117,7 +120,13 @@ func TestPackagedSetupRepairsShortcutsAndPreservesData(t *testing.T) {
 	}
 	run(result.Manifest.SetupPath, arguments...)
 	shortcuts = check()
-	run(result.Manifest.SetupPath, append(arguments, "--uninstall", "--synchronous")...)
+	// Exercise the slim uninstaller installed in installDir (copied out to temp first for synchronous test).
+	slimUninstaller := filepath.Join(installDir, product+"Uninstall.exe")
+	tempUninstaller := filepath.Join(base, product+"Uninstall-run.exe")
+	if err := copyFile(slimUninstaller, tempUninstaller); err != nil {
+		t.Fatalf("copy slim uninstaller: %v", err)
+	}
+	run(tempUninstaller, append(arguments, "--uninstall", "--synchronous")...)
 	for _, path := range append(shortcuts, installDir) {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatalf("uninstall left %s: %v", path, err)

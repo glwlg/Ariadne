@@ -414,7 +414,7 @@ func (c *controller) copyToClipboard(text, label string) {
 }
 
 func (c *controller) render(ctx *ui.Context) {
-	mygoui.Apply(ctx)
+	mygoui.ApplyPreset(ctx, mygoui.PresetSlate)
 	tk := mygoui.Tokens(ctx)
 
 	c.mu.Lock()

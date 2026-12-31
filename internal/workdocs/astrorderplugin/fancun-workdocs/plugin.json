@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "id": "fancun-workdocs",
+  "name": "Fancun 工作文档",
+  "version": "1.0.0",
+  "category": "productivity",
+  "description": "将本地 Fancun 工作文档工作台以自动脱敏 MCP 与 Agent 技能的方式接入星序及全部 Agent。",
+  "icon": "file-text",
+  "permissions": [
+    "network:outbound",
+    "agent:capabilities",
+    "storage:kv",
+    "storage:secrets"
+  ],
+  "backend": {
+    "type": "none"
+  },
+  "settings": {
+    "mode": "schema",
+    "test_endpoint": "_mcp/test",
+    "schema": [
+      {
+        "key": "mcp_url",
+        "label": "Fancun MCP 地址",
+        "description": "Fancun 工作文档工作台暴露的 Streamable-HTTP MCP 端点",
+        "type": "string",
+        "required": true,
+        "default_value": "http://127.0.0.1:18765/mcp",
+        "placeholder": "http://127.0.0.1:18765/mcp"
+      },
+      {
+        "key": "mcp_token",
+        "label": "访问 Token",
+        "description": "Fancun MCP Bearer Token（加密保存于星序本地保险库，不写入 Agent 配置）",
+        "type": "secret",
+        "required": true,
+        "placeholder": "fc_mcp_..."
+      }
+    ]
+  },
+  "contributes": {
+    "mcp_servers": [
+      {
+        "slug": "fancun-workdocs",
+        "display_name": "Fancun 工作文档",
+        "description": "自动脱敏读写 Fancun 工作文档库",
+        "url": "${mcp_url}",
+        "headers": {
+          "Authorization": "Bearer ${mcp_token}"
+        },
+        "require_auth": true,
+        "auto_dispatch": true
+      }
+    ],
+    "agent_skills": [
+      "skills/fancun-workdocs/SKILL.md"
+    ]
+  }
+}

@@ -12,7 +12,7 @@ import (
 )
 
 func TestNormalizeViewAcceptsKnownToolViews(t *testing.T) {
-	for _, view := range []string{"clipboard", "capture", "hosts", "workflow", "json-compare", "api-testing", "airplay", "network-monitor", "network-mini", "notepad", "disk-radar", "image-viewer", "settings"} {
+	for _, view := range []string{"clipboard", "capture", "hosts", "workflow", "json-compare", "api-testing", "airplay", "network-monitor", "network-mini", "notepad", "disk-radar", "image-viewer", "work-docs", "settings"} {
 		if normalizeView(" "+view+" ") != view {
 			t.Fatalf("expected %q to be accepted", view)
 		}
@@ -69,7 +69,7 @@ func TestSettingsAndHostsUseDesignSpecificWindowGeometry(t *testing.T) {
 }
 
 func TestOnlyNetworkMiniUsesFramelessFixedUtilityWindow(t *testing.T) {
-	for _, view := range []string{"clipboard", "capture", "hosts", "workflow", "json-compare", "api-testing", "airplay", "network-monitor", "notepad", "disk-radar", "image-viewer", "settings"} {
+	for _, view := range []string{"clipboard", "capture", "hosts", "workflow", "json-compare", "api-testing", "airplay", "network-monitor", "notepad", "disk-radar", "image-viewer", "work-docs", "settings"} {
 		if frameless(view) {
 			t.Fatalf("%s should use native window chrome", view)
 		}
@@ -118,7 +118,7 @@ func TestOrdinaryWindowPolicyRetriesLateTaskbarRegistration(t *testing.T) {
 }
 
 func TestTaskbarToggleOnlyAppliesToOrdinaryToolWindows(t *testing.T) {
-	for _, view := range []string{"clipboard", "capture", "hosts", "workflow", "json-compare", "api-testing", "airplay", "network-monitor", "notepad", "disk-radar", "image-viewer", "settings"} {
+	for _, view := range []string{"clipboard", "capture", "hosts", "workflow", "json-compare", "api-testing", "airplay", "network-monitor", "notepad", "disk-radar", "image-viewer", "work-docs", "settings"} {
 		if !ordinaryTaskbarToggleAllowed(view) {
 			t.Fatalf("%s should keep ordinary taskbar minimise behaviour", view)
 		}
@@ -749,5 +749,106 @@ func TestPrepareQuitAllowsLauncherWindowClose(t *testing.T) {
 	service.PrepareQuit()
 	if !service.isLauncherStopping() {
 		t.Fatal("PrepareQuit must mark launcher stopping so OnClose does not cancel MyGo App.Quit")
+	}
+}
+
+func TestRestorableToolWindowsPersistAndAutoRestoreAcrossRestart(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "network_mini_window.json")
+	svc1 := NewServiceWithOptions(cfgPath, nil)
+	defer svc1.Stop()
+
+	// Recording notepad, work-docs, and a non-restorable view (settings): only notepad & work-docs persist.
+	svc1.recordRestorableViewOpen("notepad", true)
+	svc1.recordRestorableViewOpen("work-docs", true)
+	svc1.recordRestorableViewOpen("settings", true)
+
+	got := svc1.RestorableOpenViews()
+	if len(got) != 2 || got[0] != "work-docs" || got[1] != "notepad" {
+		t.Fatalf("expected [work-docs notepad], got %v", got)
+	}
+
+	// Simulate user closing notepad manually (not quitting) -> notepad removed, work-docs remains.
+	svc1.recordRestorableViewOpen("notepad", false)
+	got = svc1.RestorableOpenViews()
+	if len(got) != 1 || got[0] != "work-docs" {
+		t.Fatalf("expected only [work-docs] after closing notepad, got %v", got)
+	}
+
+	// Re-open notepad, then simulate app shutdown (PrepareQuit sets stopping=true; open state stays persisted).
+	svc1.recordRestorableViewOpen("notepad", true)
+	svc1.PrepareQuit()
+	if !svc1.isLauncherStopping() {
+		t.Fatal("expected launcherStopping=true after PrepareQuit")
+	}
+
+	// Brand-new Service instance against the same SQLite DB simulates Fancun restart!
+	svc2 := NewServiceWithOptions(cfgPath, nil)
+	defer svc2.Stop()
+
+	restoredCh := make(chan string, 4)
+	svc2.restoreOpenFn = func(view string) error {
+		restoredCh <- view
+		return nil
+	}
+	svc2.Attach()
+
+	var restored []string
+	deadline := time.After(2 * time.Second)
+	for len(restored) < 2 {
+		select {
+		case v := <-restoredCh:
+			restored = append(restored, v)
+		case <-deadline:
+			t.Fatalf("timed out waiting for auto-restored windows; got %v", restored)
+		}
+	}
+	if restored[0] != "work-docs" || restored[1] != "notepad" {
+		t.Fatalf("unexpected auto-restore order: %v", restored)
+	}
+}
+
+func TestToolWindowSizePersistenceAndClamping(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "network_mini_window.json")
+	svc1 := NewServiceWithOptions(cfgPath, nil)
+	defer svc1.Stop()
+
+	// 1. Save normal window sizes for multiple views; ignore fixed-size network-mini and bogus tiny sizes.
+	svc1.recordWindowSize("work-docs", 1520, 940, false, true)
+	svc1.recordWindowSize("notepad", 980, 680, false, true)
+	svc1.recordWindowSize("work-docs", 160, 28, false, true) // simulated minimized junk -> must be ignored
+	svc1.recordWindowSize(networkMiniView, 500, 300, false, true)
+
+	// 2. Maximizing preserves normal restore dimensions (1520x940) while setting Maximized=true.
+	svc1.recordWindowSize("work-docs", 0, 0, true, true)
+
+	stWD, ok := svc1.SavedWindowSize("work-docs")
+	if !ok || stWD.Width != 1520 || stWD.Height != 940 || !stWD.Maximized {
+		t.Fatalf("unexpected work-docs saved state: ok=%v state=%+v", ok, stWD)
+	}
+	if _, ok := svc1.SavedWindowSize(networkMiniView); ok {
+		t.Fatal("network-mini must not persist window size")
+	}
+
+	// 3. Reload from SQLite in a fresh Service instance.
+	svc2 := NewServiceWithOptions(cfgPath, nil)
+	defer svc2.Stop()
+
+	reWD, ok := svc2.SavedWindowSize("work-docs")
+	if !ok || reWD.Width != 1520 || reWD.Height != 940 || !reWD.Maximized {
+		t.Fatalf("reloaded work-docs mismatch: ok=%v state=%+v", ok, reWD)
+	}
+	reNP, ok := svc2.SavedWindowSize("notepad")
+	if !ok || reNP.Width != 980 || reNP.Height != 680 || reNP.Maximized {
+		t.Fatalf("reloaded notepad mismatch: ok=%v state=%+v", ok, reNP)
+	}
+
+	// 4. Clamping against smaller screen work area & minimum view dimensions.
+	cw, ch, cmax := ClampWindowSize("work-docs", WindowSizeState{Width: 3200, Height: 1800, Maximized: true}, mygo.Rectangle{Width: 1920, Height: 1040})
+	if cw != 1896 || ch != 1016 || !cmax {
+		t.Fatalf("expected clamped 1896x1016 max=true, got %dx%d max=%v", cw, ch, cmax)
+	}
+	fw, fh, fmax := ClampWindowSize("work-docs", WindowSizeState{Width: 400, Height: 300, Maximized: false}, mygo.Rectangle{Width: 1920, Height: 1040})
+	if fw != minWidth("work-docs") || fh != minHeight("work-docs") || fmax {
+		t.Fatalf("expected floored to min %dx%d, got %dx%d", minWidth("work-docs"), minHeight("work-docs"), fw, fh)
 	}
 }

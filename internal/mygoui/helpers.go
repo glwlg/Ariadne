@@ -43,7 +43,7 @@ func PageHeader(c *ui.Context, title, subtitle string, right func()) ui.Element 
 			ui.Column(c).Gap(2).Grow(1).MinWidth(0).Children(func() {
 				ui.Text(c, SingleLineText(title)).FontSize(16).FontWeight(700).TextColor(tk.Text).SingleLine()
 				if sub := SingleLineText(subtitle); sub != "" {
-					ui.Text(c, sub).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
+					ui.Text(c, sub).FontSize(12).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
 				}
 			})
 			if right != nil {
@@ -102,8 +102,8 @@ func StatCard(c *ui.Context, label, value string) ui.Element {
 		card.Border(1, tk.Border)
 	}
 	return card.Children(func() {
-		ui.Text(c, SingleLineText(label)).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
-		ui.Text(c, SingleLineText(value)).Font("monospace").FontFeatures("tnum").FontSize(15).FontWeight(700).TextColor(tk.Text).SingleLine().Ellipsis("…")
+		ui.Text(c, SingleLineText(label)).FontSize(12).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
+		ui.Text(c, SingleLineText(value)).Font(MonoFont).FontFeatures("tnum").FontSize(15).FontWeight(700).TextColor(tk.Text).SingleLine().Ellipsis("…")
 	})
 }
 
@@ -122,7 +122,7 @@ func MetaRow(c *ui.Context, label, value string) ui.Element {
 		row.Background(tk.FillTertiary)
 	}
 	return row.Children(func() {
-		ui.Text(c, SingleLineText(label)).FontSize(11.5).TextColor(tk.TextSecondary).Width(84).Shrink(0).SingleLine().Ellipsis("…")
+		ui.Text(c, SingleLineText(label)).FontSize(12).TextColor(tk.TextSecondary).Width(84).Shrink(0).SingleLine().Ellipsis("…")
 		ui.Text(c, SingleLineText(value)).FontSize(12).FontWeight(500).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 	})
 }

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"fancun/assets"
 	"fancun/internal/imageviewer"
 	"fancun/internal/mygoui"
 
@@ -857,7 +858,16 @@ var (
 	winMaxSVG      = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.75" y="1.75" width="8.5" height="8.5" rx="1"/></svg>`))
 	winRestSVG     = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15"><rect x="1.75" y="3.5" width="6.75" height="6.75" rx="0.9"/><path d="M3.75 3.5V2.25a.75.75 0 0 1 .75-.75h5a.75.75 0 0 1 .75.75v5a.75.75 0 0 1-.75.75H8.5"/></svg>`))
 	winCloseSVG    = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"><line x1="2.2" y1="2.2" x2="9.8" y2="9.8"/><line x1="9.8" y1="2.2" x2="2.2" y2="9.8"/></svg>`))
+	viewerBrandOnce   sync.Once
+	viewerBrandBitmap *ui.Bitmap
 )
+
+func getViewerBrandBitmap() *ui.Bitmap {
+	viewerBrandOnce.Do(func() {
+		viewerBrandBitmap = mygoui.DecodeImageBytes(assets.ImageViewerLogoPNG)
+	})
+	return viewerBrandBitmap
+}
 
 func (c *Controller) renderTitleBar(ctx *ui.Context, tk *theme.Tokens, pal *viewerPalette) {
 	img := c.currentImage()
@@ -880,7 +890,11 @@ func (c *Controller) renderTitleBar(ctx *ui.Context, tk *theme.Tokens, pal *view
 				AlignItems(ui.Center).Justify(ui.Center).
 				DragWindow().
 				Children(func() {
-					ui.Icon(ctx, viewerBrandSVG).Size(15, 15).TextColor(pal.accent)
+					if bmp := getViewerBrandBitmap(); bmp != nil {
+						ui.Image(ctx, bmp).Size(18, 18).Fit(ui.Contain)
+					} else {
+						ui.Icon(ctx, viewerBrandSVG).Size(15, 15).TextColor(pal.accent)
+					}
 				})
 
 			name := "Fancun 看图"

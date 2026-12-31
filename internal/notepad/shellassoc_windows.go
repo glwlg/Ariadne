@@ -57,9 +57,13 @@ func currentExeAndIcon() (string, string) {
 	if abs, err := filepath.Abs(exe); err == nil {
 		exe = abs
 	}
-	icon := filepath.Join(filepath.Dir(exe), "logo.ico")
+	dir := filepath.Dir(exe)
+	icon := filepath.Join(dir, "logo-notepad.ico")
 	if _, err := os.Stat(icon); err != nil {
-		icon = exe + ",0"
+		icon = filepath.Join(dir, "logo.ico")
+		if _, err := os.Stat(icon); err != nil {
+			icon = exe + ",0"
+		}
 	}
 	return exe, icon
 }

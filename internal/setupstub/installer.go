@@ -28,11 +28,24 @@ const (
 )
 
 type Options struct {
-	ProductName string
-	Version     string
-	Args        []string
-	UpdateDir   string
-	KeepTemp    bool
+	ProductName              string
+	DisplayName              string
+	Version                  string
+	Args                     []string
+	UpdateDir                string
+	KeepTemp                 bool
+	DisableFileSearchService bool
+	DisableNotepadShellAssoc bool
+}
+
+func (o Options) effectiveDisplayName() string {
+	if s := strings.TrimSpace(o.DisplayName); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(o.ProductName); s != "" {
+		return s
+	}
+	return "Fancun"
 }
 
 type Result struct {
@@ -119,6 +132,28 @@ func ParseArgs(args []string) ParsedArgs {
 	return parsed
 }
 
+// HasFlag reports whether any of targets (case-insensitive, ignoring leading '-'/'/')
+// appears in args.
+func HasFlag(args []string, targets ...string) bool {
+	norm := func(s string) string {
+		s = strings.TrimSpace(strings.ToLower(s))
+		s = strings.TrimLeft(s, "-/")
+		if eq := strings.IndexByte(s, '='); eq >= 0 {
+			s = s[:eq]
+		}
+		return s
+	}
+	for _, a := range args {
+		na := norm(a)
+		for _, t := range targets {
+			if na == norm(t) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func Run(payload []byte, options Options) (Result, error) {
 	if options.ProductName == "" {
 		options.ProductName = "Fancun"
@@ -130,6 +165,10 @@ func Run(payload []byte, options Options) (Result, error) {
 	command, err := parseCommandOptions(options.Args)
 	if err != nil {
 		return Result{}, err
+	}
+	if options.DisableFileSearchService {
+		command.InstallFileSearchService = false
+		command.SkipServiceChanges = true
 	}
 	if command.Uninstall {
 		return uninstall(options, command)
@@ -325,18 +364,25 @@ func install(packageRoot string, options Options, command commandOptions) (Resul
 		return Result{}, err
 	}
 
-	installerPath := filepath.Join(installDir, options.ProductName+"Setup.exe")
-	if err := copyCurrentExecutable(installerPath); err != nil {
-		return Result{}, err
+	// Prefer the lightweight payload-free <ProductName>Uninstall.exe bundled in app/
+	// so the install directory never stores a ~245 MB copy of the full setup installer.
+	// Fall back to copying the running setup EXE only for legacy/synthetic payloads.
+	installerPath := filepath.Join(installDir, options.ProductName+"Uninstall.exe")
+	if info, err := os.Stat(installerPath); err != nil || info.IsDir() {
+		installerPath = filepath.Join(installDir, options.ProductName+"Setup.exe")
+		if err := copyCurrentExecutable(installerPath); err != nil {
+			return Result{}, err
+		}
 	}
 
 	exePath := filepath.Join(installDir, strings.ToLower(options.ProductName)+".exe")
 	iconPath := filepath.Join(installDir, "logo.ico")
-	startShortcut := filepath.Join(startMenuDir, options.ProductName+".lnk")
+	displayName := options.effectiveDisplayName()
+	startShortcut := filepath.Join(startMenuDir, displayName+".lnk")
 	if err := createShortcut(exePath, startShortcut, iconPath, ""); err != nil {
 		return Result{}, err
 	}
-	uninstallShortcut := filepath.Join(startMenuDir, "Uninstall "+options.ProductName+".lnk")
+	uninstallShortcut := filepath.Join(startMenuDir, "Uninstall "+displayName+".lnk")
 	if err := createShortcut(installerPath, uninstallShortcut, iconPath, "--uninstall"); err != nil {
 		return Result{}, err
 	}
@@ -344,7 +390,7 @@ func install(packageRoot string, options Options, command commandOptions) (Resul
 	if command.CreateDesktopShortcut {
 		desktopDir := firstNonEmpty(command.DesktopDir, defaultDesktopDir())
 		if desktopDir != "" {
-			desktopShortcut := filepath.Join(desktopDir, options.ProductName+".lnk")
+			desktopShortcut := filepath.Join(desktopDir, displayName+".lnk")
 			if err := createShortcut(exePath, desktopShortcut, iconPath, ""); err != nil {
 				return Result{}, err
 			}
@@ -377,7 +423,9 @@ func install(packageRoot string, options Options, command commandOptions) (Resul
 		if err := applyUserAutostart(options.ProductName, exePath, command); err != nil {
 			return Result{}, err
 		}
-		registerNotepadShellAssocFn(options.ProductName, exePath, iconPath)
+		if !options.DisableNotepadShellAssoc {
+			registerNotepadShellAssocFn(options.ProductName, exePath, iconPath)
+		}
 	}
 	if command.InstallFileSearchService && !command.SkipServiceChanges {
 		if err := installFileSearchService(options.ProductName, exePath, command.FileSearchSettingsConfig); err != nil {
@@ -415,7 +463,9 @@ func uninstall(options Options, command commandOptions) (Result, error) {
 	}
 	removeShortcuts(receipt)
 	cleanupAutostart(options.ProductName)
-	cleanupNotepadShellAssocFn(options.ProductName)
+	if !options.DisableNotepadShellAssoc {
+		cleanupNotepadShellAssocFn(options.ProductName)
+	}
 	if command.RemoveUserData {
 		removeUserData(options.ProductName)
 	}
@@ -423,6 +473,11 @@ func uninstall(options Options, command commandOptions) (Result, error) {
 		return Result{}, err
 	}
 	refreshShell()
+	if command.Synchronous {
+		if exe, err := os.Executable(); err == nil && sameOrInside(exe, os.TempDir()) {
+			scheduleTempFileCleanup(exe)
+		}
+	}
 	return Result{Action: ActionUninstall, InstallDir: installDir}, nil
 }
 

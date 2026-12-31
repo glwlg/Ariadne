@@ -3,6 +3,7 @@ package notepadui
 import (
 	"sort"
 
+	"fancun/internal/mygoui"
 	"fancun/internal/notepad"
 
 	"github.com/egoist/mygo/ui"
@@ -147,13 +148,13 @@ func computeVisibleLinkSegments(
 			if sStart > rStart {
 				prefixW, _ = ctx.MeasureText(0, ui.Span{
 					Text: string(lineRunes[rStart:sStart]),
-					Font: "monospace",
+					Font: mygoui.MonoFont,
 					Size: fontSize,
 				})
 			}
 			segW, _ := ctx.MeasureText(0, ui.Span{
 				Text:   string(lineRunes[sStart:sEnd]),
-				Font:   "monospace",
+				Font:   mygoui.MonoFont,
 				Size:   fontSize,
 				Weight: 500,
 			})

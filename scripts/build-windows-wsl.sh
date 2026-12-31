@@ -78,8 +78,15 @@ dotnet publish native/Fancun.iPhoneControl/Fancun.iPhoneControl.csproj -c Releas
   -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -p:DebugSymbols=false -o bin/iphone-control
 go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/winres.json --arch amd64 --out fancun_resource.syso --no-suffix
 go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/viewer-winres.json --arch amd64 --out cmd/fancun-viewer/fancun_viewer_resource
+go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/share-target-winres.json --arch amd64 --out cmd/fancun-share-target/fancun_share_target_resource
 version=${FANCUN_VERSION:-dev}
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags mygo_noinspector -ldflags="-H windowsgui -s -w -X main.appVersion=$version" -o bin/fancun.exe .
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags mygo_noinspector -ldflags="-H windowsgui -s -w" -o bin/fancun-viewer.exe ./cmd/fancun-viewer
+rm -rf -- bin/share-target
+mkdir -p bin/share-target
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-H windowsgui -s -w" -o bin/share-target/FancunShareTarget.exe ./cmd/fancun-share-target
+cp sharetarget/AppxManifest.xml bin/share-target/AppxManifest.xml
+cp sharetarget/FancunShareTarget.exe.manifest bin/share-target/FancunShareTarget.exe.manifest
+cp -R sharetarget/Assets bin/share-target/Assets
 go run ./cmd/releasepack -version "$version" > /dev/null
 printf 'Windows installer and checksum: dist/release/FancunSetup-%s-windows-x64.exe, dist/release/SHA256SUMS\n' "$version"

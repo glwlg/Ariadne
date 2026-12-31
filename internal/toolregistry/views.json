@@ -95,6 +95,14 @@
     "minWidth": 520,
     "minHeight": 380
   },
+  "work-docs": {
+    "title": "Fancun - 工作文档",
+    "command": "open_work_docs",
+    "width": 1360,
+    "height": 860,
+    "minWidth": 1024,
+    "minHeight": 640
+  },
   "settings": {
     "title": "Fancun - 设置",
     "command": "open_settings",

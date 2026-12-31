@@ -1656,7 +1656,7 @@ func (w *workbench) snapshot() viewSnapshot {
 // --- MyGo + Lobe MyGo Immediate-Mode Render Tree ---
 
 func (w *workbench) render(c *ui.Context) {
-	mygoui.Apply(c)
+	mygoui.ApplyPreset(c, mygoui.PresetAPITesting)
 	tk := mygoui.Tokens(c)
 	w.syncUIBuffers()
 
@@ -1705,7 +1705,7 @@ func (w *workbench) renderSidebar(c *ui.Context, tk *theme.Tokens, snap viewSnap
 		Width(256).
 		Shrink(0).
 		AlignSelf(ui.Stretch).
-		Background(tk.BgContainer).
+		Background(tk.BgContainerSecondary).
 		Clip().
 		Children(func() {
 			// Header
@@ -1790,7 +1790,7 @@ func (w *workbench) renderSidebar(c *ui.Context, tk *theme.Tokens, snap viewSnap
 						Shrink(0).
 						Children(func() {
 							ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, "快速编辑环境").FontSize(11.5).FontWeight(600).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
+								ui.Text(c, "快速编辑环境").FontSize(12).FontWeight(600).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
 								if action.Button(c, "保存", action.ButtonProps{Variant: action.Primary, Size: theme.Small}).Shrink(0).Clicked() {
 									w.saveEnvironments()
 								}
@@ -1804,7 +1804,7 @@ func (w *workbench) renderSidebar(c *ui.Context, tk *theme.Tokens, snap viewSnap
 								Placeholder: "KEY=VALUE",
 								MinRows:     3,
 								MaxRows:     5,
-							}).Font("monospace").FontSize(11.5).Label("快速环境变量")
+							}).Font(mygoui.MonoFont).FontSize(12).Label("快速环境变量")
 							if w.uiEnvVarsText != prevQuickVars {
 								w.setActiveEnvVars(w.uiEnvVarsText)
 							}
@@ -1920,9 +1920,9 @@ func (w *workbench) renderRequestListItem(c *ui.Context, tk *theme.Tokens, req a
 		}).Shrink(0)
 
 		ui.Column(c).Gap(1).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			ui.Text(c, title).FontSize(12.5).FontWeight(500).TextColor(tk.Text).SingleLine()
+			ui.Text(c, title).FontSize(13).FontWeight(500).TextColor(tk.Text).SingleLine()
 			if folder != "" {
-				ui.Text(c, folder).FontSize(10.5).TextColor(tk.TextTertiary).SingleLine()
+				ui.Text(c, folder).FontSize(11).TextColor(tk.TextTertiary).SingleLine()
 			}
 		})
 
@@ -2003,7 +2003,7 @@ func (w *workbench) renderTopRequestBar(c *ui.Context, tk *theme.Tokens, snap vi
 				prevURL := w.uiURL
 				urlEl := field.Input(c, &w.uiURL, field.InputProps{
 					Placeholder: "输入请求地址，例如 {{baseUrl}}/get",
-				}).Disabled(!hasReq).Label("请求地址")
+				}).Font(mygoui.MonoFont).Disabled(!hasReq).Label("请求地址")
 				if w.uiURL != prevURL {
 					val := w.uiURL
 					w.mutateActiveRequest(func(req *apitesting.Request) {
@@ -2154,7 +2154,7 @@ func (w *workbench) renderRequestEditor(c *ui.Context, tk *theme.Tokens, snap vi
 func (w *workbench) renderParamsTab(c *ui.Context, tk *theme.Tokens, hasReq bool) {
 	ui.Row(c).Gap(8).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
 		ui.Column(c).Gap(4).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			ui.Text(c, "请求名称").FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
+			ui.Text(c, "请求名称").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
 			prevName := w.uiReqName
 			field.Input(c, &w.uiReqName, field.InputProps{
 				Placeholder: "请求名称",
@@ -2168,7 +2168,7 @@ func (w *workbench) renderParamsTab(c *ui.Context, tk *theme.Tokens, hasReq bool
 			}
 		})
 		ui.Column(c).Gap(4).Width(132).Shrink(0).Children(func() {
-			ui.Text(c, "分组目录").FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
+			ui.Text(c, "分组目录").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
 			prevFolder := w.uiReqFolder
 			field.Input(c, &w.uiReqFolder, field.InputProps{
 				Placeholder: "可选分组",
@@ -2219,7 +2219,7 @@ func (w *workbench) renderParamsTab(c *ui.Context, tk *theme.Tokens, hasReq bool
 				Placeholder: "page=1\nsize=20\n# debug=true",
 				MinRows:     6,
 				MaxRows:     16,
-			}).Font("monospace").FontSize(12.5).Disabled(!hasReq).Label("Query 参数")
+			}).Font(mygoui.MonoFont).FontSize(13).Disabled(!hasReq).Label("Query 参数")
 			if w.uiParamsText != prevParams {
 				val := w.uiParamsText
 				w.mutateActiveRequest(func(req *apitesting.Request) {
@@ -2281,7 +2281,7 @@ func (w *workbench) renderHeadersTab(c *ui.Context, tk *theme.Tokens, hasReq boo
 				Placeholder: "Accept: application/json\nAuthorization: Bearer {{token}}\n# X-Debug: 1",
 				MinRows:     8,
 				MaxRows:     18,
-			}).Font("monospace").FontSize(12.5).Disabled(!hasReq).Label("请求头")
+			}).Font(mygoui.MonoFont).FontSize(13).Disabled(!hasReq).Label("请求头")
 			if w.uiHeadersText != prevHeaders {
 				val := w.uiHeadersText
 				w.mutateActiveRequest(func(req *apitesting.Request) {
@@ -2350,7 +2350,7 @@ func (w *workbench) renderBodyTab(c *ui.Context, tk *theme.Tokens, hasReq bool) 
 		Placeholder: placeholder,
 		MinRows:     10,
 		MaxRows:     22,
-	}).Font("monospace").FontSize(12.5).Disabled(!hasReq).Label("请求体")
+	}).Font(mygoui.MonoFont).FontSize(13).Disabled(!hasReq).Label("请求体")
 	if w.uiBodyText != prevBody {
 		val := w.uiBodyText
 		w.mutateActiveRequest(func(req *apitesting.Request) {
@@ -2365,7 +2365,7 @@ func (w *workbench) renderBodyTab(c *ui.Context, tk *theme.Tokens, hasReq bool) 
 				Placeholder: "{\n  \"id\": \"1\"\n}",
 				MinRows:     4,
 				MaxRows:     10,
-			}).Font("monospace").FontSize(12).Disabled(!hasReq).Label("GraphQL 变量")
+			}).Font(mygoui.MonoFont).FontSize(12).Disabled(!hasReq).Label("GraphQL 变量")
 			if w.uiGraphQLVarsText != prevGQL {
 				val := w.uiGraphQLVarsText
 				w.mutateActiveRequest(func(req *apitesting.Request) {
@@ -2400,7 +2400,7 @@ func (w *workbench) renderAuthTab(c *ui.Context, tk *theme.Tokens, hasReq bool) 
 		switch w.uiAuthType {
 		case "bearer":
 			ui.Column(c).Gap(4).AlignSelf(ui.Stretch).Children(func() {
-				ui.Text(c, "Bearer Token").FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
+				ui.Text(c, "Bearer Token").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
 				prev := w.uiAuthToken
 				field.Input(c, &w.uiAuthToken, field.InputProps{
 					Placeholder: "例如 {{token}} 或实际访问令牌",
@@ -2416,7 +2416,7 @@ func (w *workbench) renderAuthTab(c *ui.Context, tk *theme.Tokens, hasReq bool) 
 		case "basic":
 			ui.Column(c).Gap(8).AlignSelf(ui.Stretch).Children(func() {
 				ui.Column(c).Gap(4).Children(func() {
-					ui.Text(c, "用户名").FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
+					ui.Text(c, "用户名").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
 					prevU := w.uiAuthUser
 					field.Input(c, &w.uiAuthUser, field.InputProps{
 						Placeholder: "用户名",
@@ -2430,7 +2430,7 @@ func (w *workbench) renderAuthTab(c *ui.Context, tk *theme.Tokens, hasReq bool) 
 					}
 				})
 				ui.Column(c).Gap(4).Children(func() {
-					ui.Text(c, "密码").FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
+					ui.Text(c, "密码").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
 					prevP := w.uiAuthPass
 					field.Input(c, &w.uiAuthPass, field.InputProps{
 						Placeholder: "密码或 {{password}}",
@@ -2448,7 +2448,7 @@ func (w *workbench) renderAuthTab(c *ui.Context, tk *theme.Tokens, hasReq bool) 
 			ui.Column(c).Gap(8).AlignSelf(ui.Stretch).Children(func() {
 				ui.Row(c).Gap(8).AlignSelf(ui.Stretch).Children(func() {
 					ui.Column(c).Gap(4).Grow(1).Basis(0).MinWidth(0).Children(func() {
-						ui.Text(c, "Key 名称").FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
+						ui.Text(c, "Key 名称").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
 						prevK := w.uiAuthKey
 						field.Input(c, &w.uiAuthKey, field.InputProps{
 							Placeholder: "X-API-Key",
@@ -2462,7 +2462,7 @@ func (w *workbench) renderAuthTab(c *ui.Context, tk *theme.Tokens, hasReq bool) 
 						}
 					})
 					ui.Column(c).Gap(4).Width(120).Shrink(0).Children(func() {
-						ui.Text(c, "传递位置").FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
+						ui.Text(c, "传递位置").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
 						prevIn := w.uiAuthIn
 						field.Select(c, &w.uiAuthIn, field.SelectProps{
 							Options:  apiKeyInOptions(),
@@ -2479,7 +2479,7 @@ func (w *workbench) renderAuthTab(c *ui.Context, tk *theme.Tokens, hasReq bool) 
 					})
 				})
 				ui.Column(c).Gap(4).Children(func() {
-					ui.Text(c, "Value 值").FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
+					ui.Text(c, "Value 值").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
 					prevV := w.uiAuthVal
 					field.Input(c, &w.uiAuthVal, field.InputProps{
 						Placeholder: "{{apiKey}}",
@@ -2516,7 +2516,7 @@ func (w *workbench) renderAssertionsTab(c *ui.Context, tk *theme.Tokens, hasReq 
 			Placeholder: "status equals 200\njson $.ok equals true\nheader Content-Type contains json",
 			MinRows:     5,
 			MaxRows:     12,
-		}).Font("monospace").FontSize(12).Disabled(!hasReq).Label("响应断言")
+		}).Font(mygoui.MonoFont).FontSize(12).Disabled(!hasReq).Label("响应断言")
 		if w.uiAssertionsText != prevAsserts {
 			val := w.uiAssertionsText
 			w.mutateActiveRequest(func(req *apitesting.Request) {
@@ -2531,7 +2531,7 @@ func (w *workbench) renderAssertionsTab(c *ui.Context, tk *theme.Tokens, hasReq 
 			Placeholder: "token = json:$.data.token [environment]\nrequestId = header:X-Request-Id [environment]",
 			MinRows:     4,
 			MaxRows:     10,
-		}).Font("monospace").FontSize(12).Disabled(!hasReq).Label("响应变量提取")
+		}).Font(mygoui.MonoFont).FontSize(12).Disabled(!hasReq).Label("响应变量提取")
 		if w.uiVarExtractsText != prevVars {
 			val := w.uiVarExtractsText
 			w.mutateActiveRequest(func(req *apitesting.Request) {
@@ -2627,7 +2627,7 @@ func (w *workbench) renderEnvTab(c *ui.Context, tk *theme.Tokens, snap viewSnaps
 				Placeholder: "baseUrl=https://api.dev.example.com\ntoken=dev-token",
 				MinRows:     5,
 				MaxRows:     12,
-			}).Font("monospace").FontSize(12.5).Label("当前环境变量")
+			}).Font(mygoui.MonoFont).FontSize(13).Label("当前环境变量")
 			if w.uiEnvVarsText != prevEnvVars {
 				w.setActiveEnvVars(w.uiEnvVarsText)
 				w.uiEnvVarRows = variablesToKVRows(ParseVariablesText(w.uiEnvVarsText, kvRowsToVariables(w.uiEnvVarRows)))
@@ -2681,7 +2681,7 @@ func (w *workbench) renderEnvTab(c *ui.Context, tk *theme.Tokens, snap viewSnaps
 				Placeholder: "baseUrl=https://httpbin.org",
 				MinRows:     4,
 				MaxRows:     10,
-			}).Font("monospace").FontSize(12.5).Label("集合共享变量")
+			}).Font(mygoui.MonoFont).FontSize(13).Label("集合共享变量")
 			if w.uiColVarsText != prevColVars {
 				w.setCollectionVars(w.uiColVarsText)
 				w.uiColVarRows = variablesToKVRows(ParseVariablesText(w.uiColVarsText, kvRowsToVariables(w.uiColVarRows)))
@@ -2704,19 +2704,19 @@ func (w *workbench) renderEnvTab(c *ui.Context, tk *theme.Tokens, snap viewSnaps
 func (w *workbench) renderGitIOTab(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
 	mygoui.SectionCard(c, "Git 仓库同步", "将当前集合双向同步到本地 Git 仓库", func() {
 		ui.Column(c).Gap(6).AlignSelf(ui.Stretch).Children(func() {
-			ui.Text(c, "本地仓库目录").FontSize(11.5).TextColor(tk.TextSecondary).SingleLine()
+			ui.Text(c, "本地仓库目录").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
 			field.Input(c, &w.uiGitRepoPath, field.InputProps{
 				Placeholder: `例如：D:\repos\api-collections`,
 				Size:        theme.Small,
 			}).Label("本地仓库目录")
 
-			ui.Text(c, "远端地址（可选）").FontSize(11.5).TextColor(tk.TextSecondary).SingleLine()
+			ui.Text(c, "远端地址（可选）").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
 			field.Input(c, &w.uiGitRemote, field.InputProps{
 				Placeholder: "https://... 或 git@...",
 				Size:        theme.Small,
 			}).Label("远端地址")
 
-			ui.Text(c, "提交说明（提交推送时使用）").FontSize(11.5).TextColor(tk.TextSecondary).SingleLine()
+			ui.Text(c, "提交说明（提交推送时使用）").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
 			field.Input(c, &w.uiGitCommitMsg, field.InputProps{
 				Placeholder: "留空则自动生成提交说明",
 				Size:        theme.Small,
@@ -2747,8 +2747,8 @@ func (w *workbench) renderGitIOTab(c *ui.Context, tk *theme.Tokens, snap viewSna
 				AlignSelf(ui.Stretch).
 				Children(func() {
 					ui.Text(c, FormatGitStatusSummary(snap.gitStatus, snap.gitBusy)).
-						Font("monospace").
-						FontSize(11.5).
+						Font(mygoui.MonoFont).
+						FontSize(12).
 						TextColor(tk.Text)
 				})
 		})
@@ -2756,7 +2756,7 @@ func (w *workbench) renderGitIOTab(c *ui.Context, tk *theme.Tokens, snap viewSna
 
 	mygoui.SectionCard(c, "导入 / 导出", "支持 Postman / Fancun JSON / Bruno .bru 文件或目录", func() {
 		ui.Column(c).Gap(6).AlignSelf(ui.Stretch).Children(func() {
-			ui.Text(c, "导入路径").FontSize(11.5).TextColor(tk.TextSecondary).SingleLine()
+			ui.Text(c, "导入路径").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
 			ui.Row(c).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
 				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
 					field.Input(c, &w.uiImportPath, field.InputProps{
@@ -2769,7 +2769,7 @@ func (w *workbench) renderGitIOTab(c *ui.Context, tk *theme.Tokens, snap viewSna
 				}
 			})
 
-			ui.Text(c, "导出路径（导出当前集合为 JSON）").FontSize(11.5).TextColor(tk.TextSecondary).SingleLine()
+			ui.Text(c, "导出路径（导出当前集合为 JSON）").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
 			ui.Row(c).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
 				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
 					field.Input(c, &w.uiExportPath, field.InputProps{
@@ -2848,8 +2848,8 @@ func (w *workbench) renderResponsePane(c *ui.Context, tk *theme.Tokens, snap vie
 					display.Tag(c, statusLabel, display.TagProps{
 						Color: statusColor,
 					}).Shrink(0)
-					ui.Text(c, elapsedText).Font("monospace").FontSize(12).TextColor(tk.TextSecondary).Shrink(0).SingleLine()
-					ui.Text(c, sizeText).Font("monospace").FontSize(12).TextColor(tk.TextSecondary).Shrink(0).SingleLine()
+					ui.Text(c, elapsedText).Font(mygoui.MonoFont).FontSize(12).TextColor(tk.TextSecondary).Shrink(0).SingleLine()
+					ui.Text(c, sizeText).Font(mygoui.MonoFont).FontSize(12).TextColor(tk.TextSecondary).Shrink(0).SingleLine()
 					ui.Box(c).Grow(1).MinWidth(0)
 
 					isSSE := snap.response != nil && snap.response.Streaming
@@ -2968,7 +2968,7 @@ func (w *workbench) renderResponseBodyTab(c *ui.Context, tk *theme.Tokens, snap 
 			if displayBody == "" {
 				displayBody = w.uiRespBody
 			}
-			mygoui.JSONBlock(c.Key("resp-json"), displayBody, 12.5)
+			mygoui.JSONBlock(c.Key("resp-json"), displayBody, 13)
 			return
 		}
 		lang := detectResponseLanguage(snap.response)
@@ -2977,7 +2977,7 @@ func (w *workbench) renderResponseBodyTab(c *ui.Context, tk *theme.Tokens, snap 
 			Variant:  code.Outlined,
 			Wrap:     true,
 			NoCopy:   true,
-			FontSize: 12.5,
+			FontSize: 13,
 		})
 		return
 	}
@@ -2986,7 +2986,7 @@ func (w *workbench) renderResponseBodyTab(c *ui.Context, tk *theme.Tokens, snap 
 		Placeholder: "发送请求后将在此显示响应正文...",
 		MinRows:     14,
 		MaxRows:     32,
-	}).Font("monospace").FontSize(12.5).ReadOnly(true).Label("响应正文")
+	}).Font(mygoui.MonoFont).FontSize(13).ReadOnly(true).Label("响应正文")
 }
 
 func (w *workbench) renderResponseHeadersTab(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
@@ -3022,8 +3022,8 @@ func (w *workbench) renderResponseHeadersTab(c *ui.Context, tk *theme.Tokens, sn
 				Background(tk.FillQuaternary).
 				AlignSelf(ui.Stretch).
 				Children(func() {
-					ui.Text(c, "Header").FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Grow(2).Basis(0).MinWidth(0).SingleLine()
-					ui.Text(c, "Value").FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Grow(3).Basis(0).MinWidth(0).SingleLine()
+					ui.Text(c, "Header").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).Grow(2).Basis(0).MinWidth(0).SingleLine()
+					ui.Text(c, "Value").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).Grow(3).Basis(0).MinWidth(0).SingleLine()
 					ui.Box(c).Width(26).Shrink(0)
 				})
 			for i, h := range snap.response.Headers {
@@ -3039,8 +3039,8 @@ func (w *workbench) renderResponseHeadersTab(c *ui.Context, tk *theme.Tokens, sn
 				}
 				name, val := h.Name, h.Value
 				row.Children(func() {
-					ui.Text(rc, name).Font("monospace").FontSize(12).FontWeight(600).TextColor(tk.Text).Grow(2).Basis(0).MinWidth(0)
-					ui.Text(rc, val).Font("monospace").FontSize(12).TextColor(tk.TextSecondary).Grow(3).Basis(0).MinWidth(0)
+					ui.Text(rc, name).Font(mygoui.MonoFont).FontSize(12).FontWeight(600).TextColor(tk.Text).Grow(2).Basis(0).MinWidth(0)
+					ui.Text(rc, val).Font(mygoui.MonoFont).FontSize(12).TextColor(tk.TextSecondary).Grow(3).Basis(0).MinWidth(0)
 					if action.ActionIcon(rc, lucide.Copy(), action.ActionIconProps{
 						Size:  theme.Small,
 						Title: "复制值",
@@ -3086,8 +3086,8 @@ func (w *workbench) renderResponseAssertionsTab(c *ui.Context, tk *theme.Tokens,
 					Children(func() {
 						display.Tag(cItem, tagText, display.TagProps{Color: tagColor, Size: theme.Small}).Shrink(0)
 						ui.Column(cItem).Gap(2).Grow(1).Basis(0).MinWidth(0).Children(func() {
-							ui.Text(cItem, mygoui.SingleLineText(ruleDesc)).Font("monospace").FontSize(12).FontWeight(600).TextColor(tk.Text).SingleLine()
-							ui.Text(cItem, mygoui.SingleLineText(detail)).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine()
+							ui.Text(cItem, mygoui.SingleLineText(ruleDesc)).Font(mygoui.MonoFont).FontSize(12).FontWeight(600).TextColor(tk.Text).SingleLine()
+							ui.Text(cItem, mygoui.SingleLineText(detail)).FontSize(12).TextColor(tk.TextSecondary).SingleLine()
 						})
 					})
 			}
@@ -3112,7 +3112,7 @@ func (w *workbench) renderResponseAssertionsTab(c *ui.Context, tk *theme.Tokens,
 					Children(func() {
 						display.Tag(cItem, firstNonEmpty(ev.Scope, "env"), display.TagProps{Color: tagColor, Size: theme.Small}).Shrink(0)
 						ui.Text(cItem, fmt.Sprintf("%s = %s", ev.Name, firstNonEmpty(ev.Value, ev.Message))).
-							Font("monospace").FontSize(12).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
+							Font(mygoui.MonoFont).FontSize(12).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
 					})
 			}
 		})
@@ -3129,7 +3129,7 @@ func (w *workbench) renderResponseRunnerTab(c *ui.Context, tk *theme.Tokens, sna
 		Shrink(0).
 		Children(func() {
 			ui.Text(c, FormatRunnerSummary(snap.runnerResult, snap.runningCollection)).
-				FontSize(12.5).
+				FontSize(13).
 				FontWeight(600).
 				TextColor(tk.Text).
 				Grow(1).
@@ -3196,7 +3196,7 @@ func (w *workbench) renderRunnerRowItem(c *ui.Context, tk *theme.Tokens, row run
 		display.Tag(c, statusText, display.TagProps{Color: statusColor, Size: theme.Small}).Shrink(0)
 		display.Tag(c, row.Method, display.TagProps{Color: methodTagColor(row.Method), Size: theme.Small}).Shrink(0)
 		ui.Column(c).Gap(2).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			ui.Text(c, mygoui.SingleLineText(row.Name)).FontSize(12.5).FontWeight(600).TextColor(tk.Text).SingleLine()
+			ui.Text(c, mygoui.SingleLineText(row.Name)).FontSize(13).FontWeight(600).TextColor(tk.Text).SingleLine()
 			ui.Text(c, mygoui.SingleLineText(detail)).FontSize(11).TextColor(tk.TextSecondary).SingleLine()
 		})
 	})

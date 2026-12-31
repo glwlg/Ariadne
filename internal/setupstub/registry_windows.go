@@ -3,10 +3,14 @@
 package setupstub
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"fancun/internal/imageviewer"
 	"fancun/internal/notepad"
@@ -23,6 +27,7 @@ func registerNotepadShellAssoc(productName string, exePath string, iconPath stri
 	if info, err := os.Stat(viewerExe); err == nil && !info.IsDir() {
 		_ = imageviewer.RegisterShellIntegration(viewerExe, iconPath, true, true)
 	}
+	registerShareTargetPackage(filepath.Dir(exePath))
 }
 
 func cleanupNotepadShellAssoc(productName string) {
@@ -31,6 +36,44 @@ func cleanupNotepadShellAssoc(productName string) {
 	}
 	_ = notepad.UnregisterShellIntegration(true, true)
 	_ = imageviewer.UnregisterShellIntegration(true, true)
+	unregisterShareTargetPackage()
+}
+
+func registerShareTargetPackage(installDir string) {
+	pkgDir := filepath.Join(installDir, "share-target")
+	manifest := filepath.Join(pkgDir, "AppxManifest.xml")
+	exe := filepath.Join(pkgDir, "FancunShareTarget.exe")
+	if _, err := os.Stat(manifest); err != nil {
+		return
+	}
+	if _, err := os.Stat(exe); err != nil {
+		return
+	}
+	escManifest := strings.ReplaceAll(manifest, "'", "''")
+	escDir := strings.ReplaceAll(pkgDir, "'", "''")
+	script := fmt.Sprintf(
+		"$ErrorActionPreference='SilentlyContinue'; "+
+			"$existing = Get-AppxPackage -Name 'Fancun.ShareTarget'; "+
+			"if ($existing) { $existing | Remove-AppxPackage }; "+
+			"Add-AppxPackage -Register '%s' -ExternalLocation '%s'",
+		escManifest, escDir,
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.Stdin = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = cmd.Run()
+}
+
+func unregisterShareTargetPackage() {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	script := "$ErrorActionPreference='SilentlyContinue'; Get-AppxPackage -Name 'Fancun.ShareTarget' | Remove-AppxPackage"
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd.Stdin = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = cmd.Run()
 }
 
 func setAutostart(productName string, exePath string) error {

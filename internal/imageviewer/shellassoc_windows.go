@@ -72,9 +72,12 @@ func ResolveViewerExeAndIcon() (string, string) {
 			exe = candidate
 		}
 	}
-	icon := filepath.Join(dir, "logo.ico")
+	icon := filepath.Join(dir, "logo-image-viewer.ico")
 	if _, err := os.Stat(icon); err != nil {
-		icon = exe + ",0"
+		icon = filepath.Join(dir, "logo.ico")
+		if _, err := os.Stat(icon); err != nil {
+			icon = exe + ",0"
+		}
 	}
 	return exe, icon
 }

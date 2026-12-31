@@ -44,7 +44,7 @@ func buildSetupInstaller(options Options, packageName string, zipPath string) (P
 		return PackageFile{}, "", err
 	}
 
-	cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-H windowsgui", "-o", setupPath, ".")
+	cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-H windowsgui -s -w", "-o", setupPath, ".")
 	cmd.Dir = buildDir
 	cmd.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0")
 	output, err := cmd.CombinedOutput()
@@ -57,6 +57,193 @@ func buildSetupInstaller(options Options, packageName string, zipPath string) (P
 		return PackageFile{}, "", err
 	}
 	return file, setupPath, nil
+}
+
+// buildUninstaller compiles a lightweight payload-free <ProductName>Uninstall.exe
+// (~3 MB instead of copying the ~245 MB setup installer) into appDir so installed
+// directories and .previous-* backups never duplicate payload.zip.
+func buildUninstaller(options Options, appDir string, packageDir string) (PackageFile, error) {
+	uninstallerName := options.ProductName + "Uninstall.exe"
+	outPath := filepath.Join(appDir, uninstallerName)
+	if err := os.Remove(outPath); err != nil && !os.IsNotExist(err) {
+		return PackageFile{}, err
+	}
+
+	moduleRoot, err := findModuleRoot()
+	if err != nil {
+		return PackageFile{}, err
+	}
+	buildParent := filepath.Join(moduleRoot, "dist", "release", "setup-build")
+	if err := os.MkdirAll(buildParent, 0o755); err != nil {
+		return PackageFile{}, err
+	}
+	defer os.Remove(buildParent)
+	buildDir, err := os.MkdirTemp(buildParent, "uninstall-")
+	if err != nil {
+		return PackageFile{}, err
+	}
+	defer os.RemoveAll(buildDir)
+
+	if err := os.WriteFile(filepath.Join(buildDir, "main.go"), []byte(uninstallerMainSource(options)), 0o644); err != nil {
+		return PackageFile{}, err
+	}
+	if err := buildUninstallerResources(options, moduleRoot, buildDir, uninstallerName); err != nil {
+		return PackageFile{}, err
+	}
+
+	cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-H windowsgui -s -w", "-o", outPath, ".")
+	cmd.Dir = buildDir
+	cmd.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return PackageFile{}, fmt.Errorf("build uninstaller: %w\n%s", err, strings.TrimSpace(string(output)))
+	}
+	return describeFile(outPath, packageDir)
+}
+
+func buildUninstallerResources(options Options, moduleRoot string, buildDir string, exeName string) error {
+	iconSource := setupIconSource(options, moduleRoot)
+	iconName := "uninstall-logo" + filepath.Ext(iconSource)
+	iconTarget := filepath.Join(buildDir, iconName)
+	if err := copyFile(iconSource, iconTarget); err != nil {
+		return err
+	}
+	configPath := filepath.Join(buildDir, "winres.json")
+	if err := os.WriteFile(configPath, []byte(uninstallerWinresConfig(options, iconName, exeName)), 0o644); err != nil {
+		return err
+	}
+	cmd := exec.Command("go", "run", "github.com/tc-hib/go-winres@v0.3.3", "make", "--in", "winres.json", "--arch", "amd64", "--out", "uninstall_resource.syso", "--no-suffix")
+	cmd.Dir = buildDir
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("build uninstaller resources: %w\n%s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+func uninstallerWinresConfig(options Options, iconPath string, exeName string) string {
+	return fmt.Sprintf(`{
+  "RT_GROUP_ICON": {
+    "APP": {
+      "0000": %s
+    }
+  },
+  "RT_MANIFEST": {
+    "#1": {
+      "0409": {
+        "identity": {
+          "name": %s,
+          "version": "0.0.0.0"
+        },
+        "description": %s,
+        "minimum-os": "win10",
+        "execution-level": "as invoker",
+        "ui-access": false,
+        "auto-elevate": false,
+        "dpi-awareness": "permonitorv2",
+        "long-path-aware": true,
+        "use-common-controls-v6": true
+      }
+    }
+  },
+  "RT_VERSION": {
+    "#1": {
+      "0000": {
+        "fixed": {
+          "file_version": "0.0.0.0",
+          "product_version": "0.0.0.0"
+        },
+        "info": {
+          "0409": {
+            "CompanyName": %s,
+            "FileDescription": %s,
+            "FileVersion": "0.0.0.0",
+            "InternalName": "fancun-uninstall",
+            "LegalCopyright": "Fancun contributors",
+            "OriginalFilename": %s,
+            "ProductName": %s,
+            "ProductVersion": %s
+          }
+        }
+      }
+    }
+  }
+}
+`, strconv.Quote(filepath.ToSlash(iconPath)),
+		strconv.Quote(options.ProductName+".Uninstaller"),
+		strconv.Quote(options.ProductName+" uninstaller"),
+		strconv.Quote(options.ProductName),
+		strconv.Quote(options.ProductName+" uninstaller"),
+		strconv.Quote(exeName),
+		strconv.Quote(options.ProductName),
+		strconv.Quote(options.Version))
+}
+
+func uninstallerMainSource(options Options) string {
+	displayName := options.effectiveDisplayName()
+	confirmMsg := fmt.Sprintf("确定要卸载 %s 吗？\n\n用户数据（%%APPDATA%%\\%s）将默认保留。", displayName, options.ProductName)
+	return fmt.Sprintf(`package main
+
+import (
+	"fmt"
+	"os"
+
+	"fancun/internal/setupstub"
+)
+
+func main() {
+	parsed := setupstub.ParseArgs(os.Args[1:])
+	installArgs := parsed.InstallArgs
+	isServiceCmd := setupstub.HasFlag(installArgs, "file-search-service-command")
+	isSync := setupstub.HasFlag(installArgs, "synchronous")
+	if !isServiceCmd && !setupstub.HasFlag(installArgs, "uninstall") {
+		installArgs = append([]string{"--uninstall"}, installArgs...)
+	}
+	if !parsed.Quiet && !isServiceCmd && !isSync {
+		if !setupstub.Confirm(%s, %s) {
+			return
+		}
+	}
+	options := setupstub.Options{
+		ProductName:              %s,
+		DisplayName:              %s,
+		Version:                  %s,
+		Args:                     installArgs,
+		UpdateDir:                parsed.UpdateDir,
+		DisableFileSearchService: %t,
+		DisableNotepadShellAssoc: %t,
+	}
+	result, err := setupstub.Run(nil, options)
+	if err != nil {
+		if parsed.Quiet {
+			fmt.Fprintln(os.Stderr, err)
+		} else {
+			setupstub.ShowError(%s, err.Error())
+		}
+		os.Exit(1)
+	}
+	if parsed.Quiet || isServiceCmd {
+		return
+	}
+	switch result.Action {
+	case setupstub.ActionUninstall:
+		setupstub.ShowInfo(%s, %s)
+	case setupstub.ActionUninstallScheduled:
+		setupstub.ShowInfo(%s, %s)
+	}
+}
+`, strconv.Quote("卸载 "+displayName),
+		strconv.Quote(confirmMsg),
+		strconv.Quote(options.ProductName),
+		strconv.Quote(displayName),
+		strconv.Quote(options.Version),
+		options.Standalone,
+		options.Standalone,
+		strconv.Quote(displayName+" 卸载失败"),
+		strconv.Quote(displayName+" 卸载完成"),
+		strconv.Quote(displayName+" 已从当前用户目录卸载。"),
+		strconv.Quote(displayName+" 卸载已开始"),
+		strconv.Quote("卸载程序正在后台移除 "+displayName+"。"))
 }
 
 func buildSetupResources(options Options, moduleRoot string, buildDir string, setupName string) error {
@@ -146,6 +333,7 @@ func setupWinresConfig(options Options, iconPath string, setupName string) strin
 }
 
 func setupMainSource(options Options) string {
+	displayName := options.effectiveDisplayName()
 	return fmt.Sprintf(`package main
 
 import (
@@ -163,9 +351,12 @@ func main() {
 	parsed := setupstub.ParseArgs(os.Args[1:])
 	options := setupstub.Options{
 		ProductName: %s,
+		DisplayName: %s,
 		Version: %s,
 		Args: parsed.InstallArgs,
 		UpdateDir: parsed.UpdateDir,
+		DisableFileSearchService: %t,
+		DisableNotepadShellAssoc: %t,
 	}
 	var result setupstub.Result
 	var err error
@@ -196,14 +387,15 @@ func main() {
 		setupstub.ShowInfo(%s, %s)
 	}
 }
-`, strconv.Quote(options.ProductName), strconv.Quote(options.Version),
-		strconv.Quote(options.ProductName+" 安装失败"),
-		strconv.Quote(options.ProductName+" 卸载完成"),
-		strconv.Quote(options.ProductName+" 已从当前用户目录卸载。"),
-		strconv.Quote(options.ProductName+" 卸载已开始"),
-		strconv.Quote("卸载程序正在后台移除 "+options.ProductName+"。"),
-		strconv.Quote(options.ProductName+" 安装完成"),
-		strconv.Quote("已安装 "+options.ProductName+"。可从开始菜单或桌面快捷方式启动应用。"))
+`, strconv.Quote(options.ProductName), strconv.Quote(displayName), strconv.Quote(options.Version),
+		options.Standalone, options.Standalone,
+		strconv.Quote(displayName+" 安装失败"),
+		strconv.Quote(displayName+" 卸载完成"),
+		strconv.Quote(displayName+" 已从当前用户目录卸载。"),
+		strconv.Quote(displayName+" 卸载已开始"),
+		strconv.Quote("卸载程序正在后台移除 "+displayName+"。"),
+		strconv.Quote(displayName+" 安装完成"),
+		strconv.Quote("已安装 "+displayName+"。可从开始菜单或桌面快捷方式启动应用。"))
 }
 
 func safeSetupName(product string, version string) string {

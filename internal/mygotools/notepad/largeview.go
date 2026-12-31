@@ -338,13 +338,13 @@ func (c *controller) renderLargePane(ctx *ui.Context, pal *notepadPalette, tab n
 					Padding(0, 10, 0, 6).
 					AlignItems(ui.Center).
 					Justify(ui.End).
-					Background(pal.chromeBg).
+					Background(pal.gutterBg).
 					Unselectable().
 					Shrink(0).
 					Cursor(ui.CursorPointer)
 				gutterCell.Children(func() {
 					ui.Text(ctx, strconv.Itoa(rowIdx+1)).
-						Font("monospace").
+						Font(mygoui.MonoFont).
 						FontSize(max(10, fontSize-1)).
 						FontWeight(numWeight).
 						TextColor(numCol).
@@ -374,11 +374,11 @@ func (c *controller) renderLargePane(ctx *ui.Context, pal *notepadPalette, tab n
 				var textEl ui.Element
 				textBox.Children(func() {
 					if len(spans) == 0 {
-						textEl = ui.Text(ctx, " ").Font("monospace").FontSize(fontSize).SingleLine()
+						textEl = ui.Text(ctx, " ").Font(mygoui.MonoFont).FontSize(fontSize).SingleLine()
 					} else if len(spans) == 1 && spans[0].Color == pal.text && spans[0].Weight == 0 && !spans[0].Underline {
-						textEl = ui.Text(ctx, spans[0].Text).Font("monospace").FontSize(fontSize).TextColor(pal.text).SingleLine()
+						textEl = ui.Text(ctx, spans[0].Text).Font(mygoui.MonoFont).FontSize(fontSize).TextColor(pal.text).SingleLine()
 					} else {
-						textEl = ui.RichText(ctx, spans...).Font("monospace").FontSize(fontSize).SingleLine()
+						textEl = ui.RichText(ctx, spans...).Font(mygoui.MonoFont).FontSize(fontSize).SingleLine()
 					}
 					if len(urls) > 0 {
 						if px, _, over := textEl.PointerPosition(); over {
@@ -424,9 +424,9 @@ func hitTestLargeLineURL(ctx *ui.Context, line string, urls []notepad.URLMatch, 
 		}
 		var x0 float32
 		if s > 0 {
-			x0, _ = ctx.MeasureText(0, ui.Span{Text: string(runes[:s]), Font: "monospace", Size: fontSize})
+			x0, _ = ctx.MeasureText(0, ui.Span{Text: string(runes[:s]), Font: mygoui.MonoFont, Size: fontSize})
 		}
-		w, _ := ctx.MeasureText(0, ui.Span{Text: string(runes[s:e]), Font: "monospace", Size: fontSize, Weight: 500})
+		w, _ := ctx.MeasureText(0, ui.Span{Text: string(runes[s:e]), Font: mygoui.MonoFont, Size: fontSize, Weight: 500})
 		if px >= x0 && px <= x0+w {
 			return u.URL
 		}

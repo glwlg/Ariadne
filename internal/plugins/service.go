@@ -107,6 +107,10 @@ func NewService() *Service {
 			Usage:    "img",
 			Examples: []string{"img", "看图", "图片"},
 		}, executeImageViewer),
+		manifest("work_docs", "工作文档", "零侵入管理本地与 OneDrive 多格式工作文档，全文/拼音/OCR 秒搜，内置全局读写双向自动脱敏与 MCP 服务", []string{"doc", "docs", "workdocs", "wendang", "工作文档", "文档", "脱敏", "mcp"}, nil, CommandSchema{
+			Usage:    "docs",
+			Examples: []string{"docs", "工作文档", "文档"},
+		}, executeWorkDocs),
 		manifest("url", "URL 编码/解码", "对 URL 进行编码或解码", []string{"u", "url"}, nil, CommandSchema{
 			Usage:    "url <text-or-url>",
 			Examples: []string{"url https://a.com?q=中文", "u hello world"},
@@ -520,6 +524,10 @@ func executeDiskRadar(query string) []contracts.SearchResult {
 
 func executeImageViewer(query string) []contracts.SearchResult {
 	return []contracts.SearchResult{toolWindowResult("image-viewer", "打开极速看图", "极速看图", "独立原生轻量看图器，支持前后预解码、无极缩放、置顶 Pin、圈注马赛克写剪贴板与双图卷帘对比。", "open_image_viewer")}
+}
+
+func executeWorkDocs(query string) []contracts.SearchResult {
+	return []contracts.SearchResult{toolWindowResult("work-docs", "打开工作文档", "工作文档", "零侵入管理 Office / PDF / Markdown / 图片工作文档，支持全文秒搜、版本折叠与双向自动脱敏 MCP。", "open_work_docs")}
 }
 
 func executeURL(query string) []contracts.SearchResult {

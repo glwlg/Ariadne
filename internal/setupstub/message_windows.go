@@ -11,9 +11,13 @@ import (
 
 const (
 	messageBoxOK            = 0x00000000
+	messageBoxYesNo         = 0x00000004
 	messageBoxIconError     = 0x00000010
+	messageBoxIconQuestion  = 0x00000020
 	messageBoxIconInfo      = 0x00000040
+	messageBoxDefButton2    = 0x00000100
 	messageBoxSetForeground = 0x00010000
+	messageBoxIDYes         = 6
 )
 
 var (
@@ -27,6 +31,24 @@ func ShowInfo(title string, message string) {
 
 func ShowError(title string, message string) {
 	showMessageBox(title, message, messageBoxIconError)
+}
+
+func Confirm(title string, message string) bool {
+	titlePtr, err := windows.UTF16PtrFromString(cleanMessage(title, 120))
+	if err != nil {
+		return false
+	}
+	messagePtr, err := windows.UTF16PtrFromString(cleanMessage(message, 1800))
+	if err != nil {
+		return false
+	}
+	ret, _, _ := procMessageBoxSetupStub.Call(
+		0,
+		uintptr(unsafe.Pointer(messagePtr)),
+		uintptr(unsafe.Pointer(titlePtr)),
+		messageBoxYesNo|messageBoxIconQuestion|messageBoxDefButton2|messageBoxSetForeground,
+	)
+	return ret == messageBoxIDYes
 }
 
 func showMessageBox(title string, message string, icon uintptr) {

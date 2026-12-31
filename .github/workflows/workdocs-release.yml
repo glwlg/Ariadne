@@ -1,0 +1,199 @@
+name: Release 方寸工作文档 (Windows & macOS)
+
+on:
+  push:
+    tags:
+      - 'workdocs-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发布版本号（如 1.0.0，不含 v 前缀）'
+        required: true
+        default: '0.1.0'
+        type: string
+      publish_release:
+        description: '打包完成后自动发布到 GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: workdocs-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-meta:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+    steps:
+      - id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/workdocs-v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            VER="${TAG#workdocs-v}"
+            SHOULD_REL="true"
+          else
+            VER="${{ inputs.version }}"
+            VER="${VER#workdocs-}"
+            VER="${VER#v}"
+            TAG="workdocs-v${VER}"
+            SHOULD_REL="${{ inputs.publish_release }}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_REL}" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test Core & Packaging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run unit & race tests
+        run: |
+          go test -race ./internal/workdocs ./internal/mygotools/workdocs ./internal/releasepack ./internal/setupstub ./cmd/fancun-workdocs
+
+  build-windows:
+    name: Build Windows x64 (Setup + Portable)
+    needs: [resolve-meta, test]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify Windows tests & vet
+        shell: bash
+        run: |
+          go vet ./internal/workdocs ./internal/mygotools/workdocs ./internal/releasepack ./internal/setupstub ./cmd/fancun-workdocs
+          go test ./internal/workdocs ./internal/releasepack ./internal/setupstub ./cmd/fancun-workdocs
+      - name: Build Windows Setup EXE and Portable ZIP
+        shell: bash
+        run: |
+          chmod +x scripts/package-workdocs-windows.sh
+          bash scripts/package-workdocs-windows.sh "${{ needs.resolve-meta.outputs.version }}" dist/workdocs-release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fancun-workdocs-windows
+          path: |
+            dist/workdocs-release/FancunWorkDocsSetup-*-windows-x64.exe
+            dist/workdocs-release/FancunWorkDocs-*-windows-x64-portable.zip
+            dist/workdocs-release/SHA256SUMS-windows.txt
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS Universal (DMG + ZIP)
+    needs: [resolve-meta, test]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Verify macOS tests & vet (incl. Darwin ONNX Runtime backend)
+        run: |
+          go vet ./internal/workdocs ./internal/mygotools/workdocs ./cmd/fancun-workdocs
+          go test -race ./internal/workdocs ./cmd/fancun-workdocs
+      - name: Import Apple Developer ID certificate (optional)
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.APPLE_KEYCHAIN_PASSWORD }}
+        run: |
+          if [[ -z "${APPLE_CERTIFICATE_P12:-}" ]]; then
+            echo "APPLE_CERTIFICATE_P12 not configured; skipping Developer ID import (ad-hoc signing will be used)."
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/certificate.p12"
+          echo -n "$APPLE_CERTIFICATE_P12" | base64 --decode -o "$CERT_PATH"
+          security create-keychain -p "${KEYCHAIN_PASSWORD:-build}" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD:-build}" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+      - name: Build macOS Universal .app, .dmg and .zip
+        env:
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          chmod +x scripts/package-workdocs-macos.sh
+          bash scripts/package-workdocs-macos.sh "${{ needs.resolve-meta.outputs.version }}" dist/workdocs-release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fancun-workdocs-macos
+          path: |
+            dist/workdocs-release/FancunWorkDocs-*-macos-universal.dmg
+            dist/workdocs-release/FancunWorkDocs-*-macos-universal.zip
+            dist/workdocs-release/SHA256SUMS-macos.txt
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [resolve-meta, build-windows, build-macos]
+    if: ${{ needs.resolve-meta.outputs.should_release == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect release assets & merge checksums
+        run: |
+          mkdir -p release-files
+          cp artifacts/fancun-workdocs-windows/FancunWorkDocs* release-files/
+          cp artifacts/fancun-workdocs-macos/FancunWorkDocs* release-files/
+          cat artifacts/fancun-workdocs-windows/SHA256SUMS-windows.txt \
+              artifacts/fancun-workdocs-macos/SHA256SUMS-macos.txt > release-files/SHA256SUMS.txt
+          ls -lh release-files/
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-meta.outputs.tag }}
+          VER: ${{ needs.resolve-meta.outputs.version }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## 方寸工作文档 v${VER}（独立桌面版 · Windows & macOS）
+
+          本地优先的工作文档管理、双向自动脱敏与主流 AI Agent MCP/Skill 接入工作台。数据独立存放在用户目录（Windows: \`%APPDATA%\\FancunWorkDocs\`，macOS: \`~/Library/Application Support/FancunWorkDocs\`），与主程序 Fancun 互不干扰。
+
+          ### 下载说明
+          - **Windows 安装版**：\`FancunWorkDocsSetup-${VER}-windows-x64.exe\`（纯用户目录安装，无需管理员权限，自动创建开始菜单与卸载入口）
+          - **Windows 绿色便携版**：\`FancunWorkDocs-${VER}-windows-x64-portable.zip\`（解压即可运行 \`app/fancunworkdocs.exe\`）
+          - **macOS 通用安装包（Apple Silicon + Intel）**：\`FancunWorkDocs-${VER}-macos-universal.dmg\`（或 \`.zip\`）
+
+          ### 主要特性
+          - 支持 Word / Excel / PPT / PDF / Markdown / HTML / Draw.io / Mermaid / Excalidraw / XMind / 3D / 音视频一站式预览与全文检索
+          - 全局脱敏词典 + 内置凭证规则 + **Windows & macOS 本地 ONNX AI 智能脱敏**，支持无损导出脱敏副本与 MCP 覆盖回写自动还原
+          - 内置 **国际（Claude Code / Codex / Cursor / Windsurf / Antigravity）与国内（WorkBuddy / 千问办公 / Trae / Qwen Code / Qoder / CodeBuddy / Kimi Code）** Agent 一键自动安装 MCP + Skill
+
+          ### 首次运行提示（未签名构建）
+          - **macOS**：将 \`方寸工作文档.app\` 拖入「应用程序」后，若提示无法验证开发者，在终端执行一次：
+            \`\`\`bash
+            xattr -cr /Applications/方寸工作文档.app
+            \`\`\`
+          - **Windows**：若 SmartScreen 弹窗，点击「更多信息」→「仍要运行」。
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-files/* --clobber
+            gh release edit "$TAG" --title "方寸工作文档 v${VER}" --notes-file release-notes.md
+          else
+            gh release create "$TAG" release-files/* \
+              --title "方寸工作文档 v${VER}" \
+              --notes-file release-notes.md
+          fi

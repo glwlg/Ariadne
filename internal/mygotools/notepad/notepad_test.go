@@ -601,3 +601,203 @@ func TestTabBarHorizontalMouseWheelScroll(t *testing.T) {
 		t.Fatalf("expected wheel up to scroll tab bar back left, before=%v after=%v", afterRight, ctrl.tabScroll.X)
 	}
 }
+
+func TestTabBarDoubleClickBlankCreatesNewTab(t *testing.T) {
+	dir := t.TempDir()
+	svc := notepad.NewServiceWithPath(filepath.Join(dir, "notepad.json"))
+	defer svc.Close()
+
+	ctrl := newController(Deps{Notepad: svc})
+	defer ctrl.cleanup()
+	tt := ui.NewTester(ctrl.render, 1080, 720)
+	tt.Frame()
+	tt.Frame()
+
+	initialCount := len(svc.Snapshot().Tabs)
+	if ctrl.tabStripBox.W < 400 {
+		t.Fatalf("expected wide tab strip box, got %+v", ctrl.tabStripBox)
+	}
+	// Double-click far out in the blank region of the tab strip (well beyond the first tab).
+	blankX := ctrl.tabStripBox.X + ctrl.tabStripBox.W - 120
+	blankY := ctrl.tabStripBox.Y + ctrl.tabStripBox.H/2
+	tt.Press(blankX, blankY)
+	tt.Release(blankX, blankY)
+	tt.Frame()
+	tt.Press(blankX, blankY)
+	tt.Release(blankX, blankY)
+	tt.Frame()
+
+	if got := len(svc.Snapshot().Tabs); got != initialCount+1 {
+		t.Fatalf("expected double-clicking blank tab strip to create a new tab (want %d, got %d)", initialCount+1, got)
+	}
+}
+
+func TestCloseTabSaveConfirmation(t *testing.T) {
+	dir := t.TempDir()
+	svc := notepad.NewServiceWithPath(filepath.Join(dir, "notepad.json"))
+	defer svc.Close()
+
+	saveAsTarget := filepath.Join(dir, "saved_draft.txt")
+	var allowSaveAs bool
+	ctrl := newController(Deps{
+		Notepad: svc,
+		SaveFileDialog: func(_ string) (string, bool) {
+			if !allowSaveAs {
+				return "", false
+			}
+			return saveAsTarget, true
+		},
+	})
+	defer ctrl.cleanup()
+	tt := ui.NewTester(ctrl.render, 1080, 720)
+	tt.Frame()
+
+	// 1. Empty new tab (no content ever typed) closes immediately with NO confirmation modal!
+	emptyTab := svc.NewTab()
+	ctrl.refreshFromService()
+	ctrl.closeTab(emptyTab.ID)
+	tt.Frame()
+	if ctrl.hasCloseConfirm() || tt.HasText("保存更改？") {
+		t.Fatalf("empty new tab should close without confirmation modal")
+	}
+	for _, tab := range svc.Snapshot().Tabs {
+		if tab.ID == emptyTab.ID {
+			t.Fatalf("expected empty new tab closed immediately")
+		}
+	}
+
+	// 2. New tab where user typed then deleted all content back to "" ALSO closes without confirmation!
+	clearedTab := svc.NewTab()
+	svc.UpdateContent(clearedTab.ID, "temporary")
+	svc.UpdateContent(clearedTab.ID, "")
+	ctrl.refreshFromService()
+	ctrl.closeTab(clearedTab.ID)
+	tt.Frame()
+	if ctrl.hasCloseConfirm() || tt.HasText("保存更改？") {
+		t.Fatalf("cleared empty new tab should close without confirmation modal")
+	}
+
+	// 3. Non-empty new tab prompts confirmation -> 取消 keeps tab, 另存并关闭 saves + closes!
+	draftTab := svc.NewTab()
+	svc.UpdateContent(draftTab.ID, "unsaved draft body")
+	ctrl.refreshFromService()
+	ctrl.closeTab(draftTab.ID)
+	tt.Frame()
+	if !ctrl.hasCloseConfirm() || !tt.HasText("保存更改？") || !tt.HasText("另存并关闭") {
+		t.Fatalf("expected save confirmation modal for non-empty new tab, got %q", tt.Texts())
+	}
+	// Cancel keeps tab open
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click 取消: %v", err)
+	}
+	if ctrl.hasCloseConfirm() {
+		t.Fatal("expected confirmation modal closed after 取消")
+	}
+	if _, ok := ctrl.findTabInService(draftTab.ID); !ok {
+		t.Fatal("expected draft tab kept after 取消")
+	}
+
+	// Save-As canceled keeps tab open
+	allowSaveAs = false
+	ctrl.closeTab(draftTab.ID)
+	tt.Frame()
+	if err := tt.Click("另存并关闭"); err != nil {
+		t.Fatalf("click 另存并关闭 (cancel): %v", err)
+	}
+	if _, ok := ctrl.findTabInService(draftTab.ID); !ok {
+		t.Fatal("expected draft tab kept when Save-As dialog is canceled")
+	}
+
+	// Save-As confirmed writes file to disk & closes tab!
+	allowSaveAs = true
+	ctrl.closeTab(draftTab.ID)
+	tt.Frame()
+	if err := tt.Click("另存并关闭"); err != nil {
+		t.Fatalf("click 另存并关闭 (confirm): %v", err)
+	}
+	if _, ok := ctrl.findTabInService(draftTab.ID); ok {
+		t.Fatal("expected draft tab closed after Save-As completed")
+	}
+	rawSaved, err := os.ReadFile(saveAsTarget)
+	if err != nil || strings.TrimSpace(string(rawSaved)) != "unsaved draft body" {
+		t.Fatalf("expected draft saved to disk, err=%v raw=%q", err, string(rawSaved))
+	}
+
+	// 4. Clean disk file closes immediately with NO confirmation; dirty disk file prompts & saves/discards!
+	diskPath := filepath.Join(dir, "existing.txt")
+	_ = os.WriteFile(diskPath, []byte("original"), 0o644)
+	cleanTab, err := svc.OpenFile(diskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.refreshFromService()
+	ctrl.closeTab(cleanTab.ID)
+	tt.Frame()
+	if ctrl.hasCloseConfirm() {
+		t.Fatal("clean disk file should close without confirmation")
+	}
+
+	dirtyTab, err := svc.OpenFile(diskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.UpdateContent(dirtyTab.ID, "updated content")
+	ctrl.refreshFromService()
+	ctrl.closeTab(dirtyTab.ID)
+	tt.Frame()
+	if !ctrl.hasCloseConfirm() || !tt.HasText("保存") || !tt.HasText("不保存") {
+		t.Fatalf("expected save confirmation for dirty disk file, got %q", tt.Texts())
+	}
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存: %v", err)
+	}
+	if _, ok := ctrl.findTabInService(dirtyTab.ID); ok {
+		t.Fatal("expected dirty disk file closed after 保存")
+	}
+	diskBytes, _ := os.ReadFile(diskPath)
+	if string(diskBytes) != "updated content" {
+		t.Fatalf("expected updated content written to disk, got %q", string(diskBytes))
+	}
+
+	// 5. Dirty disk file + 不保存 closes tab without modifying disk file!
+	dirtyTab2, _ := svc.OpenFile(diskPath)
+	svc.UpdateContent(dirtyTab2.ID, "discard me")
+	ctrl.refreshFromService()
+	ctrl.closeTab(dirtyTab2.ID)
+	tt.Frame()
+	if err := tt.Click("不保存"); err != nil {
+		t.Fatalf("click 不保存: %v", err)
+	}
+	if _, ok := ctrl.findTabInService(dirtyTab2.ID); ok {
+		t.Fatal("expected dirty tab closed after 不保存")
+	}
+	diskBytes2, _ := os.ReadFile(diskPath)
+	if string(diskBytes2) != "updated content" {
+		t.Fatalf("expected disk file untouched after 不保存, got %q", string(diskBytes2))
+	}
+
+	// 6. Batch closeAllTabs closes empty tabs immediately and prompts with "全部不保存" for multiple dirty tabs!
+	d1 := svc.NewTab()
+	svc.UpdateContent(d1.ID, "dirty 1")
+	d2 := svc.NewTab()
+	svc.UpdateContent(d2.ID, "dirty 2")
+	_ = svc.NewTab() // empty new tab -> closed immediately
+	ctrl.refreshFromService()
+	ctrl.closeAllTabs()
+	tt.Frame()
+	if !tt.HasText("剩余 2 个未保存") || !tt.HasText("全部不保存") {
+		t.Fatalf("expected batch close prompt for 2 dirty tabs, got %q", tt.Texts())
+	}
+	if err := tt.Click("全部不保存"); err != nil {
+		t.Fatalf("click 全部不保存: %v", err)
+	}
+	if ctrl.hasCloseConfirm() {
+		t.Fatal("expected confirm queue cleared after 全部不保存")
+	}
+	if _, ok := ctrl.findTabInService(d1.ID); ok {
+		t.Fatal("expected d1 closed after 全部不保存")
+	}
+	if _, ok := ctrl.findTabInService(d2.ID); ok {
+		t.Fatal("expected d2 closed after 全部不保存")
+	}
+}

@@ -14,11 +14,14 @@ import (
 	"strings"
 	"time"
 
+	"fancun/assets"
+
 	"github.com/Masterminds/semver/v3"
 )
 
 type Options struct {
 	ProductName string
+	DisplayName string
 	Version     string
 	ExePath     string
 	IconPath    string
@@ -26,6 +29,17 @@ type Options struct {
 	CreatedAt   time.Time
 	SkipSetup   bool
 	KeepZip     bool
+	Standalone  bool // Package only the target executable + icon (+ uninstaller), omitting Fancun suite sidecars
+}
+
+func (o Options) effectiveDisplayName() string {
+	if s := strings.TrimSpace(o.DisplayName); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(o.ProductName); s != "" {
+		return s
+	}
+	return "Fancun"
 }
 
 type Manifest struct {
@@ -89,43 +103,73 @@ func Build(options Options) (Result, error) {
 		return Result{}, err
 	}
 	files = append(files, runtimeFiles...)
-	nativeCaptureFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "native-capture"), filepath.Join(appDir, "native-capture"), packageDir, "Fancun.CaptureHost.exe")
-	if err != nil {
-		return Result{}, err
-	}
-	files = append(files, nativeCaptureFiles...)
-	airplayFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "uxplay"), filepath.Join(appDir, "uxplay"), packageDir, "uxplay.exe")
-	if err != nil {
-		return Result{}, err
-	}
-	files = append(files, airplayFiles...)
-	controlFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "iphone-control"), filepath.Join(appDir, "iphone-control"), packageDir, "Fancun.iPhoneControl.exe")
-	if err != nil {
-		return Result{}, err
-	}
-	files = append(files, controlFiles...)
-	fileSearchFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "file-search"), filepath.Join(appDir, "file-search"), packageDir, "fancun_search.dll")
-	if err != nil {
-		return Result{}, err
-	}
-	files = append(files, fileSearchFiles...)
-	diskRadarFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "disk-radar"), filepath.Join(appDir, "disk-radar"), packageDir, "fancun_diskradar.dll")
-	if err != nil {
-		return Result{}, err
-	}
-	files = append(files, diskRadarFiles...)
-	viewerExePath := filepath.Join(filepath.Dir(options.ExePath), "fancun-viewer.exe")
-	if info, statErr := os.Stat(viewerExePath); statErr == nil && !info.IsDir() {
-		if file, err := copyPackageFile(viewerExePath, filepath.Join(appDir, "fancun-viewer.exe"), packageDir); err != nil {
+	if !options.Standalone {
+		nativeCaptureFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "native-capture"), filepath.Join(appDir, "native-capture"), packageDir, "Fancun.CaptureHost.exe")
+		if err != nil {
 			return Result{}, err
-		} else {
-			files = append(files, file)
+		}
+		files = append(files, nativeCaptureFiles...)
+		airplayFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "uxplay"), filepath.Join(appDir, "uxplay"), packageDir, "uxplay.exe")
+		if err != nil {
+			return Result{}, err
+		}
+		files = append(files, airplayFiles...)
+		controlFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "iphone-control"), filepath.Join(appDir, "iphone-control"), packageDir, "Fancun.iPhoneControl.exe")
+		if err != nil {
+			return Result{}, err
+		}
+		files = append(files, controlFiles...)
+		fileSearchFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "file-search"), filepath.Join(appDir, "file-search"), packageDir, "fancun_search.dll")
+		if err != nil {
+			return Result{}, err
+		}
+		files = append(files, fileSearchFiles...)
+		diskRadarFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "disk-radar"), filepath.Join(appDir, "disk-radar"), packageDir, "fancun_diskradar.dll")
+		if err != nil {
+			return Result{}, err
+		}
+		files = append(files, diskRadarFiles...)
+		viewerExePath := filepath.Join(filepath.Dir(options.ExePath), "fancun-viewer.exe")
+		if info, statErr := os.Stat(viewerExePath); statErr == nil && !info.IsDir() {
+			if file, err := copyPackageFile(viewerExePath, filepath.Join(appDir, "fancun-viewer.exe"), packageDir); err != nil {
+				return Result{}, err
+			} else {
+				files = append(files, file)
+			}
+		}
+		shareTargetSrc := filepath.Join(filepath.Dir(options.ExePath), "share-target")
+		if info, statErr := os.Stat(shareTargetSrc); statErr == nil && info.IsDir() {
+			shareFiles, err := copyRequiredDirectory(shareTargetSrc, filepath.Join(appDir, "share-target"), packageDir, "FancunShareTarget.exe")
+			if err != nil {
+				return Result{}, err
+			}
+			files = append(files, shareFiles...)
 		}
 	}
 	if file, err := copyPackageFile(options.IconPath, filepath.Join(appDir, "logo.ico"), packageDir); err != nil {
 		return Result{}, err
 	} else {
 		files = append(files, file)
+	}
+	if !options.Standalone {
+		iconDir := filepath.Dir(options.IconPath)
+		for _, companion := range assets.CompanionIconFiles {
+			src := filepath.Join(iconDir, companion)
+			if info, statErr := os.Stat(src); statErr == nil && !info.IsDir() {
+				if file, err := copyPackageFile(src, filepath.Join(appDir, companion), packageDir); err != nil {
+					return Result{}, err
+				} else {
+					files = append(files, file)
+				}
+			}
+		}
+	}
+	if !options.SkipSetup {
+		uninstallerFile, err := buildUninstaller(options, appDir, packageDir)
+		if err != nil {
+			return Result{}, err
+		}
+		files = append(files, uninstallerFile)
 	}
 
 	if err := os.WriteFile(filepath.Join(packageDir, "README.txt"), []byte(readmeText(options)), 0o644); err != nil {
@@ -138,7 +182,7 @@ func Build(options Options) (Result, error) {
 		CreatedAt:   options.CreatedAt.Unix(),
 		Platform:    "windows",
 		Arch:        runtime.GOARCH,
-		InstallDir:  `%LOCALAPPDATA%\Programs\Fancun`,
+		InstallDir:  `%LOCALAPPDATA%\Programs\` + options.ProductName,
 		PackageDir:  packageDir,
 		ZipPath:     zipPath,
 		Files:       files,

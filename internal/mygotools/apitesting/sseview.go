@@ -236,7 +236,7 @@ func (w *workbench) renderSSEResponseBody(c *ui.Context, tk *theme.Tokens, snap 
 			Placeholder: "等待 SSE 原始数据流...",
 			MinRows:     14,
 			MaxRows:     32,
-		}).Font("monospace").FontSize(12.5).ReadOnly(true).Label("响应正文")
+		}).Font(mygoui.MonoFont).FontSize(13).ReadOnly(true).Label("响应正文")
 		if snap.runningReq {
 			sentinel := ui.Box(c.Key("sse-raw-tail")).Height(1)
 			sentinel.ScrollIntoView()
@@ -267,7 +267,7 @@ func (w *workbench) renderSSEResponseBody(c *ui.Context, tk *theme.Tokens, snap 
 			Border(1, tk.BorderSecondary).
 			AlignSelf(ui.Stretch).
 			Children(func() {
-				ui.Text(c, msg).FontSize(12.5).TextColor(tk.TextSecondary)
+				ui.Text(c, msg).FontSize(13).TextColor(tk.TextSecondary)
 			})
 		return
 	}
@@ -279,7 +279,7 @@ func (w *workbench) renderSSEResponseBody(c *ui.Context, tk *theme.Tokens, snap 
 	}
 	if truncatedCount > 0 {
 		ui.Text(c, fmt.Sprintf("仅展示最新 %d 条事件（已折叠更早的 %d 条，切换「原始流」或点击「复制」查看完整内容）", len(visible), truncatedCount)).
-			FontSize(11.5).TextColor(tk.TextTertiary)
+			FontSize(12).TextColor(tk.TextTertiary)
 	}
 
 	if w.uiSSEExpanded == nil {
@@ -323,7 +323,7 @@ func (w *workbench) renderSSEEventCard(c *ui.Context, tk *theme.Tokens, ev sseEv
 			// Card Header
 			ui.Row(c).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
 				ui.Text(c, fmt.Sprintf("#%d", ev.Seq)).
-					Font("monospace").FontSize(11.5).FontWeight(700).TextColor(tk.TextSecondary).Shrink(0).SingleLine()
+					Font(mygoui.MonoFont).FontSize(12).FontWeight(700).TextColor(tk.TextSecondary).Shrink(0).SingleLine()
 
 				display.Tag(c, ev.Event, display.TagProps{
 					Color: sseEventTagColor(ev.Event),
@@ -331,7 +331,7 @@ func (w *workbench) renderSSEEventCard(c *ui.Context, tk *theme.Tokens, ev sseEv
 				}).Shrink(0)
 
 				if ev.ID != "" {
-					ui.Text(c, "id:"+ev.ID).Font("monospace").FontSize(11).TextColor(tk.TextTertiary).Shrink(0).SingleLine()
+					ui.Text(c, "id:"+ev.ID).Font(mygoui.MonoFont).FontSize(11).TextColor(tk.TextTertiary).Shrink(0).SingleLine()
 				}
 				if ev.Partial {
 					display.Tag(c, "接收中", display.TagProps{Color: display.TagWarning, Size: theme.Small}).Shrink(0)
@@ -341,10 +341,10 @@ func (w *workbench) renderSSEEventCard(c *ui.Context, tk *theme.Tokens, ev sseEv
 
 				if !ev.ReceivedAt.IsZero() {
 					ui.Text(c, ev.ReceivedAt.Format("15:04:05")).
-						Font("monospace").FontSize(11).TextColor(tk.TextTertiary).Shrink(0).SingleLine()
+						Font(mygoui.MonoFont).FontSize(11).TextColor(tk.TextTertiary).Shrink(0).SingleLine()
 				}
 				ui.Text(c, mygoui.FormatBytes(int64(ev.Bytes))).
-					Font("monospace").FontSize(11).TextColor(tk.TextTertiary).Shrink(0).SingleLine()
+					Font(mygoui.MonoFont).FontSize(11).TextColor(tk.TextTertiary).Shrink(0).SingleLine()
 
 				if isLarge {
 					toggleText := "展开"
@@ -377,7 +377,7 @@ func (w *workbench) renderSSEEventCard(c *ui.Context, tk *theme.Tokens, ev sseEv
 					AlignSelf(ui.Stretch).
 					Children(func() {
 						ui.Text(c, previewText).
-							Font("monospace").
+							Font(mygoui.MonoFont).
 							FontSize(12).
 							TextColor(tk.Text).
 							AlignSelf(ui.Stretch)

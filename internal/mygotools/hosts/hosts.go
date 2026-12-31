@@ -878,7 +878,7 @@ func (c *controller) snapshotAndSyncUI() renderSnapshot {
 }
 
 func (c *controller) render(ctx *ui.Context) {
-	mygoui.Apply(ctx)
+	mygoui.ApplyPreset(ctx, mygoui.PresetSlate)
 	tk := mygoui.Tokens(ctx)
 	snap := c.snapshotAndSyncUI()
 

@@ -13,10 +13,12 @@ import (
 	"sync"
 	"time"
 
+	"fancun/assets"
 	"fancun/internal/appdb"
 	"fancun/internal/launcherwindow"
 	"fancun/internal/networkmonitor"
 	"fancun/internal/toolregistry"
+	"fancun/internal/windowidentity"
 
 	"github.com/egoist/mygo"
 )
@@ -124,6 +126,10 @@ type Service struct {
 	toolRefreshers       map[string]func()
 	toolCleanups         map[string]func()
 	toolWindows          map[string]*mygo.Window
+	restorableOpenViews  map[string]bool
+	windowSizes          map[string]WindowSizeState
+	windowSizeTimers     map[string]*time.Timer
+	restoreOpenFn        func(view string) error
 	memoryReclaimTimer   *time.Timer
 	windowIcon           []byte
 	networkMiniPath      string
@@ -173,6 +179,9 @@ func NewServiceWithOptions(networkMiniPath string, detector FullscreenDetector) 
 		toolRefreshers:       make(map[string]func()),
 		toolCleanups:         make(map[string]func()),
 		toolWindows:          make(map[string]*mygo.Window),
+		restorableOpenViews:  make(map[string]bool),
+		windowSizes:          make(map[string]WindowSizeState),
+		windowSizeTimers:     make(map[string]*time.Timer),
 		launcherNow:          time.Now,
 		captureForegroundFn:  captureForegroundWindowHWND,
 		restoreForegroundFn:  restoreForegroundWindowHWND,
@@ -180,6 +189,8 @@ func NewServiceWithOptions(networkMiniPath string, detector FullscreenDetector) 
 		windowHWNDGetter:     windowHWND,
 	}
 	service.loadNetworkMiniConfig()
+	service.loadRestorableOpenViews()
+	service.loadWindowSizes()
 	return service
 }
 
@@ -188,9 +199,13 @@ func (s *Service) Attach() {
 	s.attached = true
 	s.startNetworkMiniMonitorLocked()
 	restoreNetworkMini := s.networkMiniConfig.Visible
+	restoreViews := s.restorableViewsToRestoreLocked()
 	s.mu.Unlock()
 	if restoreNetworkMini {
 		s.restoreVisibleNetworkMiniAfterStartup()
+	}
+	if len(restoreViews) > 0 {
+		s.restoreOpenToolWindowsAfterStartup(restoreViews)
 	}
 }
 
@@ -692,7 +707,7 @@ func (s *Service) EnableTaskbarToggle(_ context.Context, view string) OpenResult
 	if window == nil || window.IsDestroyed() {
 		return OpenResult{OK: false, Message: "当前窗口不可用", View: view}
 	}
-	s.applyOrdinaryWindowPolicy(window)
+	s.applyOrdinaryWindowPolicy(window, view)
 	return OpenResult{OK: true, Message: "窗口任务栏最小化样式已启用", View: view}
 }
 
@@ -815,6 +830,7 @@ func (s *Service) PrepareQuit() {
 	if s == nil {
 		return
 	}
+	s.flushAllOpenWindowSizes()
 	s.mu.Lock()
 	s.launcherStopping = true
 	s.cancelLauncherBlurTimerLocked()
@@ -822,6 +838,7 @@ func (s *Service) PrepareQuit() {
 }
 
 func (s *Service) Stop() {
+	s.flushAllOpenWindowSizes()
 	s.mu.Lock()
 	s.launcherStopping = true
 	s.cancelLauncherBlurTimerLocked()
@@ -829,6 +846,12 @@ func (s *Service) Stop() {
 	if s.memoryReclaimTimer != nil {
 		s.memoryReclaimTimer.Stop()
 		s.memoryReclaimTimer = nil
+	}
+	for k, t := range s.windowSizeTimers {
+		if t != nil {
+			t.Stop()
+		}
+		delete(s.windowSizeTimers, k)
 	}
 	stop := s.monitorStop
 	done := s.monitorDone
@@ -882,7 +905,8 @@ func (s *Service) open(view string) error {
 			existing.Restore()
 			existing.Show()
 			existing.Focus()
-			s.applyOrdinaryWindowPolicy(existing)
+			s.applyOrdinaryWindowPolicy(existing, view)
+			s.recordRestorableViewOpen(view, true)
 		}
 		return nil
 	}
@@ -904,6 +928,10 @@ func (s *Service) open(view string) error {
 	}
 
 	width, height := toolSize(view)
+	startMaximized := false
+	if !disableResize(view) {
+		width, height, startMaximized = s.resolvedInitialWindowSize(view)
+	}
 	config := s.networkMiniConfigSnapshot()
 	placementScreen := screenForNetworkMini(config)
 	if view == networkMiniView && placementScreen == nil {
@@ -929,12 +957,13 @@ func (s *Service) open(view string) error {
 		Height:        height,
 		MinWidth:      minWidth(view),
 		MinHeight:     minHeight(view),
+		Maximized:     startMaximized,
 		AlwaysOnTop:   alwaysOnTop(view),
 		Frameless:     frameless(view),
 		DisableResize: disableResize(view),
 		SkipTaskbar:   hiddenOnTaskbar(view),
 	}
-	if view == "notepad" || view == "image-viewer" {
+	if view == "notepad" || view == "image-viewer" || view == "work-docs" {
 		opts.TitleBarStyle = mygo.TitleBarHidden
 		opts.TitleBarHeight = 34
 		opts.HideWindowButtons = true
@@ -957,8 +986,11 @@ func (s *Service) open(view string) error {
 	if bindWindow != nil {
 		bindWindow(window)
 	}
-	if icon := s.windowIconSnapshot(); len(icon) > 0 && !disableIcon(view) {
-		_ = window.SetIcon(icon)
+	if !disableIcon(view) {
+		if icon := s.windowIconForView(view); len(icon) > 0 {
+			_ = window.SetIcon(icon)
+		}
+		windowidentity.ApplyAppIDOnly(window, view)
 	}
 
 	s.mu.Lock()
@@ -980,9 +1012,14 @@ func (s *Service) open(view string) error {
 	}
 	s.mu.Unlock()
 
+	if !disableResize(view) {
+		s.bindWindowSizePersistence(window, view, width, height, startMaximized)
+	}
+
 	window.OnClosed(func() {
 		var fn func()
 		s.mu.Lock()
+		stopping := s.launcherStopping
 		if s.toolWindows[name] == window {
 			delete(s.toolWindows, name)
 			delete(s.toolRefreshers, name)
@@ -990,6 +1027,9 @@ func (s *Service) open(view string) error {
 			delete(s.toolCleanups, name)
 		}
 		s.mu.Unlock()
+		if !stopping {
+			s.recordRestorableViewOpen(view, false)
+		}
 		if fn != nil {
 			fn()
 		}
@@ -1000,10 +1040,16 @@ func (s *Service) open(view string) error {
 		s.applyNetworkMiniPlacement(window)
 		s.markNetworkMiniVisible()
 	} else {
-		window.Center()
+		if !startMaximized {
+			window.Center()
+		}
 		window.Show()
+		if startMaximized && !window.IsMaximized() {
+			window.Maximize()
+		}
 		window.Focus()
-		s.applyOrdinaryWindowPolicy(window)
+		s.applyOrdinaryWindowPolicy(window, view)
+		s.recordRestorableViewOpen(view, true)
 	}
 	return nil
 }
@@ -1078,18 +1124,23 @@ func ordinaryTaskbarToggleAllowed(view string) bool {
 	return view != "" && view != networkMiniView
 }
 
-func (s *Service) applyOrdinaryWindowPolicy(window *mygo.Window) {
-	icon := s.windowIconSnapshot()
-	applyOrdinaryWindowPolicyNow(window, icon)
-	s.refreshOrdinaryWindowPolicy(window, icon)
+func (s *Service) applyOrdinaryWindowPolicy(window *mygo.Window, view string) {
+	icon := s.windowIconForView(view)
+	applyOrdinaryWindowPolicyNow(window, view, icon)
+	s.refreshOrdinaryWindowPolicy(window, view, icon)
 }
 
-func applyOrdinaryWindowPolicyNow(window *mygo.Window, icon []byte) {
+func applyOrdinaryWindowPolicyNow(window *mygo.Window, view string, icon []byte) {
 	if !isOrdinaryWindowAlive(window) {
 		return
 	}
+	windowidentity.ApplyAppIDOnly(window, view)
 	enableOrdinaryWindowTaskbarToggle(window)
 	setOrdinaryWindowIcon(window, icon)
+}
+
+func (s *Service) windowIconForView(view string) []byte {
+	return assets.WindowIconForView(view, s.windowIconSnapshot())
 }
 
 func (s *Service) windowIconSnapshot() []byte {
@@ -1101,7 +1152,7 @@ func (s *Service) windowIconSnapshot() []byte {
 	return append([]byte(nil), s.windowIcon...)
 }
 
-func (s *Service) refreshOrdinaryWindowPolicy(window *mygo.Window, icon []byte) {
+func (s *Service) refreshOrdinaryWindowPolicy(window *mygo.Window, view string, icon []byte) {
 	if window == nil {
 		return
 	}
@@ -1125,7 +1176,7 @@ func (s *Service) refreshOrdinaryWindowPolicy(window *mygo.Window, icon []byte) 
 			if s.isLauncherStopping() || !isOrdinaryWindowAlive(window) {
 				return
 			}
-			applyOrdinaryWindowPolicyNow(window, icon)
+			applyOrdinaryWindowPolicyNow(window, view, icon)
 		}
 	}()
 }
@@ -1687,6 +1738,385 @@ func (s *Service) markNetworkMiniLayerRefreshed() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.networkMiniLayerAt = time.Now()
+}
+
+func isRestorableToolView(view string) bool {
+	switch strings.ToLower(strings.TrimSpace(view)) {
+	case "notepad", "work-docs":
+		return true
+	default:
+		return false
+	}
+}
+
+var restorableToolViewOrder = []string{"work-docs", "notepad"}
+
+func (s *Service) loadRestorableOpenViews() {
+	if strings.TrimSpace(s.networkMiniPath) == "" {
+		return
+	}
+	views, err := loadRestorableOpenViewsFromSQLite(s.networkMiniPath)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.restorableOpenViews = views
+	s.mu.Unlock()
+}
+
+func (s *Service) restorableViewsToRestoreLocked() []string {
+	var out []string
+	for _, view := range restorableToolViewOrder {
+		if s.restorableOpenViews[view] {
+			out = append(out, view)
+		}
+	}
+	return out
+}
+
+func (s *Service) RestorableOpenViews() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.restorableViewsToRestoreLocked()
+}
+
+func (s *Service) recordRestorableViewOpen(view string, open bool) {
+	view = normalizeView(view)
+	if !isRestorableToolView(view) {
+		return
+	}
+	s.mu.Lock()
+	if s.restorableOpenViews == nil {
+		s.restorableOpenViews = make(map[string]bool)
+	}
+	if open {
+		s.restorableOpenViews[view] = true
+	} else {
+		delete(s.restorableOpenViews, view)
+	}
+	path := s.networkMiniPath
+	s.mu.Unlock()
+	if strings.TrimSpace(path) != "" {
+		_ = saveRestorableOpenViewToSQLite(path, view, open)
+	}
+}
+
+func (s *Service) loadWindowSizes() {
+	if strings.TrimSpace(s.networkMiniPath) == "" {
+		return
+	}
+	sizes, err := loadWindowSizesFromSQLite(s.networkMiniPath)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.windowSizes = sizes
+	s.mu.Unlock()
+}
+
+// ClampWindowSize clamps a persisted window size against the view's minimum bounds
+// and the target screen work area so unplugging a larger display never creates an
+// off-screen or unusable window.
+func ClampWindowSize(view string, state WindowSizeState, workArea mygo.Rectangle) (width, height int, maximized bool) {
+	defW, defH := toolSize(view)
+	minW, minH := minWidth(view), minHeight(view)
+	if minW <= 0 {
+		minW = 320
+	}
+	if minH <= 0 {
+		minH = 240
+	}
+	w, h := state.Width, state.Height
+	if w <= 0 || h <= 0 {
+		w, h = defW, defH
+	}
+	if w < minW {
+		w = minW
+	}
+	if h < minH {
+		h = minH
+	}
+	if workArea.Width > 0 && workArea.Height > 0 {
+		maxW := workArea.Width - 24
+		if maxW < minW {
+			maxW = workArea.Width
+		}
+		maxH := workArea.Height - 24
+		if maxH < minH {
+			maxH = workArea.Height
+		}
+		if maxW > 0 && w > maxW {
+			w = maxW
+		}
+		if maxH > 0 && h > maxH {
+			h = maxH
+		}
+	}
+	return w, h, state.Maximized
+}
+
+// LoadSavedWindowSize loads the persisted window size for a tool view from the shared
+// Fancun SQLite database (also used by standalone helper processes such as fancun-viewer).
+func LoadSavedWindowSize(view string) (int, int, bool) {
+	view = normalizeView(view)
+	defW, defH := toolSize(view)
+	if view == "" || disableResize(view) {
+		return defW, defH, false
+	}
+	sizes, err := loadWindowSizesFromSQLite(defaultNetworkMiniConfigPath())
+	if err != nil {
+		return defW, defH, false
+	}
+	state, ok := sizes[view]
+	if !ok {
+		return defW, defH, false
+	}
+	return ClampWindowSize(view, state, primaryWorkArea())
+}
+
+// SaveStandaloneWindowSize persists a window size state into the shared Fancun SQLite database.
+func SaveStandaloneWindowSize(view string, state WindowSizeState) error {
+	return saveWindowSizeToSQLite(defaultNetworkMiniConfigPath(), view, state)
+}
+
+// BindStandaloneWindowSizePersistence attaches resize/maximize/close listeners to a
+// standalone mygo.Window (e.g. fancun-viewer.exe) so its size & maximized state are
+// saved back to the shared Fancun SQLite database.
+func BindStandaloneWindowSizePersistence(window *mygo.Window, view string, initialW, initialH int, initialMax bool) {
+	if window == nil || disableResize(view) {
+		return
+	}
+	var mu sync.Mutex
+	cur := WindowSizeState{Width: initialW, Height: initialH, Maximized: initialMax}
+	var timer *time.Timer
+
+	capture := func(immediate bool) {
+		if window.IsDestroyed() || window.IsMinimized() {
+			return
+		}
+		maxed := window.IsMaximized()
+		mu.Lock()
+		next := cur
+		if maxed {
+			next.Maximized = true
+		} else {
+			w, h := window.Size()
+			minW, minH := minWidth(view), minHeight(view)
+			if minW <= 0 {
+				minW = 240
+			}
+			if minH <= 0 {
+				minH = 180
+			}
+			if w >= minW && h >= minH {
+				next.Width = w
+				next.Height = h
+				next.Maximized = false
+			}
+		}
+		cur = next
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+		}
+		if immediate {
+			mu.Unlock()
+			_ = SaveStandaloneWindowSize(view, next)
+			return
+		}
+		timer = time.AfterFunc(350*time.Millisecond, func() {
+			mu.Lock()
+			snap := cur
+			timer = nil
+			mu.Unlock()
+			_ = SaveStandaloneWindowSize(view, snap)
+		})
+		mu.Unlock()
+	}
+
+	window.OnResize(func() { capture(false) })
+	window.OnMaximize(func() { capture(true) })
+	window.OnUnmaximize(func() { capture(true) })
+	window.OnClose(func(*mygo.CloseEvent) { capture(true) })
+}
+
+func primaryWorkArea() mygo.Rectangle {
+	d := primaryMyGoDisplay()
+	if d.WorkArea.Width > 0 && d.WorkArea.Height > 0 {
+		return d.WorkArea
+	}
+	return d.Bounds
+}
+
+func (s *Service) resolvedInitialWindowSize(view string) (int, int, bool) {
+	view = normalizeView(view)
+	s.mu.RLock()
+	state, ok := s.windowSizes[view]
+	s.mu.RUnlock()
+	if !ok {
+		w, h := toolSize(view)
+		return w, h, false
+	}
+	return ClampWindowSize(view, state, primaryWorkArea())
+}
+
+// SavedWindowSize returns the current remembered size state for a tool view (primarily for diagnostics/tests).
+func (s *Service) SavedWindowSize(view string) (WindowSizeState, bool) {
+	view = normalizeView(view)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st, ok := s.windowSizes[view]
+	return st, ok
+}
+
+func (s *Service) recordWindowSize(view string, width, height int, maximized bool, immediate bool) {
+	view = normalizeView(view)
+	if view == "" || disableResize(view) {
+		return
+	}
+	minW, minH := minWidth(view), minHeight(view)
+	if minW <= 0 {
+		minW = 240
+	}
+	if minH <= 0 {
+		minH = 180
+	}
+
+	s.mu.Lock()
+	if s.windowSizes == nil {
+		s.windowSizes = make(map[string]WindowSizeState)
+	}
+	if s.windowSizeTimers == nil {
+		s.windowSizeTimers = make(map[string]*time.Timer)
+	}
+	next, hasPrev := s.windowSizes[view]
+	if !hasPrev || next.Width <= 0 || next.Height <= 0 {
+		defW, defH := toolSize(view)
+		next.Width = defW
+		next.Height = defH
+	}
+	if maximized {
+		// Preserve normal restore dimensions when window is maximized.
+		next.Maximized = true
+	} else if width >= minW && height >= minH {
+		next.Width = width
+		next.Height = height
+		next.Maximized = false
+	} else {
+		s.mu.Unlock()
+		return
+	}
+	s.windowSizes[view] = next
+	path := s.networkMiniPath
+	if t := s.windowSizeTimers[view]; t != nil {
+		t.Stop()
+		delete(s.windowSizeTimers, view)
+	}
+	if !immediate && strings.TrimSpace(path) != "" {
+		s.windowSizeTimers[view] = time.AfterFunc(350*time.Millisecond, func() {
+			s.mu.Lock()
+			snap, ok := s.windowSizes[view]
+			p := s.networkMiniPath
+			delete(s.windowSizeTimers, view)
+			s.mu.Unlock()
+			if ok && strings.TrimSpace(p) != "" {
+				_ = saveWindowSizeToSQLite(p, view, snap)
+			}
+		})
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+
+	if strings.TrimSpace(path) != "" {
+		_ = saveWindowSizeToSQLite(path, view, next)
+	}
+}
+
+func (s *Service) bindWindowSizePersistence(window *mygo.Window, view string, initialW, initialH int, initialMax bool) {
+	if window == nil || disableResize(view) {
+		return
+	}
+	// Seed in-memory baseline so maximizing immediately after launch retains initial restore size.
+	s.mu.Lock()
+	if s.windowSizes == nil {
+		s.windowSizes = make(map[string]WindowSizeState)
+	}
+	if _, exists := s.windowSizes[view]; !exists && initialW > 0 && initialH > 0 {
+		s.windowSizes[view] = WindowSizeState{Width: initialW, Height: initialH, Maximized: initialMax}
+	}
+	s.mu.Unlock()
+
+	capture := func(immediate bool) {
+		if window.IsDestroyed() || window.IsMinimized() {
+			return
+		}
+		if window.IsMaximized() {
+			s.recordWindowSize(view, 0, 0, true, immediate)
+			return
+		}
+		w, h := window.Size()
+		s.recordWindowSize(view, w, h, false, immediate)
+	}
+
+	window.OnResize(func() { capture(false) })
+	window.OnMaximize(func() { capture(true) })
+	window.OnUnmaximize(func() { capture(true) })
+	window.OnClose(func(*mygo.CloseEvent) { capture(true) })
+}
+
+func (s *Service) flushAllOpenWindowSizes() {
+	s.mu.RLock()
+	type openWin struct {
+		view string
+		win  *mygo.Window
+	}
+	list := make([]openWin, 0, len(s.toolWindows))
+	for name, win := range s.toolWindows {
+		view := strings.TrimPrefix(name, "tool-")
+		if win != nil && !disableResize(view) {
+			list = append(list, openWin{view: view, win: win})
+		}
+	}
+	s.mu.RUnlock()
+
+	for _, item := range list {
+		if item.win.IsDestroyed() || item.win.IsMinimized() {
+			continue
+		}
+		if item.win.IsMaximized() {
+			s.recordWindowSize(item.view, 0, 0, true, true)
+		} else {
+			w, h := item.win.Size()
+			s.recordWindowSize(item.view, w, h, false, true)
+		}
+	}
+}
+
+func (s *Service) restoreOpenToolWindowsAfterStartup(views []string) {
+	if len(views) == 0 {
+		return
+	}
+	go func() {
+		time.Sleep(240 * time.Millisecond)
+		for _, view := range views {
+			if s.isLauncherStopping() {
+				return
+			}
+			s.mu.RLock()
+			stillWanted := s.restorableOpenViews[view]
+			existing := s.toolWindows["tool-"+view]
+			openFn := s.restoreOpenFn
+			s.mu.RUnlock()
+			if !stillWanted || (existing != nil && !existing.IsDestroyed()) {
+				continue
+			}
+			if openFn == nil {
+				openFn = s.open
+			}
+			_ = openFn(view)
+		}
+	}()
 }
 
 func (s *Service) restoreVisibleNetworkMiniAfterStartup() {

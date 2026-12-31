@@ -211,7 +211,7 @@ func (c *controller) snapshot() viewSnapshot {
 }
 
 func (c *controller) render(ctx *ui.Context) {
-	mygoui.Apply(ctx)
+	mygoui.ApplyPreset(ctx, mygoui.PresetClipboard)
 	tk := mygoui.Tokens(ctx)
 	snap := c.snapshot()
 

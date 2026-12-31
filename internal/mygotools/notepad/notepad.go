@@ -27,6 +27,7 @@ type Deps struct {
 	OpenPath           func(string) error
 	OpenDetachedWindow func(windowID string, pos *mygo.Point)
 	WindowBounds       func(windowID string) (mygo.Rectangle, bool)
+	SaveFileDialog     func(defaultName string) (string, bool)
 }
 
 type controller struct {
@@ -93,6 +94,8 @@ type controller struct {
 	renameTabID         string
 	renameDraft         string
 	focusRenameNext     bool
+	closeConfirmQueue   []string
+	closeConfirmSaving  bool
 	assocStatus         notepad.ShellIntegrationStatus
 	assocStatusLoaded   bool
 
@@ -371,6 +374,9 @@ func (c *controller) render(ctx *ui.Context) {
 		if c.renameModalOpen {
 			c.renderRenameModal(ctx, tk, pal)
 		}
+		if c.hasCloseConfirm() {
+			c.renderCloseConfirmModal(ctx, tk, pal)
+		}
 		c.toasts.FlushAndRender(ctx)
 	})
 }
@@ -440,6 +446,10 @@ func (c *controller) handleShortcuts(ctx *ui.Context) {
 		c.closeAllMenuPopovers()
 		c.tabMenu.open = false
 		c.finishTabDrag(true)
+		if c.hasCloseConfirm() {
+			c.cancelCloseConfirm()
+			return
+		}
 		if c.settingsModalOpen {
 			c.settingsModalOpen = false
 		}
@@ -552,6 +562,11 @@ func (c *controller) renderTabBar(ctx *ui.Context, pal *notepadPalette) {
 					return true
 				}
 			}
+			// Double-click anywhere on the blank area of the tab strip creates a new tab (Notepad++ behavior).
+			if ev.Button == 0 && ev.Clicks == 2 {
+				c.createNewTab()
+				return true
+			}
 		case ui.InputPointerMove:
 			if c.tabDrag.tabID != "" {
 				c.updateTabDrag(wx, wy)
@@ -634,6 +649,9 @@ func (c *controller) renderTabBar(ctx *ui.Context, pal *notepadPalette) {
 				var closeClicked bool
 				var pinClicked bool
 				item.Children(func() {
+					if isActive {
+						ui.Box(ctx).Absolute().Top(0).Left(0).Right(0).Height(2).Background(pal.cleanDot).PassThrough()
+					}
 					dotCol := pal.cleanDot
 					if tab.Dirty {
 						dotCol = pal.dirtyDot
@@ -645,7 +663,7 @@ func (c *controller) renderTabBar(ctx *ui.Context, pal *notepadPalette) {
 						title = "*" + title
 					}
 					ui.Text(ctx, title).
-						FontSize(12.5).
+						FontSize(12).
 						FontWeight(boolWeight(isActive || isSplit, 600, 400)).
 						TextColor(textCol).
 						SingleLine().
@@ -699,11 +717,8 @@ func (c *controller) renderTabBar(ctx *ui.Context, pal *notepadPalette) {
 				}
 			}
 
-			// Blank area spacer: double-click anywhere here creates a new tab (Notepad++ behavior)
-			spacer := ui.Box(ctx).Grow(1).FillHeight().MinWidth(28)
-			if spacer.DoubleClicked() {
-				c.createNewTab()
-			}
+			// Small trailing breathing room after the last tab when scrolled all the way right.
+			ui.Box(ctx).Width(24).FillHeight().Shrink(0)
 		})
 
 		// Pinned right-hand actions: always visible even when tabs overflow horizontally
@@ -746,7 +761,7 @@ func (c *controller) renderToolbar(ctx *ui.Context, tk *theme.Tokens, pal *notep
 		Padding(0, 10).
 		Gap(4).
 		AlignItems(ui.Center).
-		Background(pal.editorBg).
+		Background(pal.toolbarBg).
 		Shrink(0).
 		Children(func() {
 			if toolBtn(ctx, pal, lucide.FolderOpen(), "打开", false).Clicked() {
@@ -792,7 +807,7 @@ func (c *controller) renderToolbar(ctx *ui.Context, tk *theme.Tokens, pal *notep
 					badge += " · 索引中…"
 				}
 				ui.Row(ctx).Padding(2, 8).Radius(4).Background(pal.activeBg).AlignItems(ui.Center).Shrink(0).Children(func() {
-					ui.Text(ctx, badge).FontSize(11.5).FontWeight(500).TextColor(pal.synLink).SingleLine()
+					ui.Text(ctx, badge).FontSize(12).FontWeight(500).TextColor(pal.synLink).SingleLine()
 				})
 
 				ui.Box(ctx).Grow(1)
@@ -896,7 +911,7 @@ func toolBtn(ctx *ui.Context, pal *notepadPalette, icon *ui.SVG, label string, a
 	fg := pal.textMuted
 	if active {
 		bg = pal.activeBg
-		fg = pal.synLink
+		fg = pal.cleanDot
 	} else if el.Hovered() {
 		bg = pal.hoverBg
 		fg = pal.text
@@ -907,7 +922,7 @@ func toolBtn(ctx *ui.Context, pal *notepadPalette, icon *ui.SVG, label string, a
 			ui.Icon(ctx, icon).Size(14, 14).TextColor(fg)
 		}
 		if label != "" {
-			ui.Text(ctx, label).FontSize(12.5).FontWeight(boolWeight(active, 600, 500)).TextColor(fg).SingleLine()
+			ui.Text(ctx, label).FontSize(12).FontWeight(boolWeight(active, 600, 500)).TextColor(fg).SingleLine()
 		}
 	})
 	return el
@@ -985,7 +1000,7 @@ func (c *controller) renderFindBar(ctx *ui.Context, tk *theme.Tokens, pal *notep
 				onNext()
 			}
 
-			ui.Text(ctx, countText).Font("monospace").FontSize(12).TextColor(pal.textMuted).Width(86)
+			ui.Text(ctx, countText).Font(mygoui.MonoFont).FontSize(12).TextColor(pal.textMuted).Width(86)
 
 			if action.Button(ctx, "上一个", action.ButtonProps{
 				Size:    theme.Small,
@@ -1081,7 +1096,7 @@ func (c *controller) renderEditorPane(ctx *ui.Context, pal *notepadPalette, tab 
 			Width(gutterWidth).
 			FillHeight().
 			Clip().
-			Background(pal.chromeBg).
+			Background(pal.gutterBg).
 			Shrink(0)
 		gutter.Children(func() {
 			totalLines := c.editorLines.Count()
@@ -1120,7 +1135,7 @@ func (c *controller) renderEditorPane(ctx *ui.Context, pal *notepadPalette, tab 
 					Absolute().
 					Top(top).
 					Right(10).
-					Font("monospace").
+					Font(mygoui.MonoFont).
 					FontSize(editorFontSize).
 					LineHeight(1.55).
 					FontWeight(weight).
@@ -1136,7 +1151,7 @@ func (c *controller) renderEditorPane(ctx *ui.Context, pal *notepadPalette, tab 
 			MinHeight(0).
 			MinWidth(0).
 			Padding(editorPadTop, editorPadRight, 24, editorPadLeft).
-			Font("monospace").
+			Font(mygoui.MonoFont).
 			FontSize(editorFontSize).
 			LineHeight(editorLineHeight).
 			TextColor(pal.text).
@@ -1302,21 +1317,21 @@ func (c *controller) renderStatusBar(ctx *ui.Context, tk *theme.Tokens, pal *not
 
 			if tab.FilePath != "" {
 				ui.Text(ctx, tab.FilePath).
-					FontSize(11.5).
+					FontSize(12).
 					TextColor(pal.textMuted).
 					SingleLine().
 					Ellipsis("…").
 					Grow(1).
 					MinWidth(0)
 			} else {
-				ui.Text(ctx, "自动存档").FontSize(11.5).TextColor(pal.lineNum).SingleLine()
+				ui.Text(ctx, "自动存档").FontSize(12).TextColor(pal.lineNum).SingleLine()
 				ui.Box(ctx).Grow(1)
 			}
 
 			// Length & lines
 			ui.Text(ctx, lengthText).
-				Font("monospace").
-				FontSize(11.5).
+				Font(mygoui.MonoFont).
+				FontSize(12).
 				TextColor(pal.textMuted).
 				SingleLine().
 				Shrink(0)
@@ -1325,8 +1340,8 @@ func (c *controller) renderStatusBar(ctx *ui.Context, tk *theme.Tokens, pal *not
 
 			// Ln / Col / Pos (+ Sel when selecting)
 			ui.Text(ctx, posText).
-				Font("monospace").
-				FontSize(11.5).
+				Font(mygoui.MonoFont).
+				FontSize(12).
 				TextColor(pal.textMuted).
 				SingleLine().
 				Shrink(0)
@@ -1368,7 +1383,7 @@ func statusPill(ctx *ui.Context, pal *notepadPalette, label string) ui.Element {
 		el.Background(pal.hoverBg)
 	}
 	el.Children(func() {
-		ui.Text(ctx, label).FontSize(11.5).TextColor(pal.textMuted).SingleLine()
+		ui.Text(ctx, label).FontSize(12).TextColor(pal.textMuted).SingleLine()
 	})
 	return el
 }
@@ -1379,7 +1394,7 @@ func (c *controller) renderRecentPopover(ctx *ui.Context, pal *notepadPalette) {
 	c.mu.Unlock()
 
 	ui.Row(ctx).Padding(4, 8, 4, 8).AlignItems(ui.Center).Children(func() {
-		ui.Text(ctx, "最近打开的文件").FontSize(11.5).FontWeight(600).TextColor(pal.textMuted).Grow(1)
+		ui.Text(ctx, "最近打开的文件").FontSize(12).FontWeight(600).TextColor(pal.textMuted).Grow(1)
 		if len(recent) > 0 {
 			if action.Button(ctx, "清空", action.ButtonProps{
 				Size:    theme.Small,
@@ -1404,7 +1419,7 @@ func (c *controller) renderRecentPopover(ctx *ui.Context, pal *notepadPalette) {
 			row.Background(pal.hoverBg)
 		}
 		row.Children(func() {
-			ui.Text(ctx, item.Title).FontSize(12.5).FontWeight(500).TextColor(pal.text).SingleLine().Ellipsis("…")
+			ui.Text(ctx, item.Title).FontSize(13).FontWeight(500).TextColor(pal.text).SingleLine().Ellipsis("…")
 			ui.Text(ctx, item.Path).FontSize(11).TextColor(pal.textMuted).SingleLine().Ellipsis("…")
 		})
 		if row.Clicked() {
@@ -1580,12 +1595,10 @@ func (c *controller) selectTab(id string) {
 }
 
 func (c *controller) closeTab(id string) {
-	if c.deps.Notepad == nil {
+	if c.deps.Notepad == nil || id == "" {
 		return
 	}
-	c.deps.Notepad.Flush()
-	c.deps.Notepad.CloseTab(id)
-	c.refreshFromService()
+	c.requestCloseTabs([]string{id})
 }
 
 func (c *controller) openFileDialog() {
@@ -1643,64 +1656,7 @@ func (c *controller) saveActiveTabAsDialog() {
 	if !ok || c.deps.Notepad == nil {
 		return
 	}
-	defaultName := tab.Title
-	if tab.FilePath != "" {
-		defaultName = tab.FilePath
-	} else if !strings.Contains(defaultName, ".") {
-		switch tab.Language {
-		case notepad.LangJSON:
-			defaultName += ".json"
-		case notepad.LangMarkdown:
-			defaultName += ".md"
-		case notepad.LangHTML:
-			defaultName += ".html"
-		case notepad.LangSQL:
-			defaultName += ".sql"
-		case notepad.LangXML:
-			defaultName += ".xml"
-		case notepad.LangYAML:
-			defaultName += ".yaml"
-		case notepad.LangPython:
-			defaultName += ".py"
-		case notepad.LangGo:
-			defaultName += ".go"
-		case notepad.LangJS:
-			defaultName += ".js"
-		case notepad.LangShell:
-			defaultName += ".sh"
-		case notepad.LangINI:
-			defaultName += ".ini"
-		default:
-			defaultName += ".txt"
-		}
-	}
-	win := c.currentWindow()
-	go func() {
-		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
-			Parent:      win,
-			Title:       "另存为",
-			DefaultPath: defaultName,
-			Filters: []mygo.FileFilter{
-				{Name: "文本文档 (*.txt)", Extensions: []string{"txt"}},
-				{Name: "JSON (*.json)", Extensions: []string{"json"}},
-				{Name: "SQL (*.sql)", Extensions: []string{"sql"}},
-				{Name: "Markdown (*.md)", Extensions: []string{"md", "markdown"}},
-				{Name: "HTML / XML (*.html;*.xml)", Extensions: []string{"html", "htm", "xml"}},
-				{Name: "Python / Go / JS (*.py;*.go;*.js;*.ts)", Extensions: []string{"py", "go", "js", "ts"}},
-				{Name: "YAML / INI / Shell (*.yaml;*.ini;*.sh)", Extensions: []string{"yaml", "yml", "ini", "conf", "sh", "ps1"}},
-				{Name: "所有文件", Extensions: []string{"*"}},
-			},
-		})
-		if err != nil || strings.TrimSpace(path) == "" {
-			return
-		}
-		if _, err := c.deps.Notepad.SaveTabAs(tab.ID, path); err != nil {
-			c.toasts.Error(win, "保存失败："+err.Error())
-			return
-		}
-		c.refreshFromService()
-		c.toasts.Success(win, "已保存到 "+filepath.Base(path))
-	}()
+	c.saveTabAsWithCallback(tab, nil, nil)
 }
 
 func (c *controller) toggleWordWrap() {

@@ -47,8 +47,8 @@ func (w *workbench) renderKVTable(c *ui.Context, tk *theme.Tokens, rows *[]kvRow
 				Shrink(0).
 				Children(func() {
 					ui.Box(c).Width(24).Shrink(0)
-					ui.Text(c, spec.KeyHeader).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Grow(2).Basis(0).MinWidth(0).SingleLine()
-					ui.Text(c, spec.ValueHeader).FontSize(11.5).FontWeight(600).TextColor(tk.TextSecondary).Grow(3).Basis(0).MinWidth(0).SingleLine()
+					ui.Text(c, spec.KeyHeader).FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).Grow(2).Basis(0).MinWidth(0).SingleLine()
+					ui.Text(c, spec.ValueHeader).FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).Grow(3).Basis(0).MinWidth(0).SingleLine()
 					ui.Box(c).Width(26).Shrink(0)
 				})
 
@@ -95,7 +95,7 @@ func (w *workbench) renderKVTable(c *ui.Context, tk *theme.Tokens, rows *[]kvRow
 								Placeholder: spec.KeyPlaceholder,
 								Size:        theme.Small,
 								Variant:     field.InputBorderless,
-							}).Font("monospace").FontSize(12).Disabled(spec.Disabled).Label(fmt.Sprintf("%s 第 %d 行", spec.KeyHeader, i+1))
+							}).Font(mygoui.MonoFont).FontSize(12).Disabled(spec.Disabled).Label(fmt.Sprintf("%s 第 %d 行", spec.KeyHeader, i+1))
 							if r.Key != prevKey {
 								changed = true
 							}
@@ -107,7 +107,7 @@ func (w *workbench) renderKVTable(c *ui.Context, tk *theme.Tokens, rows *[]kvRow
 								Placeholder: spec.ValuePlaceholder,
 								Size:        theme.Small,
 								Variant:     field.InputBorderless,
-							}).Font("monospace").FontSize(12).Disabled(spec.Disabled).Label(fmt.Sprintf("%s 第 %d 行", spec.ValueHeader, i+1))
+							}).Font(mygoui.MonoFont).FontSize(12).Disabled(spec.Disabled).Label(fmt.Sprintf("%s 第 %d 行", spec.ValueHeader, i+1))
 							if r.Value != prevVal {
 								changed = true
 							}

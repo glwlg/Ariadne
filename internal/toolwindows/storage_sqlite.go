@@ -2,6 +2,7 @@ package toolwindows
 
 import (
 	"strings"
+	"time"
 
 	"fancun/internal/appdb"
 
@@ -9,10 +10,20 @@ import (
 	"zombiezen.com/go/sqlite/sqlitex"
 )
 
+const toolWindowSchemaVersion = "toolwindows_v3"
+
+// WindowSizeState stores the last normal (non-maximized) size and maximized state
+// of a resizable tool window.
+type WindowSizeState struct {
+	Width     int  `json:"width"`
+	Height    int  `json:"height"`
+	Maximized bool `json:"maximized"`
+}
+
 func loadNetworkMiniConfigFromSQLite(path string, fallback networkMiniConfig) (networkMiniConfig, bool, error) {
 	config := fallback
 	ok := false
-	err := appdb.WithConn(path, "toolwindows", ensureToolWindowSchema, func(conn *sqlite.Conn) error {
+	err := appdb.WithConn(path, toolWindowSchemaVersion, ensureToolWindowSchema, func(conn *sqlite.Conn) error {
 		var readErr error
 		config, ok, readErr = readNetworkMiniConfig(conn, fallback)
 		return readErr
@@ -56,7 +67,7 @@ func loadNetworkMiniConfigFromSQLite(path string, fallback networkMiniConfig) (n
 }
 
 func saveNetworkMiniConfigToSQLite(path string, config networkMiniConfig) error {
-	return appdb.WithTx(path, "toolwindows", ensureToolWindowSchema, func(conn *sqlite.Conn) error {
+	return appdb.WithTx(path, toolWindowSchemaVersion, ensureToolWindowSchema, func(conn *sqlite.Conn) error {
 		return sqlitex.Execute(conn, `INSERT INTO tool_window_network_mini(id, anchor, screen_mode, screen_id, auto_hide_fullscreen, visible)
 VALUES (1, ?1, ?2, ?3, ?4, ?5)
 ON CONFLICT(id) DO UPDATE SET
@@ -70,6 +81,78 @@ ON CONFLICT(id) DO UPDATE SET
 	})
 }
 
+func loadRestorableOpenViewsFromSQLite(path string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	err := appdb.WithConn(path, toolWindowSchemaVersion, ensureToolWindowSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `SELECT view, open FROM tool_window_session`, &sqlitex.ExecOptions{
+			ResultFunc: func(stmt *sqlite.Stmt) error {
+				view := normalizeView(stmt.ColumnText(0))
+				if isRestorableToolView(view) && stmt.ColumnInt(1) != 0 {
+					out[view] = true
+				}
+				return nil
+			},
+		})
+	})
+	return out, err
+}
+
+func saveRestorableOpenViewToSQLite(path string, view string, open bool) error {
+	view = normalizeView(view)
+	if !isRestorableToolView(view) {
+		return nil
+	}
+	return appdb.WithTx(path, toolWindowSchemaVersion, ensureToolWindowSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `INSERT INTO tool_window_session(view, open, updated_at)
+VALUES (?1, ?2, ?3)
+ON CONFLICT(view) DO UPDATE SET
+  open = excluded.open,
+  updated_at = excluded.updated_at`, &sqlitex.ExecOptions{
+			Args: []any{view, appdb.BoolInt(open), time.Now().Unix()},
+		})
+	})
+}
+
+func loadWindowSizesFromSQLite(path string) (map[string]WindowSizeState, error) {
+	out := make(map[string]WindowSizeState)
+	err := appdb.WithConn(path, toolWindowSchemaVersion, ensureToolWindowSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `SELECT view, width, height, maximized FROM tool_window_bounds`, &sqlitex.ExecOptions{
+			ResultFunc: func(stmt *sqlite.Stmt) error {
+				view := normalizeView(stmt.ColumnText(0))
+				if view == "" || disableResize(view) {
+					return nil
+				}
+				w := stmt.ColumnInt(1)
+				h := stmt.ColumnInt(2)
+				maxed := stmt.ColumnInt(3) != 0
+				if w > 0 && h > 0 {
+					out[view] = WindowSizeState{Width: w, Height: h, Maximized: maxed}
+				}
+				return nil
+			},
+		})
+	})
+	return out, err
+}
+
+func saveWindowSizeToSQLite(path string, view string, state WindowSizeState) error {
+	view = normalizeView(view)
+	if view == "" || disableResize(view) || state.Width <= 0 || state.Height <= 0 {
+		return nil
+	}
+	return appdb.WithTx(path, toolWindowSchemaVersion, ensureToolWindowSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `INSERT INTO tool_window_bounds(view, width, height, maximized, updated_at)
+VALUES (?1, ?2, ?3, ?4, ?5)
+ON CONFLICT(view) DO UPDATE SET
+  width = excluded.width,
+  height = excluded.height,
+  maximized = excluded.maximized,
+  updated_at = excluded.updated_at`, &sqlitex.ExecOptions{
+			Args: []any{view, state.Width, state.Height, appdb.BoolInt(state.Maximized), time.Now().Unix()},
+		})
+	})
+}
+
 func ensureToolWindowSchema(conn *sqlite.Conn) error {
 	return sqlitex.ExecScript(conn, `
 CREATE TABLE IF NOT EXISTS tool_window_network_mini(
@@ -79,6 +162,18 @@ CREATE TABLE IF NOT EXISTS tool_window_network_mini(
   screen_id TEXT NOT NULL DEFAULT '',
   auto_hide_fullscreen INTEGER NOT NULL DEFAULT 1,
   visible INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tool_window_session(
+  view TEXT PRIMARY KEY,
+  open INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tool_window_bounds(
+  view TEXT PRIMARY KEY,
+  width INTEGER NOT NULL DEFAULT 0,
+  height INTEGER NOT NULL DEFAULT 0,
+  maximized INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
 );
 `)
 }

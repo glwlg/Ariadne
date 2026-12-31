@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 
+	"fancun/assets"
+	"fancun/internal/mygoui"
 	"fancun/internal/notepad"
 
 	"github.com/egoist/mygo"
@@ -90,12 +93,21 @@ func desktopMenuPopup(
 }
 
 var (
-	winBrandSVG = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h5.5L13 6v7.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"/><path d="M9.5 2.5V6H13"/><path d="M5.5 8.5h5"/><path d="M5.5 11h3.5"/></svg>`))
-	winMinSVG   = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><line x1="1.5" y1="6" x2="10.5" y2="6"/></svg>`))
-	winMaxSVG   = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.75" y="1.75" width="8.5" height="8.5" rx="1"/></svg>`))
-	winRestSVG  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15"><rect x="1.75" y="3.5" width="6.75" height="6.75" rx="0.9"/><path d="M3.75 3.5V2.25a.75.75 0 0 1 .75-.75h5a.75.75 0 0 1 .75.75v5a.75.75 0 0 1-.75.75H8.5"/></svg>`))
-	winCloseSVG = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"><line x1="2.2" y1="2.2" x2="9.8" y2="9.8"/><line x1="9.8" y1="2.2" x2="2.2" y2="9.8"/></svg>`))
+	winBrandSVG        = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h5.5L13 6v7.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"/><path d="M9.5 2.5V6H13"/><path d="M5.5 8.5h5"/><path d="M5.5 11h3.5"/></svg>`))
+	winMinSVG          = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><line x1="1.5" y1="6" x2="10.5" y2="6"/></svg>`))
+	winMaxSVG          = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.75" y="1.75" width="8.5" height="8.5" rx="1"/></svg>`))
+	winRestSVG         = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15"><rect x="1.75" y="3.5" width="6.75" height="6.75" rx="0.9"/><path d="M3.75 3.5V2.25a.75.75 0 0 1 .75-.75h5a.75.75 0 0 1 .75.75v5a.75.75 0 0 1-.75.75H8.5"/></svg>`))
+	winCloseSVG        = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"><line x1="2.2" y1="2.2" x2="9.8" y2="9.8"/><line x1="9.8" y1="2.2" x2="2.2" y2="9.8"/></svg>`))
+	notepadBrandOnce   sync.Once
+	notepadBrandBitmap *ui.Bitmap
 )
+
+func getNotepadBrandBitmap() *ui.Bitmap {
+	notepadBrandOnce.Do(func() {
+		notepadBrandBitmap = mygoui.DecodeImageBytes(assets.NotepadLogoPNG)
+	})
+	return notepadBrandBitmap
+}
 
 func (c *controller) renderTitleMenuBar(ctx *ui.Context, tk *theme.Tokens, pal *notepadPalette) {
 	anyOpen := c.anyTopMenuOpen()
@@ -123,7 +135,11 @@ func (c *controller) renderTitleMenuBar(ctx *ui.Context, tk *theme.Tokens, pal *
 				Shrink(0).
 				DragWindow().
 				Children(func() {
-					ui.Icon(ctx, winBrandSVG).Size(15, 15).TextColor(pal.synLink)
+					if bmp := getNotepadBrandBitmap(); bmp != nil {
+						ui.Image(ctx, bmp).Size(18, 18).Fit(ui.Contain)
+					} else {
+						ui.Icon(ctx, winBrandSVG).Size(15, 15).TextColor(pal.synLink)
+					}
 				})
 
 			// 文件(F)
@@ -329,7 +345,7 @@ func menuSectionLabel(ctx *ui.Context, pal *notepadPalette, label string) {
 		FontSize(11).
 		FontWeight(600).
 		TextColor(pal.textMuted).
-		Padding(4, 8, 2, 8).
+		Padding(4, 10, 2, 10).
 		SingleLine()
 }
 
@@ -344,7 +360,7 @@ func menuCheckRow(ctx *ui.Context, pal *notepadPalette, label string, checked bo
 func menuRowCore(ctx *ui.Context, pal *notepadPalette, label, shortcut string, checkable, checked, disabled bool) ui.Element {
 	el := ui.Row(ctx).
 		Height(26).
-		Padding(0, 8).
+		Padding(0, 10).
 		Gap(8).
 		Radius(4).
 		AlignItems(ui.Center).
@@ -360,22 +376,15 @@ func menuRowCore(ctx *ui.Context, pal *notepadPalette, label, shortcut string, c
 	fg := pal.text
 	scCol := pal.textMuted
 	if checkable && checked && !disabled {
-		fg = pal.synLink
+		fg = pal.cleanDot
 	}
 	if disabled {
 		fg = pal.lineNum
 		scCol = pal.lineNum
 	}
 	el.Children(func() {
-		if checkable {
-			ui.Box(ctx).Width(14).Height(14).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-				if checked {
-					ui.Icon(ctx, lucide.Check()).Size(13, 13).TextColor(pal.synLink)
-				}
-			})
-		}
 		ui.Text(ctx, label).
-			FontSize(12.5).
+			FontSize(12).
 			FontWeight(boolWeight(checkable && checked, 600, 400)).
 			TextColor(fg).
 			SingleLine().
@@ -384,11 +393,14 @@ func menuRowCore(ctx *ui.Context, pal *notepadPalette, label, shortcut string, c
 			MinWidth(0)
 		if shortcut != "" {
 			ui.Text(ctx, shortcut).
-				Font("monospace").
+				Font(mygoui.MonoFont).
 				FontSize(11).
 				TextColor(scCol).
 				SingleLine().
 				Shrink(0)
+		}
+		if checkable && checked && !disabled {
+			ui.Icon(ctx, lucide.Check()).Size(13, 13).TextColor(pal.cleanDot).Shrink(0)
 		}
 	})
 	return el
@@ -685,11 +697,11 @@ func (c *controller) renderSettingsModal(ctx *ui.Context, tk *theme.Tokens, pal 
 
 			// Section 1: Independent Theme Setting (default GitHub Light)
 			ui.Column(ctx).Gap(8).Children(func() {
-				ui.Text(ctx, "外观与主题").FontSize(12.5).FontWeight(600).TextColor(pal.textMuted)
-				ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.chromeBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
+				ui.Text(ctx, "外观与主题").FontSize(13).FontWeight(600).TextColor(pal.textMuted)
+				ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.toolbarBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
 					ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-						ui.Text(ctx, "记事本独立配色").FontSize(12.5).FontWeight(600).TextColor(pal.text).SingleLine()
-						ui.Text(ctx, "独立于方寸全局主题，默认 GitHub 亮色").FontSize(11.5).TextColor(pal.textMuted).SingleLine()
+						ui.Text(ctx, "记事本独立配色").FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
+						ui.Text(ctx, "独立于方寸全局主题，默认 GitHub 亮色").FontSize(12).TextColor(pal.textMuted).SingleLine()
 					})
 					for _, opt := range []notepad.Theme{
 						notepad.ThemeGitHubLight,
@@ -711,14 +723,14 @@ func (c *controller) renderSettingsModal(ctx *ui.Context, tk *theme.Tokens, pal 
 
 			// Section 2: Windows Shell Integration
 			ui.Column(ctx).Gap(8).Children(func() {
-				ui.Text(ctx, "系统打开方式与右键菜单").FontSize(12.5).FontWeight(600).TextColor(pal.textMuted)
+				ui.Text(ctx, "系统打开方式与右键菜单").FontSize(13).FontWeight(600).TextColor(pal.textMuted)
 				if !st.Supported {
 					ui.Text(ctx, "仅在 Windows 系统上支持注册资源管理器右键菜单与默认打开方式。").FontSize(12).TextColor(pal.textMuted)
 				} else {
-					ui.Row(ctx).Padding(8, 10).Gap(10).Radius(6).Background(pal.chromeBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
+					ui.Row(ctx).Padding(8, 10).Gap(10).Radius(6).Background(pal.toolbarBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
 						ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-							ui.Text(ctx, "资源管理器右键菜单").FontSize(12.5).FontWeight(600).TextColor(pal.text).SingleLine()
-							ui.Text(ctx, "任意文件右键显示「使用 Fancun 记事本打开」").FontSize(11.5).TextColor(pal.textMuted).SingleLine()
+							ui.Text(ctx, "资源管理器右键菜单").FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
+							ui.Text(ctx, "任意文件右键显示「使用 Fancun 记事本打开」").FontSize(12).TextColor(pal.textMuted).SingleLine()
 						})
 						label := "启用"
 						variant := action.Primary
@@ -731,10 +743,10 @@ func (c *controller) renderSettingsModal(ctx *ui.Context, tk *theme.Tokens, pal 
 						}
 					})
 
-					ui.Row(ctx).Padding(8, 10).Gap(10).Radius(6).Background(pal.chromeBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
+					ui.Row(ctx).Padding(8, 10).Gap(10).Radius(6).Background(pal.toolbarBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
 						ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-							ui.Text(ctx, "打开方式 / 默认应用注册").FontSize(12.5).FontWeight(600).TextColor(pal.text).SingleLine()
-							ui.Text(ctx, "注册到 Windows「打开方式」与「默认应用」列表").FontSize(11.5).TextColor(pal.textMuted).SingleLine()
+							ui.Text(ctx, "打开方式 / 默认应用注册").FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
+							ui.Text(ctx, "注册到 Windows「打开方式」与「默认应用」列表").FontSize(12).TextColor(pal.textMuted).SingleLine()
 						})
 						label := "注册"
 						variant := action.Primary
@@ -767,13 +779,13 @@ func (c *controller) renderSettingsModal(ctx *ui.Context, tk *theme.Tokens, pal 
 
 			// Section 3: Editor Defaults
 			ui.Column(ctx).Gap(8).Children(func() {
-				ui.Text(ctx, "编辑与显示").FontSize(12.5).FontWeight(600).TextColor(pal.textMuted)
+				ui.Text(ctx, "编辑与显示").FontSize(13).FontWeight(600).TextColor(pal.textMuted)
 
 				// Font size control
-				ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.chromeBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
+				ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.toolbarBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
 					ui.Column(ctx).Gap(2).Grow(1).Children(func() {
-						ui.Text(ctx, "正文字号（支持 Ctrl + 滚轮缩放）").FontSize(12.5).FontWeight(600).TextColor(pal.text).SingleLine()
-						ui.Text(ctx, fmt.Sprintf("当前 %.1f px（%d%%）", c.currentFontSize(), zoomPct)).FontSize(11.5).TextColor(pal.textMuted).SingleLine()
+						ui.Text(ctx, "正文字号（支持 Ctrl + 滚轮缩放）").FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
+						ui.Text(ctx, fmt.Sprintf("当前 %.0f px（%d%%）", c.currentFontSize(), zoomPct)).FontSize(12).TextColor(pal.textMuted).SingleLine()
 					})
 					if action.Button(ctx, "A-", action.ButtonProps{Size: theme.Small, Variant: action.Default}).Clicked() {
 						c.adjustFontSize(-1)
@@ -787,10 +799,10 @@ func (c *controller) renderSettingsModal(ctx *ui.Context, tk *theme.Tokens, pal 
 				})
 
 				// Default word wrap for new tabs
-				ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.chromeBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
+				ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.toolbarBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
 					ui.Column(ctx).Gap(2).Grow(1).Children(func() {
-						ui.Text(ctx, "新建标签默认自动换行").FontSize(12.5).FontWeight(600).TextColor(pal.text).SingleLine()
-						ui.Text(ctx, "影响之后新建的标签页").FontSize(11.5).TextColor(pal.textMuted).SingleLine()
+						ui.Text(ctx, "新建标签默认自动换行").FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
+						ui.Text(ctx, "影响之后新建的标签页").FontSize(12).TextColor(pal.textMuted).SingleLine()
 					})
 					wrapLabel := "已关闭"
 					wrapVar := action.Default
@@ -807,10 +819,10 @@ func (c *controller) renderSettingsModal(ctx *ui.Context, tk *theme.Tokens, pal 
 				})
 
 				// Default EOL for new tabs
-				ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.chromeBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
+				ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.toolbarBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
 					ui.Column(ctx).Gap(2).Grow(1).Children(func() {
-						ui.Text(ctx, "新建标签默认换行符").FontSize(12.5).FontWeight(600).TextColor(pal.text).SingleLine()
-						ui.Text(ctx, c.defaultEOL.Label()).FontSize(11.5).TextColor(pal.textMuted).SingleLine()
+						ui.Text(ctx, "新建标签默认换行符").FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
+						ui.Text(ctx, c.defaultEOL.Label()).FontSize(12).TextColor(pal.textMuted).SingleLine()
 					})
 					if action.Button(ctx, "CR LF", action.ButtonProps{
 						Size:    theme.Small,
@@ -859,7 +871,7 @@ func (c *controller) renderRenameModal(ctx *ui.Context, tk *theme.Tokens, pal *n
 			Background(pal.editorBg).
 			Border(1, pal.border).
 			Children(func() {
-				ui.Text(ctx, "重命名文件").FontSize(14.5).FontWeight(700).TextColor(pal.text)
+				ui.Text(ctx, "重命名文件").FontSize(15).FontWeight(700).TextColor(pal.text)
 				inp := field.Input(ctx, &c.renameDraft, field.InputProps{
 					Placeholder: "输入新文件名…",
 					Size:        theme.Small,
@@ -981,15 +993,6 @@ func (c *controller) saveAllTabs() {
 	default:
 		c.toasts.Info(c.currentWindow(), "所有文件均已保存")
 	}
-}
-
-func (c *controller) closeAllTabs() {
-	if c.deps.Notepad == nil {
-		return
-	}
-	c.deps.Notepad.Flush()
-	c.deps.Notepad.CloseAllTabsInWindow(c.windowID)
-	c.refreshFromService()
 }
 
 func (c *controller) reopenLastClosed() {

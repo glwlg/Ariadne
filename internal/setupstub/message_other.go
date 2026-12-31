@@ -14,3 +14,7 @@ func ShowInfo(title string, message string) {
 func ShowError(title string, message string) {
 	fmt.Fprintf(os.Stderr, "%s\n%s\n", title, message)
 }
+
+func Confirm(title string, message string) bool {
+	return true
+}

@@ -339,6 +339,7 @@ func (m *Manager) Status() Status {
 func (m *Manager) configureTray(icon []byte) {
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "打开启动器", Click: func(*mygo.MenuItem, *mygo.Window) { m.ShowLauncher() }},
+		{Label: "工作文档", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("work-docs") }},
 		{Label: "记事本", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("notepad") }},
 		{Label: "极速看图", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("image-viewer") }},
 		{Label: "磁盘雷达", Click: func(*mygo.MenuItem, *mygo.Window) { m.openView("disk-radar") }},

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"fancun/internal/mygoui"
 	"fancun/internal/notepad"
 
 	"github.com/egoist/mygo/ui"
@@ -124,10 +125,10 @@ func (c *controller) renderJSONNode(ctx *ui.Context, pal *notepadPalette, node *
 		}
 		row.Children(func() {
 			if node.Key != "" {
-				ui.Text(ctx, fmt.Sprintf("%q:", node.Key)).Font("monospace").FontSize(fontSize).FontWeight(500).TextColor(pal.synTag).SingleLine()
+				ui.Text(ctx, fmt.Sprintf("%q:", node.Key)).Font(mygoui.MonoFont).FontSize(fontSize).FontWeight(500).TextColor(pal.synTag).SingleLine()
 			}
 			valCol, weight := jsonValueStyle(pal, node.Kind)
-			ui.Text(ctx, node.RawValue+comma).Font("monospace").FontSize(fontSize).FontWeight(weight).TextColor(valCol)
+			ui.Text(ctx, node.RawValue+comma).Font(mygoui.MonoFont).FontSize(fontSize).FontWeight(weight).TextColor(valCol)
 		})
 		if row.Clicked() {
 			c.copyNodeValue(node)
@@ -163,15 +164,15 @@ func (c *controller) renderJSONNode(ctx *ui.Context, pal *notepadPalette, node *
 			ui.Box(ctx).Width(14).Height(14)
 		}
 		if node.Key != "" {
-			ui.Text(ctx, fmt.Sprintf("%q:", node.Key)).Font("monospace").FontSize(fontSize).FontWeight(500).TextColor(pal.synTag).SingleLine()
+			ui.Text(ctx, fmt.Sprintf("%q:", node.Key)).Font(mygoui.MonoFont).FontSize(fontSize).FontWeight(500).TextColor(pal.synTag).SingleLine()
 		}
 		if isEmpty {
-			ui.Text(ctx, openDelim+closeDelim+comma).Font("monospace").FontSize(fontSize).TextColor(pal.synPunct).SingleLine()
+			ui.Text(ctx, openDelim+closeDelim+comma).Font(mygoui.MonoFont).FontSize(fontSize).TextColor(pal.synPunct).SingleLine()
 		} else if collapsed {
-			ui.Text(ctx, node.CollapsedSummary()+comma).Font("monospace").FontSize(fontSize).TextColor(pal.textMuted).SingleLine()
+			ui.Text(ctx, node.CollapsedSummary()+comma).Font(mygoui.MonoFont).FontSize(fontSize).TextColor(pal.textMuted).SingleLine()
 		} else {
-			ui.Text(ctx, openDelim).Font("monospace").FontSize(fontSize).TextColor(pal.synPunct).SingleLine()
-			ui.Text(ctx, fmt.Sprintf("// %d 项", len(node.Children))).Font("monospace").FontSize(max(10.5, fontSize-1.5)).TextColor(pal.synComment).SingleLine()
+			ui.Text(ctx, openDelim).Font(mygoui.MonoFont).FontSize(fontSize).TextColor(pal.synPunct).SingleLine()
+			ui.Text(ctx, fmt.Sprintf("// %d 项", len(node.Children))).Font(mygoui.MonoFont).FontSize(max(11, fontSize-2)).TextColor(pal.synComment).SingleLine()
 		}
 	})
 	if header.Clicked() && !isEmpty {
@@ -183,7 +184,7 @@ func (c *controller) renderJSONNode(ctx *ui.Context, pal *notepadPalette, node *
 			c.renderJSONNode(ctx, pal, child, depth+1, idx == len(node.Children)-1)
 		}
 		ui.Row(ctx).Padding(1, 6, 1, indent+22).AlignSelf(ui.Stretch).Children(func() {
-			ui.Text(ctx, closeDelim+comma).Font("monospace").FontSize(fontSize).TextColor(pal.synPunct).SingleLine()
+			ui.Text(ctx, closeDelim+comma).Font(mygoui.MonoFont).FontSize(fontSize).TextColor(pal.synPunct).SingleLine()
 		})
 	}
 }

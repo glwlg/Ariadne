@@ -70,7 +70,7 @@ func ExtractOpenFileArgs(args []string, cwd string) []string {
 		}
 
 		// Skip known Fancun flags (with or without following value)
-		if lower == "--restart-wait-pid" || lower == "--settings-config" || lower == "--view" {
+		if lower == "--restart-wait-pid" || lower == "--settings-config" || lower == "--view" || lower == "-view" || lower == "--share-inbox" || lower == "-share-inbox" {
 			skipNext = true
 			continue
 		}

@@ -171,8 +171,10 @@ func (selection interactiveInstallSelection) args() []string {
 }
 
 type installerWindow struct {
-	productName string
-	version     string
+	productName              string
+	displayName              string
+	version                  string
+	disableFileSearchService bool
 
 	hwnd     windows.Handle
 	instance windows.Handle
@@ -270,7 +272,7 @@ func initialInteractiveSelection(options Options) interactiveInstallSelection {
 	selection := interactiveInstallSelection{
 		InstallDir:               defaultInstallDir(options.ProductName),
 		CreateDesktopShortcut:    true,
-		InstallFileSearchService: true,
+		InstallFileSearchService: !options.DisableFileSearchService,
 		AutoStart:                true,
 		LaunchAfterInstall:       true,
 	}
@@ -292,12 +294,13 @@ func initialInteractiveSelection(options Options) interactiveInstallSelection {
 	selection.InstallDir = absolute
 	if receipt.InstallOptions != nil {
 		selection.CreateDesktopShortcut = receipt.InstallOptions.CreateDesktopShortcut
-		selection.InstallFileSearchService = receipt.InstallOptions.InstallFileSearchService
+		selection.InstallFileSearchService = !options.DisableFileSearchService && receipt.InstallOptions.InstallFileSearchService
 		selection.AutoStart = receipt.InstallOptions.AutoStart
 		return selection
 	}
 	if receipt.Version != "" {
-		selection.CreateDesktopShortcut = receiptListsShortcut(receipt, filepath.Join(defaultDesktopDir(), options.ProductName+".lnk"))
+		selection.CreateDesktopShortcut = receiptListsShortcut(receipt, filepath.Join(defaultDesktopDir(), options.effectiveDisplayName()+".lnk")) ||
+			receiptListsShortcut(receipt, filepath.Join(defaultDesktopDir(), options.ProductName+".lnk"))
 	}
 	return selection
 }
@@ -321,12 +324,14 @@ func showInstallerWindow(options Options) (interactiveInstallSelection, bool, er
 	}
 
 	window := &installerWindow{
-		productName:    options.ProductName,
-		version:        options.Version,
-		draft:          initialInteractiveSelection(options),
-		cancelled:      true,
-		controlText:    map[windows.Handle]uint32{},
-		controlBrushes: map[windows.Handle]windows.Handle{},
+		productName:              options.ProductName,
+		displayName:              options.effectiveDisplayName(),
+		version:                  options.Version,
+		disableFileSearchService: options.DisableFileSearchService,
+		draft:                    initialInteractiveSelection(options),
+		cancelled:                true,
+		controlText:              map[windows.Handle]uint32{},
+		controlBrushes:           map[windows.Handle]windows.Handle{},
 	}
 	activeInstallerWindow = window
 	defer func() {
@@ -394,7 +399,7 @@ func (window *installerWindow) create() error {
 		return installerWin32Error("register installer window", registerErr)
 	}
 
-	title, err := windows.UTF16PtrFromString(window.productName + " 安装向导")
+	title, err := windows.UTF16PtrFromString(window.displayName + " 安装向导")
 	if err != nil {
 		return err
 	}
@@ -461,7 +466,7 @@ func (window *installerWindow) render() {
 
 func (window *installerWindow) renderRail() {
 	window.addText("FANCUN", 34, 36, 110, 20, window.smallFont, colorMuted, window.whiteBrush)
-	window.addText(window.productName, 34, 58, 150, 26, window.headingFont, colorText, window.whiteBrush)
+	window.addText(window.displayName, 34, 58, 170, 26, window.headingFont, colorText, window.whiteBrush)
 	window.addText("本地优先 · 普通启动", 34, 92, 168, 22, window.smallFont, colorMuted, window.whiteBrush)
 	window.addPanel(220, 30, 1, 430, window.panelBrush)
 
@@ -477,17 +482,29 @@ func (window *installerWindow) renderRail() {
 		window.addText(prefix, 34, y, 24, 22, window.headingFont, color, window.whiteBrush)
 		window.addText(label, 68, y+1, 120, 22, window.defaultFont, color, window.whiteBrush)
 	}
-	window.addText("安装服务时会请求管理员权限。", 34, 438, 168, 42, window.smallFont, colorMuted, window.whiteBrush)
+	if window.disableFileSearchService {
+		window.addText("纯用户目录安装，无需管理员权限。", 34, 438, 168, 42, window.smallFont, colorMuted, window.whiteBrush)
+	} else {
+		window.addText("安装服务时会请求管理员权限。", 34, 438, 168, 42, window.smallFont, colorMuted, window.whiteBrush)
+	}
 }
 
 func (window *installerWindow) renderWelcomePage() {
-	window.addText("欢迎安装 Fancun", 254, 42, 430, 38, window.titleFont, colorText, window.whiteBrush)
-	window.addText("把启动器、文件搜索、截图历史、剪贴板历史和桌面工具中心放到统一入口。", 256, 92, 430, 40, window.defaultFont, colorMuted, window.whiteBrush)
+	window.addText("欢迎安装 "+window.displayName, 254, 42, 430, 38, window.titleFont, colorText, window.whiteBrush)
+	if window.disableFileSearchService {
+		window.addText("本地优先的工作文档管理、自动脱敏与主流 AI Agent MCP 接入工作台。", 256, 92, 430, 40, window.defaultFont, colorMuted, window.whiteBrush)
+	} else {
+		window.addText("把启动器、文件搜索、截图历史、剪贴板历史和桌面工具中心放到统一入口。", 256, 92, 430, 40, window.defaultFont, colorMuted, window.whiteBrush)
+	}
 
 	window.addPanel(256, 152, 430, 1, window.panelBrush)
 	window.addText("安装内容", 256, 180, 120, 24, window.headingFont, colorText, window.whiteBrush)
-	window.addText("• Fancun 桌面应用与卸载入口", 260, 218, 410, 22, window.defaultFont, colorText, window.whiteBrush)
-	window.addText("• 内置 Fancun 文件索引", 260, 248, 410, 22, window.defaultFont, colorText, window.whiteBrush)
+	window.addText("• "+window.displayName+" 桌面应用与卸载入口", 260, 218, 410, 22, window.defaultFont, colorText, window.whiteBrush)
+	if window.disableFileSearchService {
+		window.addText("• 本地文档全文检索、双向脱敏与 MCP 服务", 260, 248, 410, 22, window.defaultFont, colorText, window.whiteBrush)
+	} else {
+		window.addText("• 内置 Fancun 文件索引", 260, 248, 410, 22, window.defaultFont, colorText, window.whiteBrush)
+	}
 	window.addText("• 当前用户的开始菜单和桌面快捷方式", 260, 278, 410, 22, window.defaultFont, colorText, window.whiteBrush)
 
 	window.addText("默认安装到", 256, 330, 110, 22, window.smallFont, colorMuted, window.whiteBrush)
@@ -496,17 +513,16 @@ func (window *installerWindow) renderWelcomePage() {
 
 func (window *installerWindow) renderAgreementPage() {
 	window.addText("用户协议", 254, 42, 430, 38, window.titleFont, colorText, window.whiteBrush)
-	window.addText("继续安装前，请阅读并接受 Fancun 的使用条款。", 256, 92, 430, 28, window.defaultFont, colorMuted, window.whiteBrush)
+	window.addText("继续安装前，请阅读并接受 "+window.displayName+" 的使用条款。", 256, 92, 430, 28, window.defaultFont, colorMuted, window.whiteBrush)
 
 	agreement := strings.Join([]string{
-		"Fancun 用户协议",
+		window.displayName + " 用户协议",
 		"",
-		"1. Fancun 是本地优先的 Windows 桌面效率工具。应用数据默认保存在当前用户目录。",
-		"2. 截图、剪贴板、OCR 和导出能力受应用内隐私设置与用户确认控制。",
-		"3. 后台服务用于文件索引和进程网络统计；桌面应用仍以当前用户权限运行。",
-		"4. 使用外部 AI、远程接口或第三方服务时，请确认相关账号、数据和网络策略符合你的使用场景。",
-		"5. 除已明确授权内容外，复制、分发或二次开发请先取得维护者许可。",
-		"6. 继续安装表示你理解并接受以上条款。",
+		"1. " + window.displayName + " 是本地优先的桌面工具。应用数据默认保存在当前用户目录。",
+		"2. 文档索引、隐私脱敏和导出能力均在本地运行，并受应用内规则与用户确认控制。",
+		"3. 桌面应用以当前用户权限运行；开启局域网 MCP 或外部 AI 接入时，请确认符合你的网络与数据策略。",
+		"4. 除已明确授权内容外，复制、分发或二次开发请先取得维护者许可。",
+		"5. 继续安装表示你理解并接受以上条款。",
 	}, "\r\n")
 	window.addEdit(256, 134, 430, 218, agreement, installerESMultiline|installerESReadOnly|installerESAutoVScroll|installerWSVScroll, 0)
 	window.agreement = window.addCheckbox(258, 370, 390, 24, "我已阅读并同意用户协议", false, installerIDAgreement)
@@ -514,7 +530,11 @@ func (window *installerWindow) renderAgreementPage() {
 
 func (window *installerWindow) renderOptionsPage() {
 	window.addText("安装选项", 254, 42, 430, 38, window.titleFont, colorText, window.whiteBrush)
-	window.addText("选择安装位置、后台服务和启动方式。", 256, 92, 430, 28, window.defaultFont, colorMuted, window.whiteBrush)
+	if window.disableFileSearchService {
+		window.addText("选择安装位置、快捷方式和启动方式。", 256, 92, 430, 28, window.defaultFont, colorMuted, window.whiteBrush)
+	} else {
+		window.addText("选择安装位置、后台服务和启动方式。", 256, 92, 430, 28, window.defaultFont, colorMuted, window.whiteBrush)
+	}
 
 	window.addText("安装位置", 256, 140, 120, 22, window.headingFont, colorText, window.whiteBrush)
 	window.pathEdit = window.addEdit(256, 168, 346, 30, window.draft.InstallDir, installerESAutoHScroll, installerIDPath)
@@ -524,12 +544,19 @@ func (window *installerWindow) renderOptionsPage() {
 	window.addText("开始菜单入口（必需）", 260, 256, 390, 24, window.defaultFont, colorText, window.whiteBrush)
 	window.desktop = window.addCheckbox(258, 286, 300, 24, "创建桌面快捷方式", window.draft.CreateDesktopShortcut, installerIDDesktop)
 
-	window.addText("后台服务", 256, 326, 120, 22, window.headingFont, colorText, window.whiteBrush)
-	window.indexSvc = window.addCheckbox(258, 356, 390, 24, "安装后台服务（文件索引、进程网络）", window.draft.InstallFileSearchService, installerIDIndexSvc)
+	if window.disableFileSearchService {
+		window.indexSvc = 0
+		window.addText("启动方式", 256, 336, 120, 22, window.headingFont, colorText, window.whiteBrush)
+		window.autostart = window.addCheckbox(258, 366, 190, 24, "随 Windows 启动", window.draft.AutoStart, installerIDAutostart)
+		window.launch = window.addCheckbox(456, 366, 230, 24, "安装完成后启动 "+window.displayName, window.draft.LaunchAfterInstall, installerIDLaunch)
+	} else {
+		window.addText("后台服务", 256, 326, 120, 22, window.headingFont, colorText, window.whiteBrush)
+		window.indexSvc = window.addCheckbox(258, 356, 390, 24, "安装后台服务（文件索引、进程网络）", window.draft.InstallFileSearchService, installerIDIndexSvc)
 
-	window.addText("启动方式", 256, 396, 120, 22, window.headingFont, colorText, window.whiteBrush)
-	window.autostart = window.addCheckbox(258, 426, 190, 24, "随 Windows 启动", window.draft.AutoStart, installerIDAutostart)
-	window.launch = window.addCheckbox(456, 426, 230, 24, "安装完成后启动 Fancun", window.draft.LaunchAfterInstall, installerIDLaunch)
+		window.addText("启动方式", 256, 396, 120, 22, window.headingFont, colorText, window.whiteBrush)
+		window.autostart = window.addCheckbox(258, 426, 190, 24, "随 Windows 启动", window.draft.AutoStart, installerIDAutostart)
+		window.launch = window.addCheckbox(456, 426, 230, 24, "安装完成后启动 "+window.displayName, window.draft.LaunchAfterInstall, installerIDLaunch)
+	}
 }
 
 func (window *installerWindow) renderReadyPage() {
@@ -543,9 +570,13 @@ func (window *installerWindow) renderReadyPage() {
 	window.addText("将创建", 256, 246, 120, 22, window.headingFont, colorText, window.whiteBrush)
 	window.addText(optionLabel(true, "开始菜单入口"), 260, 282, 390, 22, window.defaultFont, colorText, window.whiteBrush)
 	window.addText(optionLabel(window.draft.CreateDesktopShortcut, "桌面快捷方式"), 260, 312, 390, 22, window.defaultFont, colorText, window.whiteBrush)
-	window.addText(optionLabel(window.draft.InstallFileSearchService, "后台服务（文件索引、进程网络）"), 260, 342, 390, 22, window.defaultFont, colorText, window.whiteBrush)
-	window.addText(optionLabel(window.draft.AutoStart, "随 Windows 启动"), 260, 372, 390, 22, window.defaultFont, colorText, window.whiteBrush)
-	window.addText(optionLabel(window.draft.LaunchAfterInstall, "安装完成后启动"), 260, 402, 390, 22, window.defaultFont, colorText, window.whiteBrush)
+	y := int32(342)
+	if !window.disableFileSearchService {
+		window.addText(optionLabel(window.draft.InstallFileSearchService, "后台服务（文件索引、进程网络）"), 260, y, 390, 22, window.defaultFont, colorText, window.whiteBrush)
+		y += 30
+	}
+	window.addText(optionLabel(window.draft.AutoStart, "随 Windows 启动"), 260, y, 390, 22, window.defaultFont, colorText, window.whiteBrush)
+	window.addText(optionLabel(window.draft.LaunchAfterInstall, "安装完成后启动"), 260, y+30, 390, 22, window.defaultFont, colorText, window.whiteBrush)
 }
 
 func (window *installerWindow) renderFooter() {
@@ -719,10 +750,11 @@ func (window *installerWindow) saveOptions() bool {
 		ShowError(window.productName+" 安装", "请选择安装位置。")
 		return false
 	}
+	installSvc := !window.disableFileSearchService && window.indexSvc != 0 && window.isChecked(window.indexSvc)
 	window.draft = interactiveInstallSelection{
 		InstallDir:               filepath.Clean(installDir),
 		CreateDesktopShortcut:    window.isChecked(window.desktop),
-		InstallFileSearchService: window.isChecked(window.indexSvc),
+		InstallFileSearchService: installSvc,
 		AutoStart:                window.isChecked(window.autostart),
 		LaunchAfterInstall:       window.isChecked(window.launch),
 	}

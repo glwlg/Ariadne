@@ -6,8 +6,9 @@ import (
 	"runtime/debug"
 	"strings"
 
-	"fancun/assets"
 	imageviewerui "fancun/internal/mygotools/imageviewer"
+	"fancun/internal/toolwindows"
+	"fancun/internal/windowidentity"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -49,14 +50,23 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
-		win := mygo.NewWindow(imageviewerui.WindowOptions("Fancun 看图", content))
+		opts := imageviewerui.WindowOptions("Fancun 看图", content)
+		w, h, startMax := toolwindows.LoadSavedWindowSize("image-viewer")
+		if w > 0 && h > 0 {
+			opts.Width = w
+			opts.Height = h
+		}
+		opts.Maximized = startMax
+		win := mygo.NewWindow(opts)
 		if win == nil {
 			return
 		}
-		if len(assets.LogoPNG) > 0 {
-			_ = win.SetIcon(assets.LogoPNG)
-		}
+		windowidentity.Apply(win, "image-viewer")
+		toolwindows.BindStandaloneWindowSizePersistence(win, "image-viewer", opts.Width, opts.Height, startMax)
 		ctrl.BindWindow(win)
+		if startMax && !win.IsMaximized() {
+			win.Maximize()
+		}
 		win.OnClosed(func() {
 			ctrl.Cleanup()
 		})
