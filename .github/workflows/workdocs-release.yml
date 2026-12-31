@@ -163,6 +163,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.resolve-meta.outputs.tag }}
           VER: ${{ needs.resolve-meta.outputs.version }}
         run: |
@@ -189,11 +190,13 @@ jobs:
           - **Windows**：若 SmartScreen 弹窗，点击「更多信息」→「仍要运行」。
           EOF
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-files/* --clobber
-            gh release edit "$TAG" --title "方寸工作文档 v${VER}" --notes-file release-notes.md
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-files/* --repo "$GH_REPO" --clobber
+            gh release edit "$TAG" --repo "$GH_REPO" --title "方寸工作文档 v${VER}" --notes-file release-notes.md
           else
             gh release create "$TAG" release-files/* \
+              --repo "$GH_REPO" \
+              --target "${GITHUB_SHA}" \
               --title "方寸工作文档 v${VER}" \
               --notes-file release-notes.md
           fi
