@@ -267,6 +267,48 @@ func (c *officePDFConverter) pruneCacheDir() {
 	}
 }
 
+func (c *officePDFConverter) PurgeCache() {
+	if c == nil || strings.TrimSpace(c.cacheDir) == "" {
+		return
+	}
+	entries, err := os.ReadDir(c.cacheDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := strings.ToLower(e.Name())
+		if strings.HasSuffix(name, ".pdf") || strings.HasSuffix(name, ".tmp.pdf") {
+			_ = os.Remove(filepath.Join(c.cacheDir, e.Name()))
+		}
+	}
+}
+
+func (c *officePDFConverter) purgeStaleCache(maxAge time.Duration) {
+	if c == nil || strings.TrimSpace(c.cacheDir) == "" {
+		return
+	}
+	entries, err := os.ReadDir(c.cacheDir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := strings.ToLower(e.Name())
+		if !strings.HasSuffix(name, ".pdf") {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(c.cacheDir, e.Name()))
+		}
+	}
+}
+
 func (c *officePDFConverter) Close() {
 	if c == nil {
 		return
@@ -274,4 +316,6 @@ func (c *officePDFConverter) Close() {
 	if c.cancel != nil {
 		c.cancel()
 	}
+	// Safely remove temporary or stale cached PDFs (older than 24h) on close.
+	c.purgeStaleCache(24 * time.Hour)
 }

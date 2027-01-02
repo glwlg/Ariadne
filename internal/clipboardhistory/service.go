@@ -113,6 +113,11 @@ type thumbnailBackfillResult struct {
 	Failed  int
 }
 
+type changeHandlerEntry struct {
+	id uint64
+	fn func()
+}
+
 type Service struct {
 	mu                    sync.RWMutex
 	path                  string
@@ -130,10 +135,12 @@ type Service struct {
 	watcherStop           chan struct{}
 	watcherDone           chan struct{}
 	clipboardReader       func(string, string) (Entry, error)
+	textWriter            func(string) error
 	watcherSourceOverride string
 	captureSink           CaptureSink
 	observers             []func(Entry)
-	changeHandlers        []func()
+	nextChangeHandlerID   uint64
+	changeHandlers        []changeHandlerEntry
 	deleteHandlers        []func([]string)
 	saveDirty             bool
 	saveScheduled         bool
@@ -170,6 +177,7 @@ func NewServiceWithPaths(path string, imageDir string) *Service {
 		thumbnailDir:    defaultThumbnailDir(imageDir),
 		maxEntries:      200,
 		clipboardReader: readSystemClipboardEntry,
+		textWriter:      writeTextToSystemClipboard,
 	}
 	service.load()
 	return service
@@ -220,12 +228,32 @@ func (s *Service) registerEntryObserver(observer func(Entry)) {
 }
 
 func RegisterChangeHandler(service *Service, handler func()) {
+	_ = RegisterChangeHandlerWithCleanup(service, handler)
+}
+
+func RegisterChangeHandlerWithCleanup(service *Service, handler func()) func() {
 	if service == nil || handler == nil {
-		return
+		return func() {}
 	}
 	service.mu.Lock()
-	defer service.mu.Unlock()
-	service.changeHandlers = append(service.changeHandlers, handler)
+	service.nextChangeHandlerID++
+	id := service.nextChangeHandlerID
+	service.changeHandlers = append(service.changeHandlers, changeHandlerEntry{id: id, fn: handler})
+	service.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			service.mu.Lock()
+			defer service.mu.Unlock()
+			for i, item := range service.changeHandlers {
+				if item.id == id {
+					service.changeHandlers = append(service.changeHandlers[:i], service.changeHandlers[i+1:]...)
+					break
+				}
+			}
+		})
+	}
 }
 
 func (s *Service) AddText(text string, source string) Status {
@@ -319,13 +347,103 @@ func (s *Service) CopyImage(id string) contracts.ActionResult {
 	if entry.Type != EntryImage {
 		return contracts.ActionResult{OK: false, Message: "该记录不是图片"}
 	}
-	if err := writeImageToSystemClipboard(entry.ImagePath); err != nil {
-		return contracts.ActionResult{OK: false, Message: err.Error()}
-	}
 	s.mu.Lock()
+	prevSig := s.lastWatcherSignature
 	s.lastWatcherSignature = entry.Signature
 	s.mu.Unlock()
+	if err := writeImageToSystemClipboard(entry.ImagePath); err != nil {
+		s.mu.Lock()
+		if s.lastWatcherSignature == entry.Signature {
+			s.lastWatcherSignature = prevSig
+		}
+		s.mu.Unlock()
+		return contracts.ActionResult{OK: false, Message: err.Error()}
+	}
 	return contracts.ActionResult{OK: true, Message: "图片已复制"}
+}
+
+func (s *Service) CopyText(id string) contracts.ActionResult {
+	id = strings.TrimSpace(id)
+	s.mu.RLock()
+	var entry Entry
+	for _, candidate := range s.entries {
+		if candidate.ID == id {
+			entry = candidate
+			break
+		}
+	}
+	writer := s.textWriter
+	s.mu.RUnlock()
+	if entry.ID == "" {
+		return contracts.ActionResult{OK: false, Message: "未找到剪贴板文本"}
+	}
+	if entry.Type != EntryText {
+		return contracts.ActionResult{OK: false, Message: "该记录不是文本"}
+	}
+	if writer == nil {
+		writer = writeTextToSystemClipboard
+	}
+	sig := entry.Signature
+	if sig == "" {
+		sig = "txt:" + sha1Hex(entry.Text)
+	}
+	s.mu.Lock()
+	prevSig := s.lastWatcherSignature
+	s.lastWatcherSignature = sig
+	s.mu.Unlock()
+	if err := writer(entry.Text); err != nil {
+		s.mu.Lock()
+		if s.lastWatcherSignature == sig {
+			s.lastWatcherSignature = prevSig
+		}
+		s.mu.Unlock()
+		return contracts.ActionResult{OK: false, Message: err.Error()}
+	}
+	return contracts.ActionResult{OK: true, Message: "文本已复制"}
+}
+
+// SuppressWatcherText records text's signature so an immediate clipboard write
+// performed by the UI does not echo back as a new watcher capture.
+func (s *Service) SuppressWatcherText(text string) {
+	if s == nil || strings.TrimSpace(text) == "" {
+		return
+	}
+	if len(text) > maxClipboardTextBytes {
+		text = truncateUTF8Bytes(text, maxClipboardTextBytes)
+	}
+	sig := "txt:" + sha1Hex(text)
+	s.mu.Lock()
+	s.lastWatcherSignature = sig
+	s.mu.Unlock()
+}
+
+// ReadImageBytes returns the raw PNG bytes for an image entry directly from disk,
+// avoiding any base64 round-trip for native bitmap decoding.
+func (s *Service) ReadImageBytes(id string, preferThumbnail bool) []byte {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil
+	}
+	s.mu.RLock()
+	var imagePath string
+	for _, entry := range s.entries {
+		if entry.ID == id && entry.Type == EntryImage {
+			imagePath = entry.ImagePath
+			if preferThumbnail && entry.ThumbnailPath != "" && fileExists(entry.ThumbnailPath) {
+				imagePath = entry.ThumbnailPath
+			}
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if imagePath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(imagePath)
+	if err != nil {
+		return nil
+	}
+	return raw
 }
 
 func (s *Service) ImageDataURL(id string) string {
@@ -461,20 +579,18 @@ func (s *Service) TogglePin(id string) Status {
 	id = strings.TrimSpace(id)
 	s.mu.Lock()
 	changed := false
-	pinned := false
+	var updated Entry
 	for i := range s.entries {
 		if s.entries[i].ID == id {
 			s.entries[i].Pinned = !s.entries[i].Pinned
-			pinned = s.entries[i].Pinned
+			updated = s.entries[i]
 			changed = true
 			break
 		}
 	}
 	if changed && s.path != "" {
-		s.lastError = ""
-		if err := setClipboardPinnedInSQLite(s.path, id, pinned); err != nil {
-			s.lastError = err.Error()
-		}
+		s.markDirtyLocked([]Entry{updated}, nil)
+		s.flushIncrementalLocked()
 	}
 	status := s.statusLocked(true)
 	s.mu.Unlock()
@@ -719,6 +835,7 @@ func (s *Service) addEntryLockedWithSave(entry Entry, immediateSave bool) Entry 
 		if existing.Signature == entry.Signature {
 			entry.ID = existing.ID
 			entry.Pinned = existing.Pinned
+			entry.Tags = mergeTags(entry.Tags, existing.Tags)
 			if existing.ImagePath != "" && existing.ImagePath != entry.ImagePath {
 				s.removeEntryFile(existing)
 			}
@@ -758,7 +875,10 @@ func (s *Service) load() {
 		}
 	}
 	sortEntries(s.entries)
-	s.trimLocked()
+	if evictedIDs := s.trimLocked(); len(evictedIDs) > 0 {
+		s.markDirtyLocked(nil, evictedIDs)
+		s.flushIncrementalLocked()
+	}
 }
 
 func (s *Service) saveLockedWithStatus() {
@@ -857,12 +977,15 @@ func (s *Service) saveLocked() error {
 func (s *Service) trimLocked() []string {
 	var removed []string
 	for len(s.entries) > s.maxEntries {
-		remove := len(s.entries) - 1
+		remove := -1
 		for i := len(s.entries) - 1; i >= 0; i-- {
 			if !s.entries[i].Pinned {
 				remove = i
 				break
 			}
+		}
+		if remove < 0 {
+			break
 		}
 		removed = append(removed, s.entries[remove].ID)
 		s.removeEntryFile(s.entries[remove])
@@ -1167,7 +1290,10 @@ func (s *Service) pollClipboard(recordChange bool, needStatus bool) Status {
 
 func (s *Service) notifyChangeHandlers() {
 	s.mu.RLock()
-	handlers := append([]func(){}, s.changeHandlers...)
+	handlers := make([]func(), 0, len(s.changeHandlers))
+	for _, item := range s.changeHandlers {
+		handlers = append(handlers, item.fn)
+	}
 	s.mu.RUnlock()
 	for _, handler := range handlers {
 		handler()
@@ -1194,7 +1320,9 @@ func (s *Service) watcherSource() string {
 }
 
 func makeTextEntry(text string, source string) Entry {
-	text = strings.TrimSpace(text)
+	if strings.TrimSpace(text) == "" {
+		return Entry{}
+	}
 	if len(text) > maxClipboardTextBytes {
 		text = truncateUTF8Bytes(text, maxClipboardTextBytes)
 	}
@@ -1310,11 +1438,13 @@ func normalizeEntry(entry Entry) Entry {
 	if entry.Type != EntryImage {
 		entry.Type = EntryText
 	}
-	entry.Text = strings.TrimSpace(entry.Text)
+	if entry.Type == EntryText && strings.TrimSpace(entry.Text) == "" {
+		entry.Text = ""
+	}
 	entry.ImagePath = strings.TrimSpace(entry.ImagePath)
 	entry.ThumbnailPath = strings.TrimSpace(entry.ThumbnailPath)
 	entry.Signature = strings.TrimSpace(entry.Signature)
-	if entry.Signature == "" && entry.Type == EntryText {
+	if entry.Signature == "" && entry.Type == EntryText && entry.Text != "" {
 		entry.Signature = "txt:" + sha1Hex(entry.Text)
 	}
 	if entry.Signature == "" && entry.Type == EntryImage && entry.ImagePath != "" {
@@ -1399,7 +1529,7 @@ func classifyText(text string) (string, []string) {
 	if parsed, err := url.ParseRequestURI(value); err == nil && parsed.Scheme != "" {
 		return "url", []string{"剪贴板", "URL"}
 	}
-	if strings.Contains(lower, "select ") || strings.Contains(lower, " from ") || strings.Contains(lower, " where ") {
+	if looksLikeSQL(value) {
 		return "sql", []string{"剪贴板", "SQL"}
 	}
 	if strings.ContainsAny(value, "\n{}();") && (strings.Contains(lower, "func ") || strings.Contains(lower, "const ") || strings.Contains(lower, "import ") || strings.Contains(lower, "def ")) {
@@ -1412,6 +1542,104 @@ func classifyText(text string) (string, []string) {
 		return "command", []string{"剪贴板", "命令"}
 	}
 	return "text", []string{"剪贴板", "文本"}
+}
+
+func looksLikeSQL(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return false
+	}
+	// Strip leading SQL line comments (`-- ...`) so commented queries still match.
+	lines := strings.Split(trimmed, "\n")
+	startIdx := 0
+	for startIdx < len(lines) {
+		l := strings.TrimSpace(lines[startIdx])
+		if l == "" || strings.HasPrefix(l, "--") {
+			startIdx++
+			continue
+		}
+		break
+	}
+	if startIdx >= len(lines) {
+		return false
+	}
+	norm := strings.ToLower(strings.Join(strings.Fields(strings.Join(lines[startIdx:], " ")), " "))
+	if norm == "" {
+		return false
+	}
+
+	// CTE: WITH <name> AS (...) SELECT/INSERT/UPDATE/DELETE
+	if strings.HasPrefix(norm, "with ") && strings.Contains(norm, " as (") &&
+		(strings.Contains(norm, " select ") || strings.Contains(norm, " insert ") || strings.Contains(norm, " update ") || strings.Contains(norm, " delete ")) {
+		return true
+	}
+
+	// DML / DDL with unambiguous leading statement + clause structure
+	for _, prefix := range []string{
+		"insert into ",
+		"insert or ",
+		"replace into ",
+		"delete from ",
+		"create table ",
+		"create temp table ",
+		"create temporary table ",
+		"create index ",
+		"create unique index ",
+		"create view ",
+		"create trigger ",
+		"create database ",
+		"create schema ",
+		"create or replace ",
+		"alter table ",
+		"drop table ",
+		"drop index ",
+		"drop view ",
+		"drop database ",
+		"truncate table ",
+		"pragma ",
+	} {
+		if strings.HasPrefix(norm, prefix) {
+			return true
+		}
+	}
+
+	if strings.HasPrefix(norm, "update ") && strings.Contains(norm, " set ") {
+		return true
+	}
+
+	if strings.HasPrefix(norm, "select ") {
+		fromIdx := strings.Index(norm, " from ")
+		if fromIdx <= len("select ") {
+			return false
+		}
+		cols := strings.TrimSpace(norm[len("select "):fromIdx])
+		rest := strings.TrimSpace(norm[fromIdx+len(" from "):])
+		if cols == "" || rest == "" {
+			return false
+		}
+		// Require SQL clause structure or SQL projection/table syntax to avoid English prose like "Select your option from the list".
+		if strings.Contains(rest, " where ") ||
+			strings.Contains(rest, " join ") ||
+			strings.Contains(rest, " group by ") ||
+			strings.Contains(rest, " order by ") ||
+			strings.Contains(rest, " limit ") ||
+			strings.Contains(rest, " having ") ||
+			strings.Contains(rest, " union ") ||
+			strings.HasSuffix(rest, ";") {
+			return true
+		}
+		if cols == "*" || strings.HasPrefix(cols, "distinct ") || strings.ContainsAny(cols, ",*().`\"'") {
+			return true
+		}
+		// Simple `SELECT col FROM tbl` (single projection identifier and single table identifier, optionally with alias).
+		colFields := strings.Fields(cols)
+		restFields := strings.Fields(strings.TrimRight(rest, ";"))
+		if len(colFields) == 1 && (len(restFields) == 1 || (len(restFields) == 3 && restFields[1] == "as")) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func looksLikePath(value string) bool {
@@ -1658,7 +1886,7 @@ func entryIsValid(entry Entry) bool {
 	if entry.Type == EntryImage {
 		return entry.ImagePath != "" && fileExists(entry.ImagePath)
 	}
-	return entry.Text != ""
+	return strings.TrimSpace(entry.Text) != ""
 }
 
 func (s *Service) removeEntryFile(entry Entry) {

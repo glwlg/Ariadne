@@ -78,6 +78,28 @@ func TestComputeTreemapSquarifiedMath(t *testing.T) {
 	if len(withCloud) != 8 {
 		t.Fatalf("expected 8 rects when showCloudPlaceholders=true, got %d", len(withCloud))
 	}
+
+	// Verify many 0B cloud placeholders do NOT distort real files' visual area!
+	manyNodes := []*Node{
+		{Name: "real.bin", PhysicalBytes: 10 * 1024 * 1024 * 1024, LogicalBytes: 10 * 1024 * 1024 * 1024},
+	}
+	for i := 0; i < 100; i++ {
+		manyNodes = append(manyNodes, &Node{
+			Name:          "cloud.bin",
+			PhysicalBytes: 0,
+			LogicalBytes:  1024 * 1024 * 1024,
+			CloudOnly:     true,
+		})
+	}
+	manyRects := ComputeTreemapWithMetric(manyNodes, 0, 0, 1000, 500, MetricPhysical, true)
+	if len(manyRects) != 101 {
+		t.Fatalf("expected 101 rects, got %d", len(manyRects))
+	}
+	realArea := float64(manyRects[0].W) * float64(manyRects[0].H)
+	totalCanvas := 1000.0 * 500.0
+	if manyRects[0].Node.Name != "real.bin" || realArea/totalCanvas < 0.92 {
+		t.Fatalf("100 0B cloud placeholders distorted real file area: ratio=%.3f (want >=0.92)", realArea/totalCanvas)
+	}
 }
 
 func TestSafetyWhitelistAndSafeDeleteRefusal(t *testing.T) {
@@ -152,6 +174,34 @@ func TestSafetyWhitelistAndSafeDeleteRefusal(t *testing.T) {
 	if ok, _ := IsProtectedPath(`P:\$Recycle.Bin`); !ok {
 		t.Fatal("volume-wide $Recycle.Bin must remain protected on secondary drives")
 	}
+
+	// macOS / Linux system roots MUST be protected
+	for _, posixSys := range []string{
+		"/System",
+		"/System/Library/CoreServices",
+		"/Library/Preferences",
+		"/usr/local/bin",
+		"/etc/hosts",
+		"/Applications/Safari.app",
+		"/home/luwei",
+	} {
+		if ok, _ := IsProtectedPath(posixSys); !ok {
+			t.Fatalf("expected POSIX system root %q to be protected", posixSys)
+		}
+	}
+
+	// Build/cache output directories named `config` MUST NOT be falsely locked
+	for _, buildCfg := range []string{
+		`C:\Users\luwei\work\app\build\config`,
+		`C:\Users\luwei\work\app\dist\config`,
+		`C:\Users\luwei\work\crate\target\debug\build\pkg\config`,
+		`C:\Users\luwei\work\web\node_modules\webpack\config`,
+		`/home/luwei/work/app/cmake-build-release/config`,
+	} {
+		if ok, reason := IsProtectedPath(buildCfg); ok {
+			t.Fatalf("build/cache config path %q should NOT be falsely protected (got %q)", buildCfg, reason)
+		}
+	}
 }
 
 func TestStreamingSnapshotsAndLiveRemovalUpdates(t *testing.T) {
@@ -219,6 +269,7 @@ func TestStreamingSnapshotsAndLiveRemovalUpdates(t *testing.T) {
 }
 
 func TestServiceScanAndDeleteToRecycleBin(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", filepath.Join(t.TempDir(), "xdg"))
 	tmp := t.TempDir()
 
 	// Create cleanable dev cache + protected config dir
@@ -439,7 +490,8 @@ func TestMatchesFilter(t *testing.T) {
 
 	vhdx := &Node{Name: "ext4.VHDX", Path: `C:\WSL\Ubuntu\ext4.VHDX`, PhysicalBytes: 12 * gb}
 	smallLog := &Node{Name: "debug.log", Path: `C:\App\logs\debug.log`, PhysicalBytes: 600 * kb}
-	nm := &Node{Name: "node_modules", Path: `C:\Web\node_modules`, IsDir: true, PhysicalBytes: 250 * mb}
+	nm := &Node{Name: "node_modules", Path: `C:\Web\node_modules`, IsDir: true, PhysicalBytes: 250 * mb, FileCount: 4200}
+	synth := &Node{Name: "其他小文件 (500 项)", Path: `C:\Web`, IsDir: false, Synthetic: true, PhysicalBytes: 250 * mb, FileCount: 500}
 	wslDir := &Node{Name: "WSL", Path: `C:\WSL`, IsDir: true, PhysicalBytes: 12 * gb, Children: []*Node{vhdx}}
 	appDir := &Node{Name: "App", Path: `C:\App`, IsDir: true, PhysicalBytes: 600 * kb, Children: []*Node{smallLog}}
 
@@ -455,7 +507,8 @@ func TestMatchesFilter(t *testing.T) {
 		{"folder matches via descendant glob", wslDir, "*.vhdx", true},
 		{"folder mismatch via descendant glob", appDir, "*.vhdx", false},
 		{"size >100mb file", vhdx, ">100mb", true},
-		{"size >100mb childless dir", nm, ">100mb", true},
+		{"size >100mb pruned depth-capped dir does not falsely match", nm, ">100mb", false},
+		{"size >100mb synthetic small-files bucket does not falsely match", synth, ">100mb", false},
 		{"size >100mb small file", smallLog, ">100mb", false},
 		{"size >500kb small file", smallLog, ">500kb", true},
 		{"size <10mb small file", smallLog, "<10mb", true},

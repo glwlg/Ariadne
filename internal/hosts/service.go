@@ -10,14 +10,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"fancun/internal/appdb"
-	"fancun/internal/elevation"
 )
 
 const (
@@ -25,10 +23,12 @@ const (
 	localProfile    = "local"
 	remoteProfile   = "remote"
 
+	maxRemoteHostsBytes = 2 * 1024 * 1024
+
 	fancunStartMarker = "# ================= FANCUN HOSTS START ================="
 	fancunEndMarker   = "# ================= FANCUN HOSTS END ================="
-	legacyStartMarker  = "# ================= X-TOOLS HOSTS START ================="
-	legacyEndMarker    = "# ================= X-TOOLS HOSTS END ================="
+	legacyStartMarker = "# ================= X-TOOLS HOSTS START ================="
+	legacyEndMarker   = "# ================= X-TOOLS HOSTS END ================="
 )
 
 type Profile struct {
@@ -43,23 +43,25 @@ type Profile struct {
 }
 
 type Conflict struct {
-	Host string   `json:"host"`
-	IPs  []string `json:"ips"`
+	Host   string   `json:"host"`
+	Family string   `json:"family,omitempty"`
+	IPs    []string `json:"ips"`
 }
 
 type ApplyPreview struct {
-	HostsPath        string     `json:"hostsPath"`
-	LineCount        int        `json:"lineCount"`
-	AddedLines       int        `json:"addedLines"`
-	RemovedLines     int        `json:"removedLines"`
-	Changed          bool       `json:"changed"`
-	EnabledProfiles  []string   `json:"enabledProfiles"`
-	Conflicts        []Conflict `json:"conflicts"`
-	CurrentContent   string     `json:"currentContent"`
-	FinalContent     string     `json:"finalContent"`
-	DiffText         string     `json:"diffText"`
-	RequiresConfirm  bool       `json:"requiresConfirm"`
-	LastPreviewError string     `json:"lastPreviewError,omitempty"`
+	HostsPath        string       `json:"hostsPath"`
+	LineCount        int          `json:"lineCount"`
+	AddedLines       int          `json:"addedLines"`
+	RemovedLines     int          `json:"removedLines"`
+	Changed          bool         `json:"changed"`
+	EnabledProfiles  []string     `json:"enabledProfiles"`
+	Conflicts        []Conflict   `json:"conflicts"`
+	Diagnostics      []Diagnostic `json:"diagnostics,omitempty"`
+	CurrentContent   string       `json:"currentContent"`
+	FinalContent     string       `json:"finalContent"`
+	DiffText         string       `json:"diffText"`
+	RequiresConfirm  bool         `json:"requiresConfirm"`
+	LastPreviewError string       `json:"lastPreviewError,omitempty"`
 }
 
 type ApplyResult struct {
@@ -69,6 +71,8 @@ type ApplyResult struct {
 	Preview             ApplyPreview `json:"preview"`
 	LastApplyError      string       `json:"lastApplyError,omitempty"`
 	ConfirmationCommand string       `json:"confirmationCommand,omitempty"`
+	DNSFlushed          bool         `json:"dnsFlushed,omitempty"`
+	DNSFlushError       string       `json:"dnsFlushError,omitempty"`
 }
 
 type Status struct {
@@ -88,6 +92,7 @@ type Status struct {
 	VirtualizedBytes  int64     `json:"virtualizedBytes"`
 	CanRollback       bool      `json:"canRollback"`
 	LastBackupAt      string    `json:"lastBackupAt,omitempty"`
+	BackupCount       int       `json:"backupCount"`
 }
 
 type Service struct {
@@ -99,16 +104,15 @@ type Service struct {
 	lastReadError     string
 	lastApplyError    string
 	lastRemoteError   string
-	lastBackup        *hostsBackup
+	lastBackup        *Backup
 	httpClient        *http.Client
 	writeHosts        func(string, string) error
+	flushDNS          func() error
 	virtualizedKey    string
 	virtualizedPath   string
 	virtualizedExists bool
 	virtualizedBytes  int64
 }
-
-var runasWaitFn = elevation.RunasWait
 
 func NewService() *Service {
 	return NewServiceWithPaths(defaultConfigPath(), defaultHostsPath())
@@ -120,6 +124,7 @@ func NewServiceWithPaths(configPath string, hostsPath string) *Service {
 		hostsPath:  hostsPath,
 		httpClient: &http.Client{Timeout: 10 * time.Second},
 		writeHosts: writeHostsContent,
+		flushDNS:   FlushDNSCache,
 	}
 	service.load()
 	return service
@@ -137,6 +142,24 @@ func (s *Service) List() []Profile {
 	defer s.mu.Unlock()
 	s.refreshSystemProfileLocked()
 	return append([]Profile{}, s.profiles...)
+}
+
+// ListBackups returns stored system hosts backups (up to 20, newest first).
+func (s *Service) ListBackups() []Backup {
+	s.mu.Lock()
+	configPath := s.configPath
+	last := s.lastBackup
+	s.mu.Unlock()
+
+	if configPath != "" {
+		if backups, err := listHostsBackupsFromSQLite(configPath, 20); err == nil {
+			return backups
+		}
+	}
+	if last != nil {
+		return []Backup{*last}
+	}
+	return nil
 }
 
 func (s *Service) Upsert(next Profile) Status {
@@ -309,7 +332,7 @@ func (s *Service) ApplyEnabledProfiles(confirmed bool) ApplyResult {
 		return ApplyResult{OK: false, Message: "读取当前系统 Hosts 失败", Preview: preview, LastApplyError: s.lastApplyError}
 	}
 	now := time.Now().UTC()
-	backup := hostsBackup{
+	backup := Backup{
 		CreatedAt:     now.Unix(),
 		CreatedAtText: now.Format(time.RFC3339),
 		HostsPath:     s.hostsPath,
@@ -340,11 +363,23 @@ func (s *Service) ApplyEnabledProfiles(confirmed bool) ApplyResult {
 		return ApplyResult{OK: false, Message: "写入系统 Hosts 失败", Preview: preview, LastApplyError: s.lastApplyError}
 	}
 
+	dnsErr := s.flushDNSCache()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lastApplyError = ""
 	s.refreshSystemProfileLocked()
-	return ApplyResult{OK: true, Message: "已写入系统 Hosts", Preview: preview}
+	res := ApplyResult{
+		OK:         true,
+		Message:    "已写入系统 Hosts 并刷新 DNS 缓存",
+		Preview:    preview,
+		DNSFlushed: dnsErr == nil,
+	}
+	if dnsErr != nil {
+		res.Message = "已写入系统 Hosts（DNS 缓存刷新未生效）"
+		res.DNSFlushError = dnsErr.Error()
+	}
+	return res
 }
 
 func (s *Service) RollbackHosts() ApplyResult {
@@ -362,6 +397,33 @@ func (s *Service) RollbackHosts() ApplyResult {
 			LastApplyError: "没有可回滚的系统 Hosts 备份",
 		}
 	}
+	s.mu.Unlock()
+	return s.applyRollbackBackup(backup)
+}
+
+// RollbackToBackup restores the system hosts file to a specific stored backup snapshot by ID.
+func (s *Service) RollbackToBackup(id int64) ApplyResult {
+	s.mu.Lock()
+	s.refreshSystemProfileLocked()
+	backup, ok := s.backupByIDLocked(id)
+	if !ok {
+		s.lastApplyError = "未找到指定的系统 Hosts 备份"
+		preview := s.applyPreviewLocked()
+		s.mu.Unlock()
+		return ApplyResult{
+			OK:             false,
+			Message:        "未找到指定的系统 Hosts 备份",
+			Preview:        preview,
+			LastApplyError: "未找到指定的系统 Hosts 备份",
+		}
+	}
+	s.mu.Unlock()
+	return s.applyRollbackBackup(backup)
+}
+
+func (s *Service) applyRollbackBackup(backup Backup) ApplyResult {
+	s.mu.Lock()
+	s.refreshSystemProfileLocked()
 	current := systemContent(s.profiles)
 	added, removed := lineDelta(current, backup.Content)
 	preview := ApplyPreview{
@@ -370,28 +432,43 @@ func (s *Service) RollbackHosts() ApplyResult {
 		AddedLines:      added,
 		RemovedLines:    removed,
 		Changed:         current != backup.Content,
+		Conflicts:       detectConflicts(backup.Content),
+		Diagnostics:     DiagnoseContent(backup.Content),
 		CurrentContent:  current,
 		FinalContent:    backup.Content,
 		DiffText:        simpleDiff(current, backup.Content, 240),
 		RequiresConfirm: false,
 	}
+	hostsPath := s.hostsPath
 	s.mu.Unlock()
 
-	if err := s.writeHostsFile(s.hostsPath, backup.Content); err != nil {
+	if err := s.writeHostsFile(hostsPath, backup.Content); err != nil {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.lastApplyError = err.Error()
 		return ApplyResult{OK: false, Message: "回滚系统 Hosts 失败", Preview: preview, LastApplyError: s.lastApplyError}
 	}
 
+	dnsErr := s.flushDNSCache()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lastApplyError = ""
 	s.refreshSystemProfileLocked()
-	return ApplyResult{OK: true, Message: "已回滚系统 Hosts", Preview: preview}
+	res := ApplyResult{
+		OK:         true,
+		Message:    "已回滚系统 Hosts 并刷新 DNS 缓存",
+		Preview:    preview,
+		DNSFlushed: dnsErr == nil,
+	}
+	if dnsErr != nil {
+		res.Message = "已回滚系统 Hosts（DNS 缓存刷新未生效）"
+		res.DNSFlushError = dnsErr.Error()
+	}
+	return res
 }
 
-func (s *Service) latestBackupLocked() (hostsBackup, bool) {
+func (s *Service) latestBackupLocked() (Backup, bool) {
 	if s.configPath != "" {
 		if backup, ok, err := loadLatestHostsBackupFromSQLite(s.configPath); err == nil && ok {
 			s.lastBackup = &backup
@@ -401,7 +478,22 @@ func (s *Service) latestBackupLocked() (hostsBackup, bool) {
 	if s.lastBackup != nil {
 		return *s.lastBackup, true
 	}
-	return hostsBackup{}, false
+	return Backup{}, false
+}
+
+func (s *Service) backupByIDLocked(id int64) (Backup, bool) {
+	if id <= 0 {
+		return Backup{}, false
+	}
+	if s.configPath != "" {
+		if backup, ok, err := loadHostsBackupByIDFromSQLite(s.configPath, id); err == nil && ok {
+			return backup, true
+		}
+	}
+	if s.lastBackup != nil && s.lastBackup.ID == id {
+		return *s.lastBackup, true
+	}
+	return Backup{}, false
 }
 
 func (s *Service) writeHostsFile(path string, content string) error {
@@ -409,6 +501,13 @@ func (s *Service) writeHostsFile(path string, content string) error {
 		return s.writeHosts(path, content)
 	}
 	return writeHostsContent(path, content)
+}
+
+func (s *Service) flushDNSCache() error {
+	if s.flushDNS != nil {
+		return s.flushDNS()
+	}
+	return FlushDNSCache()
 }
 
 func readHostsBackupContent(path string) (string, error) {
@@ -434,10 +533,16 @@ func (s *Service) fetchURL(rawURL string) (string, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("远程 Hosts 返回状态 %s", resp.Status)
 	}
-	reader := io.LimitReader(resp.Body, 2*1024*1024)
+	if resp.ContentLength > maxRemoteHostsBytes {
+		return "", fmt.Errorf("远程 Hosts 文件超过 2 MB 大小限制（%d 字节）", resp.ContentLength)
+	}
+	reader := io.LimitReader(resp.Body, maxRemoteHostsBytes+1)
 	data, err := io.ReadAll(reader)
 	if err != nil {
 		return "", err
+	}
+	if len(data) > maxRemoteHostsBytes {
+		return "", fmt.Errorf("远程 Hosts 文件超过 2 MB 大小限制，已中止拉取")
 	}
 	return strings.ToValidUTF8(string(data), ""), nil
 }
@@ -481,9 +586,21 @@ func (s *Service) statusLocked() Status {
 		VirtualizedExists: virtualizedExists,
 		VirtualizedBytes:  virtualizedBytes,
 	}
+	if s.configPath != "" {
+		if backups, err := listHostsBackupsFromSQLite(s.configPath, 20); err == nil {
+			status.BackupCount = len(backups)
+			if len(backups) > 0 {
+				latest := backups[0]
+				s.lastBackup = &latest
+			}
+		}
+	}
 	if s.lastBackup != nil {
 		status.CanRollback = true
 		status.LastBackupAt = s.lastBackup.CreatedAtText
+		if status.BackupCount == 0 {
+			status.BackupCount = 1
+		}
 	}
 	for _, profile := range s.profiles {
 		if profile.Enabled && !profile.System {
@@ -616,6 +733,7 @@ func (s *Service) applyPreviewLocked() ApplyPreview {
 		Changed:         current != finalContent,
 		EnabledProfiles: enabledTitles,
 		Conflicts:       detectConflicts(finalContent),
+		Diagnostics:     DiagnoseContent(finalContent),
 		CurrentContent:  current,
 		FinalContent:    finalContent,
 		DiffText:        simpleDiff(current, finalContent, 240),
@@ -627,11 +745,12 @@ func buildFinalHosts(base string, enabled []Profile) string {
 	finalContent := strings.TrimSpace(stripManagedBlocks(base))
 	injected := []string{}
 	for _, profile := range enabled {
-		content := strings.TrimSpace(profile.Content)
+		content := strings.TrimSpace(sanitizeManagedMarkers(profile.Content))
 		if content == "" {
 			continue
 		}
-		injected = append(injected, "# --- Profile: "+profile.Title+" ---\n"+content)
+		title := strings.ReplaceAll(strings.ReplaceAll(profile.Title, "\r", " "), "\n", " ")
+		injected = append(injected, "# --- Profile: "+title+" ---\n"+content)
 	}
 	if len(injected) == 0 {
 		return normalizeHostsEnding(finalContent)
@@ -643,72 +762,82 @@ func buildFinalHosts(base string, enabled []Profile) string {
 	return normalizeHostsEnding(finalContent)
 }
 
+func sanitizeManagedMarkers(content string) string {
+	normalized := strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+	changed := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		switch trimmed {
+		case fancunStartMarker, fancunEndMarker, legacyStartMarker, legacyEndMarker:
+			neutralized := strings.ReplaceAll(trimmed, "HOSTS START", "HOSTS_START")
+			neutralized = strings.ReplaceAll(neutralized, "HOSTS END", "HOSTS_END")
+			lines[i] = "# [escaped] " + strings.TrimPrefix(neutralized, "# ")
+			changed = true
+		}
+	}
+	if !changed {
+		return normalized
+	}
+	return strings.Join(lines, "\n")
+}
+
 func stripManagedBlocks(content string) string {
 	content = stripMarkerBlock(content, fancunStartMarker, fancunEndMarker)
 	content = stripMarkerBlock(content, legacyStartMarker, legacyEndMarker)
 	return strings.TrimSpace(content)
 }
 
+// stripMarkerBlock removes managed marker blocks line-by-line, defending against both
+// forged/embedded end markers inside a block and truncated blocks missing an end marker.
 func stripMarkerBlock(content string, start string, end string) string {
-	for {
-		startIdx := strings.Index(content, start)
-		if startIdx < 0 {
-			return content
-		}
-		endIdx := strings.Index(content[startIdx:], end)
-		if endIdx < 0 {
-			return content
-		}
-		endIdx = startIdx + endIdx + len(end)
-		before := strings.TrimRight(content[:startIdx], "\r\n\t ")
-		after := strings.TrimLeft(content[endIdx:], "\r\n\t ")
-		if before != "" && after != "" {
-			content = before + "\n\n" + after
-		} else {
-			content = before + after
-		}
-	}
-}
+	normalized := strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(normalized, "\n")
 
-func detectConflicts(content string) []Conflict {
-	mapping := map[string]map[string]bool{}
-	for _, raw := range strings.Split(content, "\n") {
-		line := strings.TrimSpace(strings.SplitN(raw, "#", 2)[0])
-		if line == "" {
+	var out []string
+	i := 0
+	for i < len(lines) {
+		if strings.TrimSpace(lines[i]) != start {
+			out = append(out, lines[i])
+			i++
 			continue
 		}
-		parts := strings.Fields(line)
-		if len(parts) < 2 || !looksLikeIP(parts[0]) {
-			continue
+
+		// Trim trailing blank lines immediately before the managed block.
+		for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
+			out = out[:len(out)-1]
 		}
-		ip := parts[0]
-		for _, host := range parts[1:] {
-			key := strings.ToLower(strings.TrimSpace(host))
-			if key == "" {
-				continue
+
+		// Locate matching end marker: if another end marker appears before any later
+		// start marker, extend through the later end marker so spoofed end comments
+		// inside the block cannot leak orphaned lines.
+		endIdx := -1
+		for j := i + 1; j < len(lines); j++ {
+			trimmed := strings.TrimSpace(lines[j])
+			if trimmed == start && endIdx >= 0 {
+				break
 			}
-			if mapping[key] == nil {
-				mapping[key] = map[string]bool{}
+			if trimmed == end {
+				endIdx = j
 			}
-			mapping[key][ip] = true
+		}
+
+		if endIdx < 0 {
+			// Missing end marker: strip through EOF so damaged blocks are never duplicated.
+			break
+		}
+
+		// Skip past the end marker and any blank lines immediately following it.
+		i = endIdx + 1
+		for i < len(lines) && strings.TrimSpace(lines[i]) == "" {
+			i++
+		}
+		if len(out) > 0 && i < len(lines) {
+			out = append(out, "")
 		}
 	}
-	conflicts := []Conflict{}
-	for host, ipsMap := range mapping {
-		if len(ipsMap) <= 1 {
-			continue
-		}
-		ips := []string{}
-		for ip := range ipsMap {
-			ips = append(ips, ip)
-		}
-		sort.Strings(ips)
-		conflicts = append(conflicts, Conflict{Host: host, IPs: ips})
-	}
-	sort.SliceStable(conflicts, func(i, j int) bool {
-		return conflicts[i].Host < conflicts[j].Host
-	})
-	return conflicts
+
+	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
 func simpleDiff(current string, final string, limit int) string {
@@ -778,13 +907,6 @@ func countedLines(lines []string) map[string]int {
 		counts[line]++
 	}
 	return counts
-}
-
-func looksLikeIP(value string) bool {
-	if regexp.MustCompile(`^\d{1,3}(?:\.\d{1,3}){3}$`).MatchString(value) {
-		return true
-	}
-	return strings.Contains(value, ":") && regexp.MustCompile(`^[0-9a-fA-F:]+$`).MatchString(value)
 }
 
 func normalizeProfiles(profiles []Profile) []Profile {
@@ -926,106 +1048,6 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func writeHostsContent(path string, content string) error {
-	if path == "" {
-		return fmt.Errorf("缺少 Hosts 路径")
-	}
-	if strings.EqualFold(os.Getenv("OS"), "Windows_NT") {
-		return writeHostsContentElevated(path, content)
-	}
-	return os.WriteFile(path, []byte(content), 0o644)
-}
-
-func writeHostsContentElevated(hostsPath string, content string) error {
-	tempFile, err := os.CreateTemp("", "fancun-hosts-*.txt")
-	if err != nil {
-		return err
-	}
-	tempPath := tempFile.Name()
-	if _, err := tempFile.WriteString(content); err != nil {
-		tempFile.Close()
-		_ = os.Remove(tempPath)
-		return err
-	}
-	if err := tempFile.Close(); err != nil {
-		_ = os.Remove(tempPath)
-		return err
-	}
-
-	resultFile, err := os.CreateTemp("", "fancun-hosts-*.res")
-	if err != nil {
-		_ = os.Remove(tempPath)
-		return err
-	}
-	resultPath := resultFile.Name()
-	_ = resultFile.Close()
-
-	scriptFile, err := os.CreateTemp("", "fancun-hosts-*.ps1")
-	if err != nil {
-		_ = os.Remove(tempPath)
-		_ = os.Remove(resultPath)
-		return err
-	}
-	scriptPath := scriptFile.Name()
-	script := "$ErrorActionPreference = 'Stop'\n" +
-		"try {\n" +
-		"  Copy-Item -LiteralPath '" + psEscape(tempPath) + "' -Destination '" + psEscape(hostsPath) + "' -Force\n" +
-		"  Set-Content -LiteralPath '" + psEscape(resultPath) + "' -Value 'SUCCESS' -Encoding UTF8\n" +
-		"  exit 0\n" +
-		"} catch {\n" +
-		"  Set-Content -LiteralPath '" + psEscape(resultPath) + "' -Value $_.Exception.Message -Encoding UTF8\n" +
-		"  exit 1\n" +
-		"}\n"
-	if _, err := scriptFile.WriteString(script); err != nil {
-		scriptFile.Close()
-		return err
-	}
-	_ = scriptFile.Close()
-	defer func() {
-		_ = os.Remove(tempPath)
-		_ = os.Remove(resultPath)
-		_ = os.Remove(scriptPath)
-	}()
-
-	if err := runasWaitFn("powershell.exe", elevatedPowershellArgs(scriptPath)); err != nil {
-		if raw, readErr := os.ReadFile(resultPath); readErr == nil {
-			result := strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff"))
-			if result != "" && !strings.Contains(result, "SUCCESS") {
-				return errors.New(result)
-			}
-		}
-		return err
-	}
-	raw, err := os.ReadFile(resultPath)
-	if err != nil {
-		return fmt.Errorf("无法获取写入结果，可能是用户拒绝了 UAC 请求")
-	}
-	result := strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff"))
-	if strings.Contains(result, "SUCCESS") {
-		return nil
-	}
-	if result == "" {
-		result = "未知执行错误"
-	}
-	return errors.New(result)
-}
-
-func elevatedPowershellArgs(scriptPath string) []string {
-	return []string{
-		"-NoProfile",
-		"-ExecutionPolicy",
-		"Bypass",
-		"-WindowStyle",
-		"Hidden",
-		"-File",
-		scriptPath,
-	}
-}
-
-func psEscape(path string) string {
-	return strings.ReplaceAll(path, "'", "''")
 }
 
 func findVirtualizedFile(path string, appData string, localAppData string) (string, bool, int64) {

@@ -1,6 +1,7 @@
 package ocr
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha1"
@@ -13,19 +14,24 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
 	"fancun/internal/capturehistory"
 	"fancun/internal/clipboardhistory"
+
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/webp"
 )
 
 const localOCRProvider = "rapidocr_onnxruntime"
-const defaultOCRTimeout = 60 * time.Second
+const defaultOCRTimeout = 120 * time.Second
 
 //go:embed rapidocr_bridge.py
 var bridgeFS embed.FS
@@ -95,12 +101,14 @@ type AIOCRPolicy struct {
 	Provider string
 	BaseURL  string
 	Model    string
+	APIKey   string
 }
 
 type AIOCRJob struct {
 	Provider    string
 	BaseURL     string
 	Model       string
+	APIKey      string
 	ImagePath   string
 	NeedRegions bool
 }
@@ -114,6 +122,38 @@ type AIResult struct {
 
 type AIClient interface {
 	RecognizeImageOCR(context.Context, AIOCRJob) (AIResult, error)
+}
+
+type warmBridgeProcess struct {
+	pythonPath  string
+	bridgePath  string
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	stdout      *bufio.Reader
+	stderr      *lockedBuffer
+	cleanupTree func()
+	idleTimer   *time.Timer
+	waitDone    chan error
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.buf.Len() > 64*1024 {
+		b.buf.Reset()
+	}
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 type Service struct {
@@ -131,17 +171,33 @@ type Service struct {
 	detectCacheKey   string
 	detectCacheAt    time.Time
 	detectCacheValue Status
+	warmMu           sync.Mutex
+	warm             *warmBridgeProcess
+	warmIdleTimeout  time.Duration
 }
+
+const defaultWarmIdleTimeout = 120 * time.Second
 
 func NewService(captures CaptureProvider, clipboard ClipboardProvider) *Service {
 	service := &Service{
-		captures:  captures,
-		clipboard: clipboard,
-		now:       time.Now,
-		timeout:   defaultOCRTimeout,
+		captures:        captures,
+		clipboard:       clipboard,
+		now:             time.Now,
+		timeout:         defaultOCRTimeout,
+		warmIdleTimeout: defaultWarmIdleTimeout,
 	}
 	service.runner = service.runLocalOCRBridge
 	return service
+}
+
+// Close shuts down any persistent warm RapidOCR worker process cleanly.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	s.warmMu.Lock()
+	defer s.warmMu.Unlock()
+	s.stopWarmWorkerLocked()
 }
 
 func RegisterAIClient(service *Service, client AIClient) {
@@ -433,6 +489,7 @@ func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy
 		Provider:    policy.Provider,
 		BaseURL:     policy.BaseURL,
 		Model:       policy.Model,
+		APIKey:      policy.APIKey,
 		ImagePath:   imagePath,
 		NeedRegions: needRegions,
 	})
@@ -466,7 +523,16 @@ func (s *Service) runConfiguredOCR(ctx context.Context, imagePath string, policy
 	} else if requireRegions && !linesHaveGeometry(lines) {
 		aiError = "大模型 OCR 未返回文字坐标"
 	}
-	output, status := runner(ctx, imagePath)
+	localCtx := ctx
+	var localCancel context.CancelFunc
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		// Always give local RapidOCR fallback a fresh 30s timeout budget when
+		// remote AI fails or times out so remaining deadline exhaustion never
+		// starves local OCR.
+		localCtx, localCancel = context.WithTimeout(context.Background(), 30*time.Second)
+		defer localCancel()
+	}
+	output, status := runner(localCtx, imagePath)
 	if !output.OK {
 		output.Error = firstNonEmpty(output.Error, status.LastError, "本地 OCR 不可用")
 		output.Error = fmt.Sprintf("大模型 OCR 失败: %s；已尝试本地 OCR: %s", aiError, output.Error)
@@ -534,6 +600,188 @@ func (s *Service) runLocalOCRBridge(ctx context.Context, imagePath string) (brid
 		return bridgeOutput{OK: false, Provider: status.Provider, Error: status.LastError}, status
 	}
 	status.BridgePath = bridgePath
+
+	if out, nextStatus, handled := s.runWarmOCRBridge(ctx, status, bridgePath, imagePath); handled {
+		return out, nextStatus
+	}
+	return s.runSingleShotOCRBridge(ctx, status, bridgePath, imagePath)
+}
+
+func (s *Service) stopWarmWorkerLocked() {
+	w := s.warm
+	if w == nil {
+		return
+	}
+	s.warm = nil
+	if w.idleTimer != nil {
+		w.idleTimer.Stop()
+		w.idleTimer = nil
+	}
+	if w.stdin != nil {
+		_ = w.stdin.Close()
+	}
+	if w.cmd != nil {
+		if w.cmd.Cancel != nil {
+			_ = w.cmd.Cancel()
+		} else if w.cmd.Process != nil {
+			_ = w.cmd.Process.Kill()
+		}
+	}
+	if w.cleanupTree != nil {
+		w.cleanupTree()
+	}
+	if w.waitDone != nil {
+		select {
+		case <-w.waitDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func (s *Service) startWarmWorkerLocked(pythonPath, bridgePath string) (*warmBridgeProcess, error) {
+	idleSec := int(s.warmIdleTimeout / time.Second)
+	if idleSec <= 0 {
+		idleSec = int(defaultWarmIdleTimeout / time.Second)
+	}
+	cmd := exec.Command(pythonPath, bridgePath, "--serve", "--idle-timeout", fmt.Sprintf("%d", idleSec))
+	cmd.Env = ocrCommandEnv(os.Environ())
+	configureOCRCommand(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	stderrBuf := &lockedBuffer{}
+	cmd.Stderr = stderrBuf
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	cleanupTree := attachOCRProcessTree(cmd)
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+	w := &warmBridgeProcess{
+		pythonPath:  pythonPath,
+		bridgePath:  bridgePath,
+		cmd:         cmd,
+		stdin:       stdin,
+		stdout:      bufio.NewReaderSize(stdoutPipe, 64*1024),
+		stderr:      stderrBuf,
+		cleanupTree: cleanupTree,
+		waitDone:    waitDone,
+	}
+	s.warm = w
+	return w, nil
+}
+
+func (s *Service) resetWarmIdleTimerLocked(w *warmBridgeProcess) {
+	if w == nil {
+		return
+	}
+	if w.idleTimer != nil {
+		w.idleTimer.Stop()
+	}
+	idle := s.warmIdleTimeout
+	if idle <= 0 {
+		idle = defaultWarmIdleTimeout
+	}
+	w.idleTimer = time.AfterFunc(idle, func() {
+		s.warmMu.Lock()
+		defer s.warmMu.Unlock()
+		if s.warm == w {
+			s.stopWarmWorkerLocked()
+		}
+	})
+}
+
+func (s *Service) runWarmOCRBridge(ctx context.Context, status Status, bridgePath, imagePath string) (bridgeOutput, Status, bool) {
+	s.warmMu.Lock()
+	defer s.warmMu.Unlock()
+
+	if s.warm != nil {
+		select {
+		case <-s.warm.waitDone:
+			s.stopWarmWorkerLocked()
+		default:
+		}
+		if s.warm != nil && (s.warm.pythonPath != status.PythonPath || s.warm.bridgePath != bridgePath) {
+			s.stopWarmWorkerLocked()
+		}
+	}
+
+	w := s.warm
+	if w == nil {
+		var err error
+		w, err = s.startWarmWorkerLocked(status.PythonPath, bridgePath)
+		if err != nil {
+			return bridgeOutput{}, status, false
+		}
+	}
+	if w.idleTimer != nil {
+		w.idleTimer.Stop()
+	}
+
+	reqBytes, err := json.Marshal(struct {
+		ImagePath string `json:"imagePath"`
+	}{ImagePath: imagePath})
+	if err != nil {
+		return bridgeOutput{}, status, false
+	}
+	reqBytes = append(reqBytes, '\n')
+	if _, err := w.stdin.Write(reqBytes); err != nil {
+		s.stopWarmWorkerLocked()
+		return bridgeOutput{}, status, false
+	}
+
+	type readResult struct {
+		line []byte
+		err  error
+	}
+	lineCh := make(chan readResult, 1)
+	go func() {
+		line, readErr := w.stdout.ReadBytes('\n')
+		lineCh <- readResult{line: line, err: readErr}
+	}()
+
+	select {
+	case <-ctx.Done():
+		s.stopWarmWorkerLocked()
+		if errors.Is(ctx.Err(), context.Canceled) {
+			status.LastError = "OCR 已取消"
+		} else {
+			status.LastError = "OCR 执行超时"
+		}
+		return bridgeOutput{OK: false, Provider: status.Provider, Error: status.LastError}, status, true
+
+	case res := <-lineCh:
+		if res.err != nil {
+			s.stopWarmWorkerLocked()
+			return bridgeOutput{}, status, false
+		}
+		raw := bytes.TrimSpace(res.line)
+		var output bridgeOutput
+		if err := json.Unmarshal(raw, &output); err != nil {
+			s.stopWarmWorkerLocked()
+			return bridgeOutput{}, status, false
+		}
+		if output.Provider == "" {
+			output.Provider = status.Provider
+		}
+		if !output.OK && output.Error != "" {
+			status.LastError = output.Error
+		}
+		s.resetWarmIdleTimerLocked(w)
+		return output, status, true
+	}
+}
+
+func (s *Service) runSingleShotOCRBridge(ctx context.Context, status Status, bridgePath, imagePath string) (bridgeOutput, Status) {
 	cmd := exec.CommandContext(ctx, status.PythonPath, bridgePath, imagePath)
 	cmd.Env = ocrCommandEnv(os.Environ())
 	configureOCRCommand(cmd)
@@ -546,7 +794,7 @@ func (s *Service) runLocalOCRBridge(ctx context.Context, imagePath string) (brid
 	}
 	cleanupTree := attachOCRProcessTree(cmd)
 	defer cleanupTree()
-	err = cmd.Wait()
+	err := cmd.Wait()
 	if err != nil {
 		if ctx.Err() != nil {
 			if errors.Is(ctx.Err(), context.Canceled) {
@@ -587,6 +835,7 @@ func normalizeAIOCRPolicy(policy AIOCRPolicy) AIOCRPolicy {
 	}
 	policy.BaseURL = strings.TrimSpace(policy.BaseURL)
 	policy.Model = strings.TrimSpace(policy.Model)
+	policy.APIKey = strings.TrimSpace(policy.APIKey)
 	return policy
 }
 
@@ -634,10 +883,16 @@ func detectStatusUncached() Status {
 		status.Available = true
 		return status
 	}
-	if pyPath, err := exec.LookPath("python"); err == nil && pyPath != "" {
-		status.PythonPath = pyPath
-		status.Available = true
-		return status
+	lookups := []string{"python3", "python"}
+	if runtime.GOOS == "windows" {
+		lookups = []string{"python", "python3"}
+	}
+	for _, bin := range lookups {
+		if pyPath, err := exec.LookPath(bin); err == nil && pyPath != "" {
+			status.PythonPath = pyPath
+			status.Available = true
+			return status
+		}
 	}
 	status.LastError = "未找到 Fancun OCR Python。请配置 FANCUN_OCR_PYTHON，或安装 Fancun 专用 OCR runtime 到 %LOCALAPPDATA%\\Fancun\\ocr-python。"
 	return status
@@ -735,6 +990,12 @@ func findFancunOCRPython() string {
 	if appdata := strings.TrimSpace(os.Getenv("APPDATA")); appdata != "" {
 		candidates = append(candidates, pythonCandidatesIn(filepath.Join(appdata, "Fancun", "ocr-python"))...)
 	}
+	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+		candidates = append(candidates, pythonCandidatesIn(filepath.Join(cacheDir, "Fancun", "ocr-python"))...)
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
+		candidates = append(candidates, pythonCandidatesIn(filepath.Join(cfgDir, "Fancun", "ocr-python"))...)
+	}
 	for _, candidate := range candidates {
 		if fileExists(candidate) {
 			return candidate
@@ -751,7 +1012,9 @@ func pythonCandidatesIn(root string) []string {
 	return []string{
 		filepath.Join(root, "python.exe"),
 		filepath.Join(root, "Scripts", "python.exe"),
+		filepath.Join(root, "bin", "python3"),
 		filepath.Join(root, "bin", "python"),
+		filepath.Join(root, "python3"),
 	}
 }
 

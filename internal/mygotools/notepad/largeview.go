@@ -6,151 +6,193 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"fancun/internal/mygoui"
+	"fancun/internal/mygoui/lucide"
 	"fancun/internal/notepad"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-type largeViewState struct {
-	tabID         string
-	list          ui.ListState
-	selectedLine  int
-	editingLine   int // -1 when not editing inline
-	editDraft     string
-	focusEditNext bool
+var (
+	lineIndexPoolMu sync.Mutex
+	lineIndexPool   []int32
+)
 
-	// Async mmap search state
-	searchQuery  string
-	searchCase   bool
-	searching    bool
-	searchCapped bool
-	searchCancel context.CancelFunc
-	matches      []notepad.LargeSearchMatch
-	activeMatch  int
-
-	// Jump to line (Ctrl+G)
-	gotoOpen      bool
-	gotoInput     string
-	focusGotoNext bool
+// lineIndices returns a read-only slice [0, 1, ..., n-1] backed by a monotonic pool
+// so virtualized ui.List renders millions of lines with zero per-frame slice allocations.
+func lineIndices(n int) []int32 {
+	if n <= 0 {
+		return nil
+	}
+	lineIndexPoolMu.Lock()
+	if len(lineIndexPool) < n {
+		old := len(lineIndexPool)
+		next := make([]int32, n)
+		copy(next, lineIndexPool)
+		for i := old; i < n; i++ {
+			next[i] = int32(i)
+		}
+		lineIndexPool = next
+	}
+	out := lineIndexPool[:n]
+	lineIndexPoolMu.Unlock()
+	return out
 }
 
-func newLargeViewState() largeViewState {
-	// Leave list.Selected nil so ui.List().Selectable() handles native character/multi-line drag selection.
-	return largeViewState{
-		editingLine: -1,
-	}
-}
-
-func (s *largeViewState) resetForTab(tabID string, scrollLine int) {
-	if s.searchCancel != nil {
-		s.searchCancel()
-		s.searchCancel = nil
-	}
-	s.tabID = tabID
-	s.selectedLine = scrollLine
-	if s.selectedLine < 0 {
-		s.selectedLine = 0
-	}
-	s.editingLine = -1
-	s.editDraft = ""
-	s.searching = false
-	s.searchQuery = ""
-	s.matches = nil
-	s.activeMatch = 0
-	s.searchCapped = false
-	s.list = ui.ListState{}
-	if scrollLine > 0 {
-		s.list.ScrollTo(scrollLine, ui.Start)
-	}
-}
-
-func (c *controller) ensureLargeState(tab notepad.Tab) *notepad.LargeDoc {
+func (c *controller) syncLargeDocSignalsUI(tab notepad.Tab) *notepad.LargeDoc {
 	if !tab.Large || c.deps.Notepad == nil {
 		return nil
 	}
-	if c.large.tabID != tab.ID {
-		c.large.resetForTab(tab.ID, tab.ScrollLine)
+	doc := c.deps.Notepad.LargeDoc(tab.ID)
+	prevTabID := c.largeTabIDSig.Peek()
+	if prevTabID != tab.ID {
+		c.cancelLargeSearch()
+		c.largeTabIDSig.Set(tab.ID)
+		sel := int32(max(0, tab.ScrollLine))
+		c.largeSelLineSig.Set(sel)
+		c.largeEditingLineSig.Set(-1)
+		c.largeEditDraftSig.Set("")
+		c.largeSearchQueryLast = ""
+		c.largeMatchesMu.Lock()
+		c.largeMatches = nil
+		c.largeActiveMatch = 0
+		c.largeSearchCapped = false
+		c.largeMatchesMu.Unlock()
+		c.largeSearchingSig.Set(false)
+		c.largeSearchSummarySig.Set("0 / 0")
+		c.largeSearchVerSig.Set(c.largeSearchVerSig.Peek() + 1)
 	}
-	return c.deps.Notepad.LargeDoc(tab.ID)
+	if doc != nil {
+		c.largeLineCountSig.Set(doc.LineCount())
+		c.largeIndexDoneSig.Set(doc.IndexingDone())
+	} else {
+		c.largeLineCountSig.Set(1)
+		c.largeIndexDoneSig.Set(true)
+	}
+	return doc
+}
+
+func (c *controller) cancelLargeSearch() {
+	c.largeMatchesMu.Lock()
+	cancel := c.largeSearchCancel
+	c.largeSearchCancel = nil
+	c.largeMatchesMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (c *controller) triggerLargeSearch(doc *notepad.LargeDoc, query string, caseSensitive bool) {
 	if doc == nil {
 		return
 	}
-	c.mu.Lock()
-	if c.large.searchQuery == query && c.large.searchCase == caseSensitive {
-		c.mu.Unlock()
+	c.largeMatchesMu.Lock()
+	if c.largeSearchQueryLast == query && c.largeSearchCaseLast == caseSensitive {
+		c.largeMatchesMu.Unlock()
 		return
 	}
-	if c.large.searchCancel != nil {
-		c.large.searchCancel()
-		c.large.searchCancel = nil
+	if c.largeSearchCancel != nil {
+		c.largeSearchCancel()
+		c.largeSearchCancel = nil
 	}
-	c.large.searchQuery = query
-	c.large.searchCase = caseSensitive
-	c.large.matches = nil
-	c.large.activeMatch = 0
-	c.large.searchCapped = false
+	c.largeSearchQueryLast = query
+	c.largeSearchCaseLast = caseSensitive
+	c.largeMatches = nil
+	c.largeActiveMatch = 0
+	c.largeSearchCapped = false
 	if query == "" {
-		c.large.searching = false
-		c.mu.Unlock()
+		c.largeMatchesMu.Unlock()
+		c.largeSearchingSig.Set(false)
+		c.largeSearchSummarySig.Set("0 / 0")
+		c.largeSearchVerSig.Set(c.largeSearchVerSig.Peek() + 1)
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c.large.searchCancel = cancel
-	c.large.searching = true
-	tabID := c.large.tabID
-	win := c.win
-	c.mu.Unlock()
+	c.largeSearchCancel = cancel
+	tabID := c.largeTabIDSig.Peek()
+	c.largeMatchesMu.Unlock()
+
+	c.largeSearchingSig.Set(true)
+	c.largeSearchSummarySig.Set("搜索中…")
 
 	go func() {
 		matches, capped := doc.Search(ctx, query, caseSensitive)
 		if ctx.Err() != nil {
 			return
 		}
-		c.mu.Lock()
-		if c.large.tabID == tabID && c.large.searchQuery == query && c.large.searchCase == caseSensitive {
-			c.large.matches = matches
-			c.large.searchCapped = capped
-			c.large.searching = false
-			c.large.activeMatch = 0
-			if len(matches) > 0 {
-				c.large.selectedLine = matches[0].Line
-				c.large.list.ScrollTo(matches[0].Line, ui.Center)
+		c.postUI(func() {
+			if c.largeTabIDSig.Peek() != tabID {
+				return
 			}
-		}
-		w := c.win
-		if w == nil {
-			w = win
-		}
-		c.mu.Unlock()
-		mygoui.Invalidate(w)
+			c.largeMatchesMu.Lock()
+			if c.largeSearchQueryLast != query || c.largeSearchCaseLast != caseSensitive {
+				c.largeMatchesMu.Unlock()
+				return
+			}
+			c.largeMatches = matches
+			c.largeSearchCapped = capped
+			c.largeActiveMatch = 0
+			c.largeMatchesMu.Unlock()
+
+			c.largeSearchingSig.Set(false)
+			c.updateLargeSearchSummaryUI()
+			c.largeSearchVerSig.Set(c.largeSearchVerSig.Peek() + 1)
+			if len(matches) > 0 {
+				target := matches[0].Line
+				c.largeSelLineSig.Set(int32(target))
+				if c.largeListEl != nil {
+					c.largeListEl.ScrollTo(target, s.Center)
+				}
+			}
+		})
 	}()
 }
 
-func (c *controller) jumpLargeFindMatch(delta int) {
-	c.mu.Lock()
-	n := len(c.large.matches)
+func (c *controller) updateLargeSearchSummaryUI() {
+	c.largeMatchesMu.Lock()
+	n := len(c.largeMatches)
+	idx := c.largeActiveMatch
+	capped := c.largeSearchCapped
+	c.largeMatchesMu.Unlock()
+
 	if n == 0 {
-		c.mu.Unlock()
+		c.largeSearchSummarySig.Set("0 / 0")
 		return
 	}
-	next := (c.large.activeMatch + delta) % n
+	if idx < 0 || idx >= n {
+		idx = 0
+	}
+	if capped {
+		c.largeSearchSummarySig.Set(fmt.Sprintf("%d / %d+", idx+1, n))
+	} else {
+		c.largeSearchSummarySig.Set(fmt.Sprintf("%d / %d", idx+1, n))
+	}
+}
+
+func (c *controller) jumpLargeFindMatch(delta int) {
+	c.largeMatchesMu.Lock()
+	n := len(c.largeMatches)
+	if n == 0 {
+		c.largeMatchesMu.Unlock()
+		return
+	}
+	next := (c.largeActiveMatch + delta) % n
 	if next < 0 {
 		next += n
 	}
-	c.large.activeMatch = next
-	targetLine := c.large.matches[next].Line
-	c.large.selectedLine = targetLine
-	c.large.list.ScrollTo(targetLine, ui.Center)
-	c.mu.Unlock()
+	c.largeActiveMatch = next
+	targetLine := c.largeMatches[next].Line
+	c.largeMatchesMu.Unlock()
+
+	c.largeSelLineSig.Set(int32(targetLine))
+	c.updateLargeSearchSummaryUI()
+	c.largeSearchVerSig.Set(c.largeSearchVerSig.Peek() + 1)
+	if c.largeListEl != nil {
+		c.largeListEl.ScrollTo(targetLine, s.Center)
+	}
 }
 
 func (c *controller) jumpLargeToLine(doc *notepad.LargeDoc, raw string) {
@@ -167,9 +209,14 @@ func (c *controller) jumpLargeToLine(doc *notepad.LargeDoc, raw string) {
 	if target >= total {
 		target = total - 1
 	}
-	c.large.selectedLine = target
-	c.large.list.ScrollTo(target, ui.Center)
-	c.large.gotoOpen = false
+	c.largeSelLineSig.Set(int32(target))
+	c.largeGotoOpenSig.Set(false)
+	if c.largeListEl != nil {
+		c.largeListEl.ScrollTo(target, s.Center)
+	}
+	if c.deps.Notepad != nil {
+		c.deps.Notepad.UpdateScrollLine(c.activeTabIDSig.Peek(), target)
+	}
 }
 
 func (c *controller) beginEditLargeLine(doc *notepad.LargeDoc, lineIdx int) {
@@ -177,341 +224,486 @@ func (c *controller) beginEditLargeLine(doc *notepad.LargeDoc, lineIdx int) {
 		return
 	}
 	text, _ := doc.LineText(lineIdx, false)
-	c.large.editingLine = lineIdx
-	c.large.editDraft = text
-	c.large.focusEditNext = true
+	c.largeEditingLineSig.Set(lineIdx)
+	c.largeEditDraftSig.Set(text)
 }
 
 func (c *controller) commitEditLargeLine(tabID string) {
-	if c.large.editingLine < 0 || c.deps.Notepad == nil {
+	lineIdx := c.largeEditingLineSig.Peek()
+	if lineIdx < 0 || c.deps.Notepad == nil {
 		return
 	}
-	lineIdx := c.large.editingLine
-	if updated, ok := c.deps.Notepad.UpdateLargeLine(tabID, lineIdx, c.large.editDraft); ok {
-		c.replaceCachedTab(updated)
-		c.toasts.Info(c.currentWindow(), fmt.Sprintf("已修改第 %d 行（按 Ctrl+S 流式保存）", lineIdx+1))
+	draft := c.largeEditDraftSig.Peek()
+	if updated, ok := c.deps.Notepad.UpdateLargeLine(tabID, lineIdx, draft); ok {
+		c.replaceTabInCacheUI(updated)
+		c.largeEditVerSig.Set(c.largeEditVerSig.Peek() + 1)
+		c.updateWindowTitleAndEdited()
+		c.toasts.Info(c.currentWindow(), fmt.Sprintf("已修改第 %d 行（按保存流式写回磁盘）", lineIdx+1))
 	}
-	c.large.editingLine = -1
-	c.large.editDraft = ""
+	c.largeEditingLineSig.Set(-1)
+	c.largeEditDraftSig.Set("")
 }
 
-func (c *controller) renderLargeGotoBar(ctx *ui.Context, pal *notepadPalette, doc *notepad.LargeDoc) {
-	total := 1
-	if doc != nil {
-		total = doc.LineCount()
-	}
-	ui.Row(ctx).
-		Height(38).
-		Padding(0, 12).
-		Gap(8).
-		AlignItems(ui.Center).
-		Background(pal.chromeBg).
-		Shrink(0).
-		Children(func() {
-			ui.Text(ctx, "跳转到行：").FontSize(12).TextColor(pal.textMuted).SingleLine()
-			inp := field.Input(ctx, &c.large.gotoInput, field.InputProps{
-				Placeholder: fmt.Sprintf("1 - %d", total),
-				Size:        theme.Small,
-			}).Width(160)
-			if c.large.focusGotoNext {
-				inp.Focus()
-				c.large.focusGotoNext = false
-			}
-			if inp.Submitted() {
-				c.jumpLargeToLine(doc, c.large.gotoInput)
-			}
-			if action.Button(ctx, "跳转", action.ButtonProps{
-				Size:    theme.Small,
-				Variant: action.Primary,
-			}).Clicked() {
-				c.jumpLargeToLine(doc, c.large.gotoInput)
-			}
-			if toolBtn(ctx, pal, nil, "顶部", false).Clicked() {
-				c.jumpLargeToLine(doc, "1")
-			}
-			if toolBtn(ctx, pal, nil, "底部", false).Clicked() {
-				c.jumpLargeToLine(doc, strconv.Itoa(total))
-			}
-			ui.Box(ctx).Grow(1)
-			if toolBtn(ctx, pal, lucide.X(), "", false).Clicked() {
-				c.large.gotoOpen = false
-			}
-		})
-}
-
-func (c *controller) renderLargePane(ctx *ui.Context, pal *notepadPalette, tab notepad.Tab, doc *notepad.LargeDoc) {
-	if doc == nil {
-		ui.Column(ctx).Grow(1).Padding(24).Gap(8).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-			ui.Text(ctx, "无法打开大文件视图").FontSize(14).FontWeight(600).TextColor(pal.dirtyDot)
-			ui.Text(ctx, tab.FilePath).FontSize(12).TextColor(pal.textMuted)
-		})
-		return
-	}
-
-	lineCount := doc.LineCount()
-	if c.large.selectedLine >= lineCount {
-		c.large.selectedLine = lineCount - 1
-	}
-	if c.large.selectedLine < 0 {
-		c.large.selectedLine = 0
-	}
-
-	gutterWidth := float32(58)
-	switch {
-	case lineCount >= 10000000:
-		gutterWidth = 86
-	case lineCount >= 1000000:
-		gutterWidth = 78
-	case lineCount >= 100000:
-		gutterWidth = 70
-	case lineCount >= 10000:
-		gutterWidth = 64
-	}
-
-	c.mu.Lock()
-	matches := c.large.matches
-	activeMatchIdx := c.large.activeMatch
-	c.mu.Unlock()
-
-	ui.Column(ctx).Grow(1).MinHeight(0).MinWidth(0).AlignSelf(ui.Stretch).Background(pal.editorBg).Children(func() {
-		// Inline editor strip when editing a selected line of a large file
-		if c.large.editingLine >= 0 {
-			ui.Row(ctx).Padding(6, 12).Gap(8).AlignItems(ui.Center).Background(pal.chromeBg).Shrink(0).Children(func() {
-				ui.Text(ctx, fmt.Sprintf("编辑第 %d 行", c.large.editingLine+1)).FontSize(12).FontWeight(600).TextColor(pal.synLink).SingleLine()
-				inp := field.Input(ctx, &c.large.editDraft, field.InputProps{
-					Size: theme.Small,
-				}).Grow(1)
-				if c.large.focusEditNext {
-					inp.Focus()
-					c.large.focusEditNext = false
-				}
-				if inp.Submitted() {
-					c.commitEditLargeLine(tab.ID)
-				}
-				if action.Button(ctx, "应用", action.ButtonProps{
-					Size:    theme.Small,
-					Variant: action.Primary,
-				}).Clicked() {
-					c.commitEditLargeLine(tab.ID)
-				}
-				if action.Button(ctx, "取消", action.ButtonProps{
-					Size:    theme.Small,
-					Variant: action.Default,
-				}).Clicked() {
-					c.large.editingLine = -1
-					c.large.editDraft = ""
-				}
-			})
-			notepadDividerH(ctx, pal)
+func (c *controller) renderLargeFindBar() {
+	ui.Watch(func() string {
+		q := c.largeFindQuerySig.Get()
+		cs := c.largeFindCaseSig.Get()
+		if cs {
+			return "1:" + q
 		}
+		return "0:" + q
+	}, func(_, _ string) {
+		tab, ok := c.activeTabCopy()
+		if !ok || !tab.Large {
+			return
+		}
+		doc := c.deps.Notepad.LargeDoc(tab.ID)
+		c.triggerLargeSearch(doc, c.largeFindQuerySig.Peek(), c.largeFindCaseSig.Peek())
+	})
 
-		fontSize := c.currentFontSize()
-		rowHeight := max(float32(20), fontSize*1.65)
+	ui.Row().Style(
+		s.Height(38),
+		s.Padding(0, 12),
+		s.Gap(8),
+		s.Align(s.Center),
+		s.Background(npChromeBg),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.TextInput(c.largeFindQuerySig).
+			Placeholder("大文件极速查找… (Enter 下一个)").
+			OnSubmit(func() { c.jumpLargeFindMatch(1) }).
+			Style(s.Width(260), s.Height(26), s.FontSize(12))
 
-		// Virtualized selectable row list: renders ONLY ~35 visible rows out of millions of lines
-		// and supports native drag-select across single or multiple lines + Ctrl+C (excluding gutter line numbers).
-		ui.List(ctx, &c.large.list, lineCount, func(rowIdx int) {
-			lineText, _ := doc.LineText(rowIdx, true)
-			isSel := rowIdx == c.large.selectedLine
+		ui.Text(c.largeSearchSummarySig).Style(
+			s.Font(mygoui.MonoFont),
+			s.FontSize(12),
+			s.TextColor(npTextMuted),
+			s.Width(86),
+			s.NoWrap(true),
+		)
 
-			row := ui.Row(ctx).
-				Height(rowHeight).
-				AlignItems(ui.Center).
-				AlignSelf(ui.Stretch).
-				Background(pal.editorBg)
-			if isSel {
-				row.Background(pal.chromeBg)
+		mygoui.Button("上一个", mygoui.ButtonProps{
+			Size:    mygoui.SizeSmall,
+			Variant: mygoui.BtnDefault,
+			OnClick: func() { c.jumpLargeFindMatch(-1) },
+		})
+		mygoui.Button("下一个", mygoui.ButtonProps{
+			Size:    mygoui.SizeSmall,
+			Variant: mygoui.BtnDefault,
+			OnClick: func() { c.jumpLargeFindMatch(1) },
+		})
+
+		npToolBtnDynamic(nil, "Aa", c.largeFindCaseSig.Get, func() {
+			c.largeFindCaseSig.Set(!c.largeFindCaseSig.Peek())
+		})
+
+		ui.Box().Style(s.Grow(1))
+
+		npToolBtn(lucide.X(), "", false, func() {
+			c.largeFindOpenSig.Set(false)
+		})
+	})
+}
+
+func (c *controller) renderLargeGotoBar() {
+	ui.Row().Style(
+		s.Height(38),
+		s.Padding(0, 12),
+		s.Gap(8),
+		s.Align(s.Center),
+		s.Background(npChromeBg),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Text("跳转到行：").Style(s.FontSize(12), s.TextColor(npTextMuted), s.NoWrap(true))
+		ui.TextInput(c.largeGotoInputSig).
+			Placeholder(func() string {
+				return fmt.Sprintf("1 - %d", max(1, c.largeLineCountSig.Get()))
+			}).
+			OnSubmit(func() {
+				if tab, ok := c.activeTabCopy(); ok && tab.Large {
+					c.jumpLargeToLine(c.deps.Notepad.LargeDoc(tab.ID), c.largeGotoInputSig.Peek())
+				}
+			}).
+			Style(s.Width(160), s.Height(26), s.FontSize(12))
+
+		mygoui.Button("跳转", mygoui.ButtonProps{
+			Size:    mygoui.SizeSmall,
+			Variant: mygoui.BtnPrimary,
+			OnClick: func() {
+				if tab, ok := c.activeTabCopy(); ok && tab.Large {
+					c.jumpLargeToLine(c.deps.Notepad.LargeDoc(tab.ID), c.largeGotoInputSig.Peek())
+				}
+			},
+		})
+		npToolBtn(nil, "顶部", false, func() {
+			if tab, ok := c.activeTabCopy(); ok && tab.Large {
+				c.jumpLargeToLine(c.deps.Notepad.LargeDoc(tab.ID), "1")
 			}
-
-			urls := notepad.FindURLRanges(lineText)
-			row.Children(func() {
-				// Unselectable line-number gutter cell: click selects line, double-click edits inline.
-				numCol := pal.lineNum
-				numWeight := 400
-				if isSel {
-					numCol = pal.lineNumCur
-					numWeight = 600
+		})
+		npToolBtn(nil, "底部", false, func() {
+			if tab, ok := c.activeTabCopy(); ok && tab.Large {
+				doc := c.deps.Notepad.LargeDoc(tab.ID)
+				if doc != nil {
+					c.jumpLargeToLine(doc, strconv.Itoa(doc.LineCount()))
 				}
-				gutterCell := ui.Row(ctx).
-					Width(gutterWidth).
-					FillHeight().
-					Padding(0, 10, 0, 6).
-					AlignItems(ui.Center).
-					Justify(ui.End).
-					Background(pal.gutterBg).
-					Unselectable().
-					Shrink(0).
-					Cursor(ui.CursorPointer)
-				gutterCell.Children(func() {
-					ui.Text(ctx, strconv.Itoa(rowIdx+1)).
-						Font(mygoui.MonoFont).
-						FontSize(max(10, fontSize-1)).
-						FontWeight(numWeight).
-						TextColor(numCol).
-						SingleLine()
+			}
+		})
+		ui.Box().Style(s.Grow(1))
+		npToolBtn(lucide.X(), "", false, func() {
+			c.largeGotoOpenSig.Set(false)
+		})
+	})
+}
+
+func (c *controller) renderLargePane(tab notepad.Tab) {
+	var doc *notepad.LargeDoc
+	if c.deps.Notepad != nil {
+		doc = c.deps.Notepad.LargeDoc(tab.ID)
+	}
+	if doc == nil {
+		ui.Column().Style(
+			s.Grow(1),
+			s.Padding(24),
+			s.Gap(8),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Background(npEditorBg),
+		).Children(func() {
+			ui.Text("无法打开大文件视图").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(npDirtyDot))
+			ui.Text(tab.FilePath).Style(s.FontSize(12), s.TextColor(npTextMuted))
+		})
+		return
+	}
+
+	tabID := tab.ID
+	lang := tab.Language
+	c.largeListEl = nil
+
+	ui.Column().Style(
+		s.Grow(1),
+		s.MinHeight(0),
+		s.MinWidth(0),
+		s.AlignSelf(s.Stretch),
+		s.Background(npEditorBg),
+	).Children(func() {
+		// Inline editor strip when editing a single line of a large file
+		ui.Show(func() bool { return c.largeEditingLineSig.Get() >= 0 }, func() {
+			ui.Row().Style(
+				s.Padding(6, 12),
+				s.Gap(8),
+				s.Align(s.Center),
+				s.Background(npChromeBg),
+				s.NoShrink(true),
+			).Children(func() {
+				ui.Text(func() string {
+					return fmt.Sprintf("编辑第 %d 行", c.largeEditingLineSig.Get()+1)
+				}).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(npLink), s.NoWrap(true))
+
+				ui.TextInput(c.largeEditDraftSig).
+					OnSubmit(func() { c.commitEditLargeLine(tabID) }).
+					Style(s.Grow(1), s.MinWidth(0), s.Height(26), s.Font(mygoui.MonoFont), s.FontSize(12))
+
+				mygoui.Button("应用", mygoui.ButtonProps{
+					Size:    mygoui.SizeSmall,
+					Variant: mygoui.BtnPrimary,
+					OnClick: func() { c.commitEditLargeLine(tabID) },
 				})
-				if gutterCell.Clicked() {
-					c.large.selectedLine = rowIdx
-				}
-				if gutterCell.DoubleClicked() {
-					c.large.selectedLine = rowIdx
-					c.beginEditLargeLine(doc, rowIdx)
-				}
-
-				notepadDividerVFull(ctx, pal)
-
-				// Single selectable paragraph per row so multi-line drag-select & Ctrl+C copies clean lines
-				// without inserting spurious newlines or copying gutter line numbers.
-				spans := buildLargeLineSpans(pal, lineText, tab.Language, urls, matches, activeMatchIdx, rowIdx)
-				textBox := ui.Row(ctx).
-					Grow(1).
-					MinWidth(0).
-					FillHeight().
-					Padding(0, 12).
-					AlignItems(ui.Center).
-					Clip()
-				var hoveredURL string
-				var textEl ui.Element
-				textBox.Children(func() {
-					if len(spans) == 0 {
-						textEl = ui.Text(ctx, " ").Font(mygoui.MonoFont).FontSize(fontSize).SingleLine()
-					} else if len(spans) == 1 && spans[0].Color == pal.text && spans[0].Weight == 0 && !spans[0].Underline {
-						textEl = ui.Text(ctx, spans[0].Text).Font(mygoui.MonoFont).FontSize(fontSize).TextColor(pal.text).SingleLine()
-					} else {
-						textEl = ui.RichText(ctx, spans...).Font(mygoui.MonoFont).FontSize(fontSize).SingleLine()
-					}
-					if len(urls) > 0 {
-						if px, _, over := textEl.PointerPosition(); over {
-							hoveredURL = hitTestLargeLineURL(ctx, lineText, urls, px, fontSize)
-							if hoveredURL != "" {
-								textEl.Cursor(ui.CursorPointer)
-							}
-						}
-					}
-				})
-				// Observe pointer events without setting flagClickable so native Selectable() drag-select works cleanly.
-				rowCopy := rowIdx
-				urlCopy := hoveredURL
-				textBox.ObserveInput(func(ev ui.InputEvent) {
-					if ev.Kind == ui.InputPointerDown {
-						c.large.selectedLine = rowCopy
-						if ev.Clicks >= 2 && urlCopy != "" {
-							c.openExternalURL(urlCopy)
-						}
-					}
+				mygoui.Button("取消", mygoui.ButtonProps{
+					Size:    mygoui.SizeSmall,
+					Variant: mygoui.BtnDefault,
+					OnClick: func() {
+						c.largeEditingLineSig.Set(-1)
+						c.largeEditDraftSig.Set("")
+					},
 				})
 			})
-		}).Selectable().Grow(1).MinHeight(0).MinWidth(0).AlignSelf(ui.Stretch)
+			npDividerH()
+		})
 
-		// Persist visible top line lazily for session restore
-		if first, _ := c.large.list.Visible(); first >= 0 && first != tab.ScrollLine && c.deps.Notepad != nil {
-			c.deps.Notepad.UpdateScrollLine(tab.ID, first)
+		itemsMemo := ui.NewMemoFunc(func() []int32 {
+			return lineIndices(max(1, c.largeLineCountSig.Get()))
+		}, nil)
+
+		gutterWidthMemo := ui.NewMemo(func() float32 {
+			n := c.largeLineCountSig.Get()
+			switch {
+			case n >= 10000000:
+				return 86
+			case n >= 1000000:
+				return 78
+			case n >= 100000:
+				return 70
+			case n >= 10000:
+				return 64
+			default:
+				return 58
+			}
+		})
+
+		fontSize := c.fontSizeSig.Peek()
+		rowHeight := max(float32(22), fontSize*1.65)
+		ctx := ui.Current()
+
+		listEl := ui.List(
+			itemsMemo,
+			func(idx int32) int32 { return idx },
+			func(rowIdx32 int32, r ui.ListRow) {
+				rowIdx := int(rowIdx32)
+				spansMemo := ui.NewMemoFunc(func() []ui.Span {
+					_ = c.largeEditVerSig.Get()
+					_ = c.largeSearchVerSig.Get()
+					tk := mygoui.TokensFrom(ctx.Theme())
+					lineText, _ := doc.LineText(rowIdx, true)
+					urls := notepad.FindURLRanges(lineText)
+
+					c.largeMatchesMu.Lock()
+					matches := c.largeMatches
+					activeIdx := c.largeActiveMatch
+					c.largeMatchesMu.Unlock()
+
+					return buildLargeLineSpans(tk, lineText, lang, urls, matches, activeIdx, rowIdx)
+				}, nil)
+
+				ui.Row().Style(
+					s.Height(rowHeight),
+					s.Align(s.Center),
+					s.AlignSelf(s.Stretch),
+					s.Width(s.Fill),
+				).Children(func() {
+					// Unselectable gutter cell: click selects line, double-click edits inline.
+					ui.Row().
+						Unselectable().
+						OnPointer(func(ev ui.PointerEvent) {
+							if ev.Kind == ui.PointerPress && ev.Button == 0 {
+								c.largeSelLineSig.Set(rowIdx32)
+								if ev.Clicks >= 2 {
+									c.beginEditLargeLine(doc, rowIdx)
+								}
+							}
+						}).
+						Style(
+							s.Width(gutterWidthMemo),
+							s.Height(s.Fill),
+							s.Padding(0, 10, 0, 6),
+							s.Align(s.Center),
+							s.Justify(s.End),
+							s.Background(npGutterBg),
+							s.NoShrink(true),
+							s.Cursor(s.CursorPointer),
+						).
+						Children(func() {
+							ui.Text(strconv.Itoa(rowIdx + 1)).Style(
+								s.Font(mygoui.MonoFont),
+								s.FontSize(func() float32 { return max(10, c.fontSizeSig.Get()-1) }),
+								s.TextColor(npLineNum),
+								s.NoWrap(true),
+							)
+						})
+
+					npDividerVFull()
+
+					// Selectable line text with syntax, URL, and search match highlighting.
+					ui.Row().
+						OnPointer(func(ev ui.PointerEvent) {
+							if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Mods&ui.Cmd != 0 {
+								lineText, _ := doc.LineText(rowIdx, true)
+								if urls := notepad.FindURLRanges(lineText); len(urls) > 0 {
+									c.openExternalURL(urls[0].URL)
+								}
+							}
+						}).
+						Style(
+							s.Grow(1),
+							s.MinWidth(0),
+							s.Height(s.Fill),
+							s.Padding(0, 12),
+							s.Align(s.Center),
+							s.Overflow(s.Clip),
+						).
+						Children(func() {
+							ui.Spans(spansMemo).Style(
+								s.Font(mygoui.MonoFont),
+								s.FontSize(c.fontSizeSig),
+								s.NoWrap(true),
+							)
+						})
+				})
+			},
+		).
+			RowHeight(rowHeight).
+			Select(c.largeSelLineSig).
+			OnActivate(func(rowIdx32 int32) {
+				c.beginEditLargeLine(doc, int(rowIdx32))
+			}).
+			Style(
+				s.Grow(1),
+				s.MinHeight(0),
+				s.MinWidth(0),
+				s.Width(s.Fill),
+				s.Height(s.Fill),
+			)
+
+		listEl.Selectable()
+		c.largeListEl = listEl
+
+		if tab.ScrollLine > 0 {
+			listEl.ScrollTo(tab.ScrollLine, s.Start)
 		}
 	})
 }
 
-func hitTestLargeLineURL(ctx *ui.Context, line string, urls []notepad.URLMatch, px float32, fontSize float32) string {
-	if len(urls) == 0 || px < 0 {
-		return ""
+func (c *controller) renderSecondaryLargePane(tab notepad.Tab) {
+	if c.deps.Notepad == nil {
+		return
 	}
-	runes := []rune(line)
-	n := len(runes)
-	for _, u := range urls {
-		s := max(0, min(u.StartRune, n))
-		e := max(s, min(u.EndRune, n))
-		if e <= s {
-			continue
-		}
-		var x0 float32
-		if s > 0 {
-			x0, _ = ctx.MeasureText(0, ui.Span{Text: string(runes[:s]), Font: mygoui.MonoFont, Size: fontSize})
-		}
-		w, _ := ctx.MeasureText(0, ui.Span{Text: string(runes[s:e]), Font: mygoui.MonoFont, Size: fontSize, Weight: 500})
-		if px >= x0 && px <= x0+w {
-			return u.URL
-		}
+	doc := c.deps.Notepad.LargeDoc(tab.ID)
+	if doc == nil {
+		ui.Column().Style(
+			s.Grow(1), s.Padding(16), s.Align(s.Center), s.Justify(s.Center), s.Background(npEditorBg),
+		).Children(func() {
+			ui.Text("无法打开大文件分栏视图").Style(s.FontSize(13), s.TextColor(npDirtyDot))
+		})
+		return
 	}
-	return ""
+
+	lang := tab.Language
+	fontSize := c.fontSizeSig.Peek()
+	rowHeight := max(float32(22), fontSize*1.65)
+	ctx := ui.Current()
+	lineCount := doc.LineCount()
+	selSig := ui.NewSignal[int32](int32(max(0, tab.ScrollLine)))
+
+	listEl := ui.List(
+		lineIndices(lineCount),
+		func(idx int32) int32 { return idx },
+		func(rowIdx32 int32, _ ui.ListRow) {
+			rowIdx := int(rowIdx32)
+			spansMemo := ui.NewMemoFunc(func() []ui.Span {
+				_ = c.largeEditVerSig.Get()
+				tk := mygoui.TokensFrom(ctx.Theme())
+				lineText, _ := doc.LineText(rowIdx, true)
+				urls := notepad.FindURLRanges(lineText)
+				return buildLargeLineSpans(tk, lineText, lang, urls, nil, -1, rowIdx)
+			}, nil)
+			ui.Row().Style(
+				s.Height(rowHeight),
+				s.Align(s.Center),
+				s.AlignSelf(s.Stretch),
+				s.Width(s.Fill),
+			).Children(func() {
+				ui.Row().Unselectable().Style(
+					s.Width(64), s.Height(s.Fill), s.Padding(0, 10, 0, 6),
+					s.Align(s.Center), s.Justify(s.End), s.Background(npGutterBg), s.NoShrink(true),
+				).Children(func() {
+					ui.Text(strconv.Itoa(rowIdx + 1)).Style(
+						s.Font(mygoui.MonoFont), s.FontSize(max(10, fontSize-1)), s.TextColor(npLineNum), s.NoWrap(true),
+					)
+				})
+				npDividerVFull()
+				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Padding(0, 10), s.Align(s.Center), s.Overflow(s.Clip)).Children(func() {
+					ui.Spans(spansMemo).Style(s.Font(mygoui.MonoFont), s.FontSize(c.fontSizeSig), s.NoWrap(true))
+				})
+			})
+		},
+	).
+		RowHeight(rowHeight).
+		Select(selSig).
+		Style(s.Grow(1), s.MinHeight(0), s.MinWidth(0), s.Width(s.Fill), s.Height(s.Fill))
+
+	listEl.Selectable()
 }
 
-func buildLargeLineSpans(pal *notepadPalette, line string, lang notepad.Language, urls []notepad.URLMatch, matches []notepad.LargeSearchMatch, activeMatchIdx int, rowIdx int) []ui.Span {
+// buildLargeLineSpans combines mygo's native ui/syntax tokenization (via mygoui.SyntaxSpans)
+// with clickable URL highlights and mmap search match highlights.
+func buildLargeLineSpans(
+	tk *mygoui.ThemeTokens,
+	line string,
+	lang notepad.Language,
+	urls []notepad.URLMatch,
+	matches []notepad.LargeSearchMatch,
+	activeMatchIdx int,
+	rowIdx int,
+) []ui.Span {
 	if line == "" {
-		return nil
+		return []ui.Span{{Text: " ", Style: s.TextColor(npText)}}
 	}
 
-	type styledRun struct {
+	// Collect search match ranges for rowIdx using O(log M) binary search.
+	type matchRun struct {
 		start, end int
-		col        ui.Color
-		weight     int
-		underline  bool
+		active     bool
 	}
-	var runs []styledRun
-
-	if lang != notepad.LangText {
-		for _, r := range appendLanguageRanges(nil, pal, lang, line) {
-			runs = append(runs, styledRun{start: r.Start, end: r.End, col: r.Color, weight: r.Weight})
-		}
-	}
-
-	for _, u := range urls {
-		runs = append(runs, styledRun{start: u.StartRune, end: u.EndRune, col: pal.synLink, weight: 500, underline: true})
-	}
-
+	var rowMatches []matchRun
 	if len(matches) > 0 {
-		// Binary search first match on rowIdx (O(log M))
 		idx := sort.Search(len(matches), func(i int) bool {
 			return matches[i].Line >= rowIdx
 		})
 		for idx < len(matches) && matches[idx].Line == rowIdx {
-			col := pal.findMatch
-			w := 600
-			if idx == activeMatchIdx {
-				col = pal.findActive
-				w = 700
-			}
-			runs = append(runs, styledRun{
+			rowMatches = append(rowMatches, matchRun{
 				start:  matches[idx].StartRune,
 				end:    matches[idx].EndRune,
-				col:    col,
-				weight: w,
+				active: idx == activeMatchIdx,
 			})
 			idx++
 		}
 	}
 
-	if len(runs) == 0 {
-		return []ui.Span{{Text: line, Color: pal.text}}
+	// Fast path when no URLs or search matches exist on this line.
+	if len(urls) == 0 && len(rowMatches) == 0 {
+		if lang == notepad.LangText {
+			return []ui.Span{{Text: line, Style: s.TextColor(npText)}}
+		}
+		return mygoui.SyntaxSpans(tk, string(lang), line)
 	}
 
 	runes := []rune(line)
 	n := len(runes)
-	colors := make([]ui.Color, n)
-	weights := make([]int, n)
-	underlines := make([]bool, n)
-	for i := range colors {
-		colors[i] = pal.text
+	styles := make([]s.Attr, n)
+	for i := range styles {
+		styles[i] = s.TextColor(npText)
 	}
-	for _, r := range runs {
-		s := max(0, min(r.start, n))
-		e := max(s, min(r.end, n))
-		for i := s; i < e; i++ {
-			colors[i] = r.col
-			weights[i] = r.weight
-			if r.underline {
-				underlines[i] = true
+
+	if lang != notepad.LangText {
+		pos := 0
+		for _, sp := range mygoui.SyntaxSpans(tk, string(lang), line) {
+			rLen := len([]rune(sp.Text))
+			end := min(n, pos+rLen)
+			for i := pos; i < end; i++ {
+				styles[i] = sp.Style
 			}
+			pos = end
 		}
 	}
 
+	linkStyle := s.Of(s.TextColor(npLink), s.FontWeight(s.Medium), s.Underline(true))
+	for _, u := range urls {
+		start := max(0, min(u.StartRune, n))
+		end := max(start, min(u.EndRune, n))
+		for i := start; i < end; i++ {
+			styles[i] = linkStyle
+		}
+	}
+
+	for _, m := range rowMatches {
+		start := max(0, min(m.start, n))
+		end := max(start, min(m.end, n))
+		bg := npFindMatchBg
+		if m.active {
+			bg = npFindActiveBg
+		}
+		for i := start; i < end; i++ {
+			styles[i] = s.Of(styles[i], s.Background(bg), s.FontWeight(s.Semibold))
+		}
+	}
+
+	// Merge adjacent identical styles (by index range).
 	var spans []ui.Span
 	segStart := 0
 	for i := 1; i <= n; i++ {
-		if i == n || colors[i] != colors[segStart] || weights[i] != weights[segStart] || underlines[i] != underlines[segStart] {
+		if i == n || styles[i] != styles[segStart] {
 			spans = append(spans, ui.Span{
-				Text:      string(runes[segStart:i]),
-				Color:     colors[segStart],
-				Weight:    weights[segStart],
-				Underline: underlines[segStart],
+				Text:  string(runes[segStart:i]),
+				Style: styles[segStart],
 			})
 			segStart = i
 		}

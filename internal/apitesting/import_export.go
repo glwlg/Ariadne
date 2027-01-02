@@ -3,11 +3,16 @@ package apitesting
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -411,4 +416,720 @@ func parseBruAssertion(lhs string, rhs string, enabled bool) (Assertion, bool) {
 		Expected: expected,
 		Enabled:  enabled,
 	}, true
+}
+
+// ParseCurlCommand parses a shell cURL command (including multiline continuations,
+// single/double/ANSI-C quoting, form/multipart, basic auth, settings, and GraphQL)
+// into a normalized apitesting.Request.
+func ParseCurlCommand(raw string) (Request, error) {
+	tokens, err := tokenizeCurlCommand(raw)
+	if err != nil {
+		return Request{}, err
+	}
+	if len(tokens) == 0 {
+		return Request{}, errors.New("cURL 命令为空")
+	}
+
+	idx := 0
+	if first := strings.ToLower(strings.TrimSpace(tokens[0])); first == "curl" || first == "curl.exe" {
+		idx = 1
+	}
+
+	req := Request{
+		ID:         newID("req"),
+		Method:     "",
+		BodyType:   "none",
+		Params:     []Param{},
+		Headers:    []Header{},
+		Assertions: []Assertion{},
+		UpdatedAt:  time.Now().Unix(),
+	}
+	var (
+		explicitMethod string
+		useGet         bool
+		dataParts      []string
+		urlEncodeParts []string
+		formParts      []string
+		settings       RequestSettings
+		hasSettings    bool
+		contentType    string
+	)
+
+	nextArg := func(flag string) (string, error) {
+		if idx+1 >= len(tokens) {
+			return "", fmt.Errorf("参数 %s 缺少值", flag)
+		}
+		idx++
+		return tokens[idx], nil
+	}
+
+	addHeader := func(rawHdr string) {
+		k, v, ok := strings.Cut(rawHdr, ":")
+		if !ok {
+			return
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k == "" {
+			return
+		}
+		if strings.EqualFold(k, "Content-Type") {
+			contentType = v
+		}
+		req.Headers = append(req.Headers, Header{
+			ID:      newID("hdr"),
+			Name:    k,
+			Value:   v,
+			Enabled: true,
+		})
+	}
+
+	for ; idx < len(tokens); idx++ {
+		tok := tokens[idx]
+		if tok == "" {
+			continue
+		}
+
+		// Handle --flag=value long options.
+		longFlag := tok
+		longVal := ""
+		hasLongVal := false
+		if strings.HasPrefix(tok, "--") {
+			if eq := strings.IndexByte(tok, '='); eq > 2 {
+				longFlag = tok[:eq]
+				longVal = tok[eq+1:]
+				hasLongVal = true
+			}
+		}
+		takeLongVal := func() (string, error) {
+			if hasLongVal {
+				return longVal, nil
+			}
+			return nextArg(longFlag)
+		}
+
+		switch longFlag {
+		case "-X", "--request":
+			val, err := takeLongVal()
+			if err != nil {
+				return Request{}, err
+			}
+			explicitMethod = strings.ToUpper(strings.TrimSpace(val))
+		case "--url":
+			val, err := takeLongVal()
+			if err != nil {
+				return Request{}, err
+			}
+			req.URL = strings.TrimSpace(val)
+		case "-H", "--header":
+			val, err := takeLongVal()
+			if err != nil {
+				return Request{}, err
+			}
+			addHeader(val)
+		case "-A", "--user-agent":
+			val, err := takeLongVal()
+			if err != nil {
+				return Request{}, err
+			}
+			addHeader("User-Agent: " + val)
+		case "-e", "--referer":
+			val, err := takeLongVal()
+			if err != nil {
+				return Request{}, err
+			}
+			addHeader("Referer: " + val)
+		case "-b", "--cookie":
+			val, err := takeLongVal()
+			if err != nil {
+				return Request{}, err
+			}
+			addHeader("Cookie: " + val)
+		case "-d", "--data", "--data-raw", "--data-binary", "--data-ascii":
+			val, err := takeLongVal()
+			if err != nil {
+				return Request{}, err
+			}
+			dataParts = append(dataParts, val)
+		case "--data-urlencode":
+			val, err := takeLongVal()
+			if err != nil {
+				return Request{}, err
+			}
+			urlEncodeParts = append(urlEncodeParts, val)
+		case "-F", "--form", "--form-string":
+			val, err := takeLongVal()
+			if err != nil {
+				return Request{}, err
+			}
+			formParts = append(formParts, val)
+		case "-u", "--user":
+			val, err := takeLongVal()
+			if err != nil {
+				return Request{}, err
+			}
+			user, pass, _ := strings.Cut(val, ":")
+			req.Auth = &AuthConfig{Type: "basic", Username: user, Password: pass}
+		case "-k", "--insecure":
+			settings.InsecureSkipVerify = true
+			hasSettings = true
+		case "-L", "--location":
+			follow := true
+			settings.FollowRedirects = &follow
+			hasSettings = true
+		case "-m", "--max-time":
+			val, err := takeLongVal()
+			if err != nil {
+				return Request{}, err
+			}
+			if sec, parseErr := strconv.ParseFloat(strings.TrimSpace(val), 64); parseErr == nil && sec > 0 {
+				secInt := int(math.Ceil(sec))
+				if secInt > maxTimeoutSeconds {
+					secInt = maxTimeoutSeconds
+				}
+				settings.TimeoutSeconds = secInt
+				hasSettings = true
+			}
+		case "-G", "--get":
+			useGet = true
+		case "-I", "--head":
+			if explicitMethod == "" {
+				explicitMethod = http.MethodHead
+			}
+		case "--compressed", "-s", "--silent", "-S", "--show-error", "-i", "--include", "-v", "--verbose", "--http1.1", "--http2", "-f", "--fail", "--globoff", "-g", "-N", "--no-buffer":
+			// Known boolean flags that take no argument.
+		case "-o", "--output", "-w", "--write-out", "-x", "--proxy", "--connect-timeout", "--cacert", "--cert", "--key", "--resolve":
+			// Known value flags ignored in request model.
+			if !hasLongVal {
+				_, _ = nextArg(longFlag)
+			}
+		default:
+			// Handle attached short flags like -XPOST, -HAccept:..., or clustered bool flags like -sSLk.
+			if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) > 2 {
+				switch tok[1] {
+				case 'X':
+					explicitMethod = strings.ToUpper(strings.TrimSpace(tok[2:]))
+					continue
+				case 'H':
+					addHeader(tok[2:])
+					continue
+				case 'd':
+					dataParts = append(dataParts, tok[2:])
+					continue
+				case 'F':
+					formParts = append(formParts, tok[2:])
+					continue
+				case 'u':
+					user, pass, _ := strings.Cut(tok[2:], ":")
+					req.Auth = &AuthConfig{Type: "basic", Username: user, Password: pass}
+					continue
+				case 'm':
+					if sec, parseErr := strconv.ParseFloat(strings.TrimSpace(tok[2:]), 64); parseErr == nil && sec > 0 {
+						secInt := int(math.Ceil(sec))
+						if secInt > maxTimeoutSeconds {
+							secInt = maxTimeoutSeconds
+						}
+						settings.TimeoutSeconds = secInt
+						hasSettings = true
+					}
+					continue
+				default:
+					// Clustered short boolean flags like -sSLk
+					allShortBool := true
+					for _, ch := range tok[1:] {
+						switch ch {
+						case 'k':
+							settings.InsecureSkipVerify = true
+							hasSettings = true
+						case 'L':
+							follow := true
+							settings.FollowRedirects = &follow
+							hasSettings = true
+						case 'G':
+							useGet = true
+						case 'I':
+							if explicitMethod == "" {
+								explicitMethod = http.MethodHead
+							}
+						case 's', 'S', 'i', 'v', 'f', 'g', 'N':
+						default:
+							allShortBool = false
+						}
+					}
+					if allShortBool {
+						continue
+					}
+				}
+			}
+			if !strings.HasPrefix(tok, "-") && req.URL == "" {
+				req.URL = strings.TrimSpace(tok)
+			}
+		}
+	}
+
+	if strings.TrimSpace(req.URL) == "" {
+		return Request{}, errors.New("未在 cURL 命令中识别到 URL")
+	}
+
+	if hasSettings {
+		req.Settings = &settings
+	}
+
+	// Determine method
+	if explicitMethod != "" {
+		req.Method = explicitMethod
+	} else if useGet {
+		req.Method = http.MethodGet
+	} else if len(formParts) > 0 || len(dataParts) > 0 || len(urlEncodeParts) > 0 {
+		req.Method = http.MethodPost
+	} else {
+		req.Method = http.MethodGet
+	}
+
+	// Handle -G (--get): move data pairs to query params.
+	if useGet && (len(dataParts) > 0 || len(urlEncodeParts) > 0) {
+		for _, part := range append(dataParts, urlEncodeParts...) {
+			for _, pair := range strings.Split(part, "&") {
+				if strings.TrimSpace(pair) == "" {
+					continue
+				}
+				k, v, _ := strings.Cut(pair, "=")
+				if decK, err := url.QueryUnescape(k); err == nil {
+					k = decK
+				}
+				if decV, err := url.QueryUnescape(v); err == nil {
+					v = decV
+				}
+				req.Params = append(req.Params, Param{ID: newID("param"), Name: k, Value: v, Type: "query", Enabled: true})
+			}
+		}
+	} else if len(formParts) > 0 {
+		req.BodyType = "multipart"
+		for _, part := range formParts {
+			name, val, ok := strings.Cut(part, "=")
+			if !ok {
+				continue
+			}
+			name = strings.TrimSpace(name)
+			ftype := "text"
+			if strings.HasPrefix(val, "@") {
+				ftype = "file"
+				val = strings.TrimPrefix(val, "@")
+				// Strip optional curl metadata like ;type=image/png or ;filename=a.png
+				if semi := strings.IndexByte(val, ';'); semi >= 0 {
+					val = val[:semi]
+				}
+				val = strings.Trim(val, `"'`)
+			}
+			req.FormFields = append(req.FormFields, FormField{
+				ID:      newID("fld"),
+				Name:    name,
+				Value:   val,
+				Type:    ftype,
+				Enabled: true,
+			})
+		}
+	} else if len(urlEncodeParts) > 0 {
+		req.BodyType = "form"
+		all := append(append([]string{}, dataParts...), urlEncodeParts...)
+		for _, part := range all {
+			name, val, ok := strings.Cut(part, "=")
+			if !ok {
+				req.FormFields = append(req.FormFields, FormField{ID: newID("fld"), Name: part, Value: "", Type: "text", Enabled: true})
+				continue
+			}
+			req.FormFields = append(req.FormFields, FormField{ID: newID("fld"), Name: name, Value: val, Type: "text", Enabled: true})
+		}
+	} else if len(dataParts) > 0 {
+		ctLower := strings.ToLower(contentType)
+		joined := strings.Join(dataParts, "&")
+		if len(dataParts) == 1 {
+			joined = dataParts[0]
+		} else if !strings.Contains(ctLower, "x-www-form-urlencoded") {
+			joined = strings.Join(dataParts, "\n")
+		}
+
+		if strings.Contains(ctLower, "x-www-form-urlencoded") {
+			req.BodyType = "form"
+			if parsedForm, parseErr := url.ParseQuery(joined); parseErr == nil && len(parsedForm) > 0 {
+				keys := make([]string, 0, len(parsedForm))
+				for k := range parsedForm {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					for _, v := range parsedForm[k] {
+						req.FormFields = append(req.FormFields, FormField{ID: newID("fld"), Name: k, Value: v, Type: "text", Enabled: true})
+					}
+				}
+			} else {
+				req.Body = joined
+			}
+		} else if gqlQuery, gqlVars, isGQL := detectGraphQLPayload(joined, req.URL); isGQL {
+			req.BodyType = "graphql"
+			req.Body = gqlQuery
+			req.GraphQLVariables = gqlVars
+		} else if strings.Contains(ctLower, "json") || looksLikeJSON(joined) {
+			req.BodyType = "json"
+			req.Body = joined
+		} else if strings.Contains(ctLower, "xml") || strings.HasPrefix(strings.TrimSpace(joined), "<") {
+			req.BodyType = "xml"
+			req.Body = joined
+		} else {
+			req.BodyType = "text"
+			req.Body = joined
+		}
+	}
+
+	req.Name = defaultRequestNameFromURL(req.Method, req.URL)
+	return normalizeRequest(req), nil
+}
+
+func detectGraphQLPayload(rawBody string, rawURL string) (string, string, bool) {
+	trimmed := strings.TrimSpace(rawBody)
+	if !strings.HasPrefix(trimmed, "{") {
+		return "", "", false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return "", "", false
+	}
+	rawQuery, ok := obj["query"]
+	if !ok {
+		return "", "", false
+	}
+	var queryStr string
+	if err := json.Unmarshal(rawQuery, &queryStr); err != nil || strings.TrimSpace(queryStr) == "" {
+		return "", "", false
+	}
+	for k := range obj {
+		switch k {
+		case "query", "variables", "operationName", "extensions":
+		default:
+			return "", "", false
+		}
+	}
+	qTrim := strings.TrimSpace(queryStr)
+	looksGQL := strings.Contains(strings.ToLower(rawURL), "graphql") ||
+		strings.HasPrefix(qTrim, "query") ||
+		strings.HasPrefix(qTrim, "mutation") ||
+		strings.HasPrefix(qTrim, "subscription") ||
+		strings.HasPrefix(qTrim, "{") ||
+		strings.HasPrefix(qTrim, "fragment")
+	if !looksGQL {
+		return "", "", false
+	}
+	varsStr := ""
+	if rawVars, hasVars := obj["variables"]; hasVars && len(rawVars) > 0 && string(rawVars) != "null" {
+		var pretty any
+		if err := json.Unmarshal(rawVars, &pretty); err == nil {
+			if b, err := json.MarshalIndent(pretty, "", "  "); err == nil {
+				varsStr = string(b)
+			}
+		} else {
+			varsStr = string(rawVars)
+		}
+	}
+	return queryStr, varsStr, true
+}
+
+func defaultRequestNameFromURL(method, rawURL string) string {
+	method = normalizeMethod(method)
+	if parsed, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
+		p := strings.TrimSpace(parsed.Path)
+		if p != "" && p != "/" {
+			return method + " " + p
+		}
+		if parsed.Host != "" {
+			return method + " " + parsed.Host
+		}
+	}
+	return method + " 导入请求"
+}
+
+func tokenizeCurlCommand(input string) ([]string, error) {
+	src := strings.ReplaceAll(input, "\r\n", "\n")
+	src = strings.ReplaceAll(src, "\r", "\n")
+	var (
+		tokens  []string
+		cur     strings.Builder
+		hasTok  bool
+		inSing  bool
+		inDoub  bool
+		inAnsiC bool
+	)
+	flush := func() {
+		if hasTok {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+			hasTok = false
+		}
+	}
+
+	n := len(src)
+	for i := 0; i < n; i++ {
+		ch := src[i]
+		switch {
+		case inAnsiC:
+			if ch == '\'' {
+				inAnsiC = false
+				continue
+			}
+			if ch == '\\' && i+1 < n {
+				i++
+				switch src[i] {
+				case 'n':
+					cur.WriteByte('\n')
+				case 'r':
+					cur.WriteByte('\r')
+				case 't':
+					cur.WriteByte('\t')
+				case '\'':
+					cur.WriteByte('\'')
+				case '"':
+					cur.WriteByte('"')
+				case '\\':
+					cur.WriteByte('\\')
+				default:
+					cur.WriteByte('\\')
+					cur.WriteByte(src[i])
+				}
+				continue
+			}
+			cur.WriteByte(ch)
+		case inSing:
+			if ch == '\'' {
+				inSing = false
+				continue
+			}
+			cur.WriteByte(ch)
+		case inDoub:
+			if ch == '"' {
+				inDoub = false
+				continue
+			}
+			if ch == '\\' && i+1 < n {
+				next := src[i+1]
+				if next == '\n' {
+					i++
+					continue
+				}
+				if next == '"' || next == '\\' || next == '$' || next == '`' {
+					i++
+					cur.WriteByte(next)
+					continue
+				}
+			}
+			cur.WriteByte(ch)
+		default:
+			if ch == '\\' && i+1 < n {
+				if src[i+1] == '\n' {
+					i++
+					continue
+				}
+				i++
+				cur.WriteByte(src[i])
+				hasTok = true
+				continue
+			}
+			// Windows cmd.exe line continuation `^\n`
+			if ch == '^' && i+1 < n && src[i+1] == '\n' {
+				i++
+				continue
+			}
+			if ch == '$' && i+1 < n && src[i+1] == '\'' {
+				inAnsiC = true
+				hasTok = true
+				i++
+				continue
+			}
+			if ch == '\'' {
+				inSing = true
+				hasTok = true
+				continue
+			}
+			if ch == '"' {
+				inDoub = true
+				hasTok = true
+				continue
+			}
+			if ch == ' ' || ch == '\t' || ch == '\n' {
+				flush()
+				continue
+			}
+			cur.WriteByte(ch)
+			hasTok = true
+		}
+	}
+	if inSing || inDoub || inAnsiC {
+		return nil, errors.New("cURL 命令存在未闭合的引号")
+	}
+	flush()
+	return tokens, nil
+}
+
+// BuildCurlCommand constructs a portable curl invocation for req with multi-pass
+// variable interpolation, segment-bounded path params, auth, form/multipart/graphql bodies,
+// and request settings (-k, -L, --max-time).
+func BuildCurlCommand(req Request, vars map[string]string, colAuth *AuthConfig, colHeaders []Header) string {
+	normalized := normalizeRequest(req)
+	resolve := func(s string) string {
+		out, _ := applyVariables(s, vars)
+		return out
+	}
+
+	method := normalized.Method
+	resolvedURL, _ := resolveRequestURL(normalized.URL, normalized.Params, vars)
+	if strings.TrimSpace(resolvedURL) == "" {
+		resolvedURL = "https://example.com"
+	}
+
+	var parts []string
+	parts = append(parts, "curl", "-X", method)
+
+	// Request Settings flags (-k, -L, --max-time)
+	if normalized.Settings != nil {
+		if normalized.Settings.InsecureSkipVerify {
+			parts = append(parts, "-k")
+		}
+		if normalized.Settings.FollowRedirects != nil && *normalized.Settings.FollowRedirects {
+			parts = append(parts, "-L")
+		}
+		if normalized.Settings.TimeoutSeconds > 0 {
+			parts = append(parts, "--max-time", strconv.Itoa(normalized.Settings.TimeoutSeconds))
+		}
+	}
+
+	bodyMode := normalized.BodyType
+
+	// Merge collection headers + request headers (request takes precedence).
+	seenHeader := make(map[string]bool)
+	appendHeader := func(name, value string) {
+		k := strings.ToLower(strings.TrimSpace(name))
+		if k == "" || seenHeader[k] {
+			return
+		}
+		// Never emit a manual Content-Type for multipart so curl generates the boundary.
+		if bodyMode == "multipart" && k == "content-type" {
+			return
+		}
+		seenHeader[k] = true
+		parts = append(parts, "-H", curlShellQuote(fmt.Sprintf("%s: %s", strings.TrimSpace(name), value)))
+	}
+	for _, h := range normalized.Headers {
+		if h.Enabled {
+			appendHeader(resolve(h.Name), resolve(h.Value))
+		}
+	}
+	for _, h := range colHeaders {
+		if h.Enabled {
+			appendHeader(resolve(h.Name), resolve(h.Value))
+		}
+	}
+
+	// Apply effective auth.
+	effAuth := resolveEffectiveAuth(normalized.Auth, colAuth)
+	if effAuth != nil {
+		switch effAuth.Type {
+		case "bearer":
+			if tok := strings.TrimSpace(resolve(effAuth.Token)); tok != "" {
+				appendHeader("Authorization", "Bearer "+tok)
+			}
+		case "basic":
+			u := resolve(effAuth.Username)
+			p := resolve(effAuth.Password)
+			if u != "" || p != "" {
+				parts = append(parts, "-u", curlShellQuote(u+":"+p))
+			}
+		case "apikey":
+			k := strings.TrimSpace(resolve(effAuth.Key))
+			v := resolve(effAuth.Value)
+			if k != "" {
+				if effAuth.In == "query" {
+					if parsed, err := url.Parse(resolvedURL); err == nil {
+						q := parsed.Query()
+						q.Set(k, v)
+						parsed.RawQuery = q.Encode()
+						resolvedURL = parsed.String()
+					}
+				} else {
+					appendHeader(k, v)
+				}
+			}
+		}
+	}
+
+	if bodyMode != "none" && method != http.MethodGet && method != http.MethodHead {
+		switch bodyMode {
+		case "json":
+			if body := resolve(normalized.Body); body != "" {
+				appendHeader("Content-Type", "application/json")
+				parts = append(parts, "--data-raw", curlShellQuote(body))
+			}
+		case "xml":
+			if body := resolve(normalized.Body); body != "" {
+				appendHeader("Content-Type", "application/xml")
+				parts = append(parts, "--data-raw", curlShellQuote(body))
+			}
+		case "text":
+			if body := resolve(normalized.Body); body != "" {
+				appendHeader("Content-Type", "text/plain; charset=utf-8")
+				parts = append(parts, "--data-raw", curlShellQuote(body))
+			}
+		case "form":
+			if len(normalized.FormFields) > 0 {
+				hasField := false
+				for _, field := range normalized.FormFields {
+					if !field.Enabled || strings.TrimSpace(field.Name) == "" {
+						continue
+					}
+					if !hasField {
+						appendHeader("Content-Type", "application/x-www-form-urlencoded")
+						hasField = true
+					}
+					parts = append(parts, "--data-urlencode", curlShellQuote(resolve(field.Name)+"="+resolve(field.Value)))
+				}
+			} else if body := resolve(normalized.Body); body != "" {
+				appendHeader("Content-Type", "application/x-www-form-urlencoded")
+				parts = append(parts, "--data-raw", curlShellQuote(body))
+			}
+		case "multipart":
+			for _, field := range normalized.FormFields {
+				if !field.Enabled || strings.TrimSpace(field.Name) == "" {
+					continue
+				}
+				name := resolve(field.Name)
+				val := resolve(field.Value)
+				if field.Type == "file" {
+					if strings.TrimSpace(val) == "" {
+						continue
+					}
+					parts = append(parts, "-F", curlShellQuote(name+"=@"+strings.TrimSpace(val)))
+				} else {
+					parts = append(parts, "-F", curlShellQuote(name+"="+val))
+				}
+			}
+		case "graphql":
+			queryText := resolve(normalized.Body)
+			varsText := resolve(normalized.GraphQLVariables)
+			payload := map[string]any{"query": queryText}
+			if trimmed := strings.TrimSpace(varsText); trimmed != "" {
+				var parsedVars any
+				if err := json.Unmarshal([]byte(trimmed), &parsedVars); err == nil {
+					payload["variables"] = parsedVars
+				}
+			}
+			if raw, err := json.Marshal(payload); err == nil {
+				appendHeader("Content-Type", "application/json")
+				parts = append(parts, "--data-raw", curlShellQuote(string(raw)))
+			}
+		}
+	}
+
+	parts = append(parts, curlShellQuote(resolvedURL))
+	return strings.Join(parts, " ")
+}
+
+func curlShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

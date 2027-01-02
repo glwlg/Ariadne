@@ -344,7 +344,7 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 	shouldPin := action != "qr" && (action == "pin" || policy.AutoPin || response.Pinned)
 	pngBytes, err := base64.StdEncoding.DecodeString(response.PNGBase64)
 	if err != nil || len(pngBytes) == 0 {
-		if !shouldPin && nativeClipboardSatisfied(response, action, policy) {
+		if !shouldPin && s.nativeClipboardSatisfied(response, action, policy) {
 			return CaptureResult{OK: true, Message: firstNonEmpty(response.Message, "已复制截图"), Width: response.Width, Height: response.Height}
 		}
 		return CaptureResult{OK: false, Message: "原生截图结果无效"}
@@ -353,7 +353,7 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 	if width <= 0 || height <= 0 {
 		config, decodeErr := png.DecodeConfig(bytes.NewReader(pngBytes))
 		if decodeErr != nil {
-			if !shouldPin && nativeClipboardSatisfied(response, action, policy) {
+			if !shouldPin && s.nativeClipboardSatisfied(response, action, policy) {
 				return CaptureResult{OK: true, Message: firstNonEmpty(response.Message, "已复制截图"), Width: response.Width, Height: response.Height}
 			}
 			return CaptureResult{OK: false, Message: "原生截图尺寸无效"}
@@ -369,7 +369,7 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 		}
 		return CaptureResult{OK: true, Message: firstNonEmpty(response.Message, "二维码已复制"), Width: width, Height: height}
 	}
-	if !shouldPin && nativeClipboardSatisfied(response, action, policy) {
+	if !shouldPin && s.nativeClipboardSatisfied(response, action, policy) {
 		go s.persistNativeCopiedSelection(response, policy, append([]byte(nil), pngBytes...), width, height, operations)
 		message := firstNonEmpty(response.Message, selectionResultMessage(action, len(operations), ""))
 		if action == "copy" && !strings.Contains(message, "复制") {
@@ -549,14 +549,14 @@ func (s *Service) captureNativeSelection(response nativecapture.Response, policy
 	return result
 }
 
-func nativeClipboardSatisfied(response nativecapture.Response, action string, policy ScreenshotPolicy) bool {
+func (s *Service) nativeClipboardSatisfied(response nativecapture.Response, action string, policy ScreenshotPolicy) bool {
 	if !response.ClipboardWritten {
 		return false
 	}
 	if action == "redact_copy" || (action == "copy" && response.Redacted) {
 		return true
 	}
-	return action == "copy" && !redactionPolicyEnabled(policy)
+	return action == "copy" && !s.redactionPolicyActive(policy)
 }
 
 func (s *Service) persistNativeCopiedSelection(response nativecapture.Response, policy ScreenshotPolicy, pngBytes []byte, width int, height int, operations []AnnotationOperation) {
@@ -586,11 +586,14 @@ func (s *Service) persistNativePinnedSelection(response nativecapture.Response, 
 	if !response.Redacted {
 		if redactionPolicy, ok := s.redactionPolicyForActionOnService(action, policy); ok {
 			redacted, count, err := s.redactSelectionPNG(pngBytes, redactionPolicy)
-			if err == nil {
-				pngBytes = redacted
-				redactedCount = count
-				s.emitRedactionAudit(redactedCount, "")
+			if err != nil {
+				s.emitRedactionAudit(0, err.Error())
+				log.Printf("persistNativePinnedSelection blocked (fail-closed): %v", err)
+				return
 			}
+			pngBytes = redacted
+			redactedCount = count
+			s.emitRedactionAudit(redactedCount, "")
 		}
 	}
 
@@ -720,31 +723,57 @@ func (s *Service) handleNativeScrollSaveAction(request nativecapture.PinActionRe
 	}
 
 	policy := s.screenshotPolicy()
+	width, height := config.Width, config.Height
+	redactedCount := 0
+	redactionActive := false
+	if redactionPolicy, ok := s.redactionPolicyForActionOnService("scroll", policy); ok {
+		redactionActive = true
+		redacted, count, redactErr := s.redactSelectionPNG(pngBytes, redactionPolicy)
+		if redactErr != nil {
+			s.emitRedactionAudit(0, redactErr.Error())
+			return nativecapture.PinActionResponse{OK: false, Message: "自动打码失败: " + redactErr.Error()}
+		}
+		pngBytes = redacted
+		redactedCount = count
+		s.emitRedactionAudit(redactedCount, "")
+	}
+	pngBytes, width, height = optimizeNativePNG(pngBytes, width, height, policy.Quality, true)
+
 	savedPath := ""
 	tags := []string{"overlay", "scroll", "copy"}
+	if redactedCount > 0 {
+		tags = appendUnique(tags, "redacted")
+		if err := writePNGToClipboard(pngBytes); err != nil {
+			return nativecapture.PinActionResponse{OK: false, Message: "打码滚动截图复制失败: " + err.Error()}
+		}
+	} else if redactionActive {
+		_ = writePNGToClipboard(pngBytes)
+	}
 	if policy.AutoSave {
 		if targetPath, err := autoSavePath(policy, time.Now()); err == nil {
-			if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err == nil {
-				if err := os.WriteFile(targetPath, pngBytes, 0o644); err == nil {
-					savedPath = targetPath
-					tags = appendUnique(tags, "save")
-				}
+			if path, err := writeExternalScreenshot(targetPath, pngBytes, policy.Quality, true); err == nil {
+				savedPath = path
+				tags = appendUnique(tags, "save")
 			}
 		}
 	}
 	captureID := ""
 	if s.captures != nil {
-		status := s.captures.AddPNG(append([]byte(nil), pngBytes...), config.Width, config.Height, "native_scroll_capture", savedPath, tags)
+		status := s.captures.AddPNG(append([]byte(nil), pngBytes...), width, height, "native_scroll_capture", savedPath, tags)
 		if len(status.Entries) > 0 {
 			captureID = status.Entries[0].ID
 		}
 	}
+	message := "已保存滚动截图"
+	if redactedCount > 0 {
+		message = "已打码保存滚动截图"
+	}
 	return nativecapture.PinActionResponse{
 		OK:               true,
-		Message:          "已保存滚动截图",
+		Message:          message,
 		CaptureID:        captureID,
-		Width:            config.Width,
-		Height:           config.Height,
+		Width:            width,
+		Height:           height,
 		ClipboardWritten: true,
 	}
 }
@@ -766,8 +795,10 @@ func (s *Service) handleNativeRedactCopyAction(request nativecapture.PinActionRe
 	policy.AutoRedact = true
 	pngBytes, redactedCount, err := s.redactSelectionPNG(pngBytes, policy)
 	if err != nil {
+		s.emitRedactionAudit(0, err.Error())
 		return nativecapture.PinActionResponse{OK: false, Message: "自动打码失败: " + err.Error()}
 	}
+	s.emitRedactionAudit(redactedCount, "")
 	pngBytes, width, height := optimizeNativePNG(pngBytes, 0, 0, policy.Quality, true)
 	if err := writePNGToClipboard(pngBytes); err != nil {
 		return nativecapture.PinActionResponse{OK: false, Message: "复制失败: " + err.Error()}
@@ -965,7 +996,7 @@ func RedactImageBytesWithOCR(imgBytes []byte, provider OCRProvider, matcher Sens
 		return nil, 0, err
 	}
 	if missingGeometry {
-		return nil, 0, errors.New("OCR 未返回可打码坐标位置，已按 Fail-Closed 策略拦截")
+		return nil, 0, errors.New("识图未返回文字位置，为避免原图外泄已自动拦截")
 	}
 	return applyRedactionRectsToPNG(cleanPNG, rects)
 }
@@ -1039,8 +1070,8 @@ func redactionRectsWithMatcher(result ocr.Result, policy ScreenshotPolicy, extra
 	missingGeometry := false
 	lines := make([]redactionOCRLine, 0, len(result.Lines))
 	for _, line := range result.Lines {
-		matches := redactionMatchesWithMatcher(line.Text, policy, extraMatcher)
 		lineText := strings.TrimSpace(line.Text)
+		matches := redactionMatchesWithMatcher(lineText, policy, extraMatcher)
 		rect := ocrRectToImageRect(line.Rect)
 		if lineText != "" && !rect.Empty() {
 			lines = append(lines, redactionOCRLine{text: lineText, rect: rect})
@@ -1053,10 +1084,11 @@ func redactionRectsWithMatcher(result ocr.Result, policy ScreenshotPolicy, extra
 			continue
 		}
 		for _, match := range matches {
-			rects = appendUniqueRect(rects, textSegmentRect(rect, line.Text, match.start, match.end))
+			rects = appendUniqueRect(rects, textSegmentRect(rect, lineText, match.start, match.end))
 		}
 	}
 	rects = appendCrossLineKeywordRects(rects, lines, policy.RedactKeywords)
+	rects = appendCrossLineMatcherRects(rects, lines, extraMatcher)
 	if len(result.Lines) == 0 && len(redactionMatchesWithMatcher(result.Text, policy, extraMatcher)) > 0 {
 		missingGeometry = true
 	}
@@ -1179,6 +1211,53 @@ func appendCrossLineKeywordRects(rects []image.Rectangle, lines []redactionOCRLi
 	return rects
 }
 
+func appendCrossLineMatcherRects(rects []image.Rectangle, lines []redactionOCRLine, extraMatcher SensitiveMatcherFunc) []image.Rectangle {
+	if len(lines) < 2 || extraMatcher == nil {
+		return rects
+	}
+	for start := 0; start < len(lines); {
+		end := start + 1
+		for end < len(lines) && ocrLineRectsAdjacent(lines[end-1].rect, lines[end].rect) {
+			end++
+		}
+		if end-start >= 2 {
+			combined := make([]rune, 0, 128)
+			mapping := make([]mappedOCRRune, 0, 128)
+			for idx := start; idx < end; idx++ {
+				lineRunes := []rune(lines[idx].text)
+				if len(lineRunes) == 0 {
+					continue
+				}
+				if len(combined) > 0 && isASCIIAlphaNumRune(combined[len(combined)-1]) && isASCIIAlphaNumRune(lineRunes[0]) {
+					combined = append(combined, ' ')
+					mapping = append(mapping, mappedOCRRune{line: -1, offset: -1})
+				}
+				for offset, r := range lineRunes {
+					combined = append(combined, r)
+					mapping = append(mapping, mappedOCRRune{line: idx, offset: offset})
+				}
+			}
+			combinedText := string(combined)
+			for _, sp := range extraMatcher(combinedText) {
+				if sp.Start < 0 || sp.End <= sp.Start || sp.End > len(combinedText) {
+					continue
+				}
+				runeStart := len([]rune(combinedText[:sp.Start]))
+				runeEnd := runeStart + len([]rune(combinedText[sp.Start:sp.End]))
+				if runeEnd > runeStart {
+					rects = appendCrossLineMatchRects(rects, lines, mapping, textMatchRange{start: runeStart, end: runeEnd})
+				}
+			}
+		}
+		start = end
+	}
+	return rects
+}
+
+func isASCIIAlphaNumRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
 func appendCrossLineMatchRects(rects []image.Rectangle, lines []redactionOCRLine, mapping []mappedOCRRune, match textMatchRange) []image.Rectangle {
 	if match.start < 0 || match.start >= len(mapping) || match.end <= match.start {
 		return rects
@@ -1189,6 +1268,9 @@ func appendCrossLineMatchRects(rects []image.Rectangle, lines []redactionOCRLine
 	ranges := []lineMatchRange{}
 	for index := match.start; index < match.end; index++ {
 		position := mapping[index]
+		if position.line < 0 {
+			continue
+		}
 		if len(ranges) == 0 || ranges[len(ranges)-1].line != position.line {
 			ranges = append(ranges, lineMatchRange{line: position.line, start: position.offset, end: position.offset + 1})
 			continue
@@ -1305,11 +1387,12 @@ func textSegmentRect(lineRect image.Rectangle, text string, start int, end int) 
 	if total == 0 {
 		return lineRect
 	}
-	start = clampInt(start, 0, total, 0)
+	start = clampInt(start, 0, total-1, 0)
 	end = clampInt(end, start+1, total, start+1)
+	adv := ocr.ComputeRuneAdvances(runes)
 	width := float64(lineRect.Dx())
-	left := lineRect.Min.X + int(math.Floor(width*float64(start)/float64(total)))
-	right := lineRect.Min.X + int(math.Ceil(width*float64(end)/float64(total)))
+	left := lineRect.Min.X + int(math.Floor(width*adv[start]))
+	right := lineRect.Min.X + int(math.Ceil(width*adv[end]))
 	if right <= left {
 		right = left + max(4, lineRect.Dx()/max(1, total))
 	}
@@ -1355,7 +1438,27 @@ func displayPointForNative(point mygo.Point) mygo.Point {
 }
 
 func physicalToDIPPoint(displays []mygo.Display, point mygo.Point) mygo.Point {
+	if len(displays) == 0 {
+		return point
+	}
+	// In MyGo's mixed-DPI screen space, display origins are anchored at
+	// originPhys / minScale while each display's interior uses its own ScaleFactor.
+	minScale := math.MaxFloat64
+	for i := range displays {
+		sc := displays[i].ScaleFactor
+		if sc <= 0 {
+			sc = 1
+		}
+		if sc < minScale {
+			minScale = sc
+		}
+	}
+	if minScale <= 0 || minScale == math.MaxFloat64 {
+		minScale = 1
+	}
+
 	var best *mygo.Display
+	var bestPhysX, bestPhysY, bestScale float64
 	bestDist := math.MaxFloat64
 	for i := range displays {
 		d := &displays[i]
@@ -1363,12 +1466,13 @@ func physicalToDIPPoint(displays []mygo.Display, point mygo.Point) mygo.Point {
 		if scale <= 0 {
 			scale = 1
 		}
-		physX := float64(d.Bounds.X) * scale
-		physY := float64(d.Bounds.Y) * scale
+		physX := float64(d.Bounds.X) * minScale
+		physY := float64(d.Bounds.Y) * minScale
 		physW := float64(d.Bounds.Width) * scale
 		physH := float64(d.Bounds.Height) * scale
 		if float64(point.X) >= physX && float64(point.X) < physX+physW && float64(point.Y) >= physY && float64(point.Y) < physY+physH {
 			best = d
+			bestPhysX, bestPhysY, bestScale = physX, physY, scale
 			break
 		}
 		dx := math.Max(math.Max(physX-float64(point.X), 0), float64(point.X)-(physX+physW))
@@ -1376,18 +1480,15 @@ func physicalToDIPPoint(displays []mygo.Display, point mygo.Point) mygo.Point {
 		if dist := dx*dx + dy*dy; dist < bestDist {
 			bestDist = dist
 			best = d
+			bestPhysX, bestPhysY, bestScale = physX, physY, scale
 		}
 	}
 	if best == nil {
 		return point
 	}
-	scale := best.ScaleFactor
-	if scale <= 0 {
-		scale = 1
-	}
 	return mygo.Point{
-		X: int(math.Round(float64(point.X) / scale)),
-		Y: int(math.Round(float64(point.Y) / scale)),
+		X: best.Bounds.X + int(math.Round((float64(point.X)-bestPhysX)/bestScale)),
+		Y: best.Bounds.Y + int(math.Round((float64(point.Y)-bestPhysY)/bestScale)),
 	}
 }
 

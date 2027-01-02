@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"fancun/internal/appdb"
@@ -56,6 +57,18 @@ type Service struct {
 	listeners           map[int]func()
 	nextListenID        int
 	rev                 atomic.Uint64
+	auditRev            atomic.Uint64
+
+	wsIndexMu           sync.Mutex
+	wsIndexLocks        map[string]*sync.Mutex
+	indexingCount       atomic.Int32
+
+	runtimeTokMu        sync.Mutex
+	runtimeTokPending   []RedactionEntry
+	runtimeTokFlushCh   chan struct{}
+	runtimeTokStopCh    chan struct{}
+	runtimeTokDoneCh    chan struct{}
+	runtimeTokStopOnce  sync.Once
 
 	watchMu             sync.Mutex
 	watchers            map[string]*workspaceWatcher
@@ -71,7 +84,27 @@ type Service struct {
 	mirrorRunning       bool
 	mirrorStatus        SafeMirrorStatus
 	mirrorStopCh        chan struct{}
+	mirrorPaused        bool
+	mirrorCancelReq     bool
+	mirrorWakeCh        chan struct{}
+	mirrorSyncCancel    context.CancelFunc
+	mirrorSyncDone      chan struct{}
 	onMirrorNotify      func(title, body string)
+
+	// Read-path memoization caches (keyed on s.rev so UI render frames do O(1) work).
+	queryCacheMu           sync.Mutex
+	dictCacheRev           uint64
+	dictCacheValid         bool
+	cachedRedactionEntries []RedactionEntry
+	hitDocsCacheDocsCount  int
+	hitDocsCacheLastIndex  int64
+	hitDocsByPlaintext     map[string]int
+	suggestCacheRev        uint64
+	suggestCacheValid      bool
+	cachedGroupSuggestions []RedactionGroupSuggestion
+	statsCacheRev          uint64
+	statsCacheIndexing     bool
+	statsCacheMap          map[string]ServiceStats
 }
 
 type watchDebounce struct {
@@ -85,6 +118,16 @@ func NewService(ocr OCRProvider) *Service {
 }
 
 func NewServiceWithDir(storageDir string, ocr OCRProvider) *Service {
+	return newServiceWithOptions(storageDir, ocr, true)
+}
+
+// NewServiceHeadless constructs a Service for one-shot CLI / stdio tasks without
+// launching background directory watchers or the Safe Mirror sync loop.
+func NewServiceHeadless(storageDir string, ocr OCRProvider) *Service {
+	return newServiceWithOptions(storageDir, ocr, false)
+}
+
+func newServiceWithOptions(storageDir string, ocr OCRProvider, startBackground bool) *Service {
 	if strings.TrimSpace(storageDir) == "" {
 		storageDir = defaultStorageDir()
 	}
@@ -94,24 +137,29 @@ func NewServiceWithDir(storageDir string, ocr OCRProvider) *Service {
 
 	cipher, _ := newMappingCipher(storageDir)
 	s := &Service{
-		storageDir:    storageDir,
-		dbPath:        filepath.Join(storageDir, "fancun.sqlite"),
-		snapshotDir:   snapDir,
-		ocr:           ocr,
-		cipher:        cipher,
-		docs:          make(map[string]Document),
-		rules:         DefaultBuiltInRules(),
-		mcpConfig:     DefaultMCPConfig(),
-		localModelCfg: DefaultLocalModelConfig(),
-		safeDeskCfg:   DefaultSafeDeskConfig(),
-		listeners:     make(map[int]func()),
-		watchers:      make(map[string]*workspaceWatcher),
-		watchPending:  make(map[string]*watchDebounce),
-		createdDirs:   make(map[string]map[string]struct{}),
+		storageDir:        storageDir,
+		dbPath:            filepath.Join(storageDir, "fancun.sqlite"),
+		snapshotDir:       snapDir,
+		ocr:               ocr,
+		cipher:            cipher,
+		docs:              make(map[string]Document),
+		rules:             DefaultBuiltInRules(),
+		mcpConfig:         DefaultMCPConfig(),
+		localModelCfg:     DefaultLocalModelConfig(),
+		safeDeskCfg:       DefaultSafeDeskConfig(),
+		listeners:         make(map[int]func()),
+		wsIndexLocks:      make(map[string]*sync.Mutex),
+		runtimeTokFlushCh: make(chan struct{}, 1),
+		runtimeTokStopCh:  make(chan struct{}),
+		runtimeTokDoneCh:  make(chan struct{}),
+		watchers:          make(map[string]*workspaceWatcher),
+		watchPending:      make(map[string]*watchDebounce),
+		createdDirs:       make(map[string]map[string]struct{}),
 	}
+	go s.runtimeTokenFlushLoop()
 	s.redactor = NewRedactor(s.rules, nil, nil)
 	s.redactor.SetOnRuntimeToken(func(entry RedactionEntry) {
-		_ = s.persistRuntimeToken(entry)
+		s.enqueueRuntimeToken(entry)
 	})
 	s.localModel = newLocalModelManager(storageDir, s.notifyChange)
 	s.redactor.SetExtraDetector(func(input string) []LocalModelSpan {
@@ -145,10 +193,114 @@ func NewServiceWithDir(storageDir string, ocr OCRProvider) *Service {
 		return filtered
 	})
 	_ = s.loadAllFromDB()
-	_, _ = s.EnsureAstrorderPluginMaterialized()
-	s.startAllWatchers()
-	s.syncMirrorRuntimeState()
+	if startBackground {
+		_, _ = s.EnsureAstrorderPluginMaterialized()
+		s.startAllWatchers()
+		s.syncMirrorRuntimeState()
+	}
 	return s
+}
+
+func (s *Service) enqueueRuntimeToken(entry RedactionEntry) {
+	if !entry.Rehydratable || entry.Category == CatSecret || strings.TrimSpace(entry.Token) == "" || strings.TrimSpace(entry.Plaintext) == "" {
+		return
+	}
+	s.runtimeTokMu.Lock()
+	s.runtimeTokPending = append(s.runtimeTokPending, entry)
+	pendingLen := len(s.runtimeTokPending)
+	s.runtimeTokMu.Unlock()
+	if pendingLen >= 1 {
+		select {
+		case s.runtimeTokFlushCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (s *Service) flushRuntimeTokensNow() {
+	s.runtimeTokMu.Lock()
+	if len(s.runtimeTokPending) == 0 {
+		s.runtimeTokMu.Unlock()
+		return
+	}
+	batch := s.runtimeTokPending
+	s.runtimeTokPending = nil
+	s.runtimeTokMu.Unlock()
+	_ = s.persistRuntimeTokensBatch(batch)
+}
+
+func (s *Service) runtimeTokenFlushLoop() {
+	defer close(s.runtimeTokDoneCh)
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerCh = nil
+		}
+	}
+	for {
+		select {
+		case <-s.runtimeTokStopCh:
+			stopTimer()
+			s.flushRuntimeTokensNow()
+			return
+		case <-s.runtimeTokFlushCh:
+			s.runtimeTokMu.Lock()
+			n := len(s.runtimeTokPending)
+			s.runtimeTokMu.Unlock()
+			if n >= 32 {
+				stopTimer()
+				s.flushRuntimeTokensNow()
+			} else if timer == nil {
+				timer = time.NewTimer(150 * time.Millisecond)
+				timerCh = timer.C
+			}
+		case <-timerCh:
+			timer = nil
+			timerCh = nil
+			s.flushRuntimeTokensNow()
+		}
+	}
+}
+
+func (s *Service) stopRuntimeTokenFlusher() {
+	s.runtimeTokStopOnce.Do(func() {
+		if s.runtimeTokStopCh != nil {
+			close(s.runtimeTokStopCh)
+		}
+		if s.runtimeTokDoneCh != nil {
+			<-s.runtimeTokDoneCh
+		}
+	})
+}
+
+func (s *Service) lockWorkspaceIndex(workspaceID string) func() {
+	s.wsIndexMu.Lock()
+	if s.wsIndexLocks == nil {
+		s.wsIndexLocks = make(map[string]*sync.Mutex)
+	}
+	mu, ok := s.wsIndexLocks[workspaceID]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.wsIndexLocks[workspaceID] = mu
+	}
+	s.wsIndexMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (s *Service) invalidateHitDocsCache() {
+	s.queryCacheMu.Lock()
+	s.hitDocsByPlaintext = nil
+	s.dictCacheValid = false
+	s.queryCacheMu.Unlock()
 }
 
 func (s *Service) Subscribe(fn func()) func() {
@@ -174,8 +326,22 @@ func (s *Service) Revision() uint64 {
 	return s.rev.Load()
 }
 
+func (s *Service) AuditRevision() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.auditRev.Load()
+}
+
 func (s *Service) notifyChange() {
 	s.rev.Add(1)
+	s.notifyUIOnly()
+}
+
+// notifyUIOnly invokes registered UI listeners without bumping data revision s.rev,
+// used by high-frequency background progress/status ticks (mirror sync, compliance logs)
+// so read-side document/dictionary/stats caches stay warm while progress bars repaint live.
+func (s *Service) notifyUIOnly() {
 	s.listenersMu.Lock()
 	cbs := make([]func(), 0, len(s.listeners))
 	for _, fn := range s.listeners {
@@ -191,6 +357,7 @@ func (s *Service) Close() {
 	s.stopMirrorRuntime()
 	s.stopAllWatchers()
 	s.StopMCP()
+	s.stopRuntimeTokenFlusher()
 	if s.localModel != nil {
 		s.localModel.Close()
 	}
@@ -377,6 +544,7 @@ func (s *Service) SyncWorkspacePath(workspaceID, relPath string) (needsFullScan 
 		if len(removedIDs) == 0 {
 			return false
 		}
+		s.invalidateHitDocsCache()
 		_ = s.withDB(func(conn *sqlite.Conn) error {
 			return appdb.Immediate(conn, func() error {
 				for _, id := range removedIDs {
@@ -458,6 +626,7 @@ func (s *Service) SyncWorkspacePath(workspaceID, relPath string) (needsFullScan 
 	s.docs[doc.ID] = doc
 	s.recountWorkspaceDocsLocked()
 	s.mu.Unlock()
+	s.invalidateHitDocsCache()
 	_ = s.persistDocument(doc)
 	s.notifyChange()
 	return false
@@ -609,7 +778,15 @@ func (s *Service) RemoveWorkspace(workspaceID string) error {
 		}
 	}
 	s.pinned = keptPins
+	keptPolicies := make([]DirPolicy, 0, len(s.dirPolicies))
+	for _, pol := range s.dirPolicies {
+		if pol.WorkspaceID != workspaceID {
+			keptPolicies = append(keptPolicies, pol)
+		}
+	}
+	s.dirPolicies = keptPolicies
 	s.mu.Unlock()
+	s.invalidateHitDocsCache()
 
 	if err := s.withDB(func(conn *sqlite.Conn) error {
 		return appdb.Immediate(conn, func() error {
@@ -647,6 +824,9 @@ func (s *Service) IndexAllAsync() {
 }
 
 func (s *Service) IndexWorkspace(workspaceID string) error {
+	unlockWS := s.lockWorkspaceIndex(workspaceID)
+	defer unlockWS()
+
 	s.mu.Lock()
 	var ws Workspace
 	found := false
@@ -661,7 +841,7 @@ func (s *Service) IndexWorkspace(workspaceID string) error {
 		s.mu.Unlock()
 		return errors.New("未找到指定工作区")
 	}
-	s.indexing = true
+	s.indexing = s.indexingCount.Add(1) > 0
 	existingByRel := make(map[string]Document)
 	for _, d := range s.docs {
 		if d.WorkspaceID == workspaceID {
@@ -673,9 +853,10 @@ func (s *Service) IndexWorkspace(workspaceID string) error {
 
 	defer func() {
 		s.mu.Lock()
-		s.indexing = false
+		s.indexing = s.indexingCount.Add(-1) > 0
 		s.lastIndexAt = time.Now()
 		s.mu.Unlock()
+		s.invalidateHitDocsCache()
 		s.notifyChange()
 	}()
 
@@ -683,6 +864,7 @@ func (s *Service) IndexWorkspace(workspaceID string) error {
 	seenDirs := make(map[string]struct{})
 	var updated []Document
 	nowUnix := time.Now().Unix()
+	needDocParseUpgrade := nativeDocParseAvailable() && !s.hasDocParseUpgradeIndexed(workspaceID)
 
 	_ = filepath.WalkDir(ws.RootPath, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -725,7 +907,13 @@ func (s *Service) IndexWorkspace(workspaceID string) error {
 		size := info.Size()
 
 		kind, ext := ClassifyDocKind(name)
-		if prev, ok := existingByRel[rel]; ok && prev.ModTime == modTime && prev.Size == size && prev.CloudOnly == cloudOnly && prev.Kind == kind && !(ext == ".docx" && strings.Contains(prev.ExtractedText, "PAGEREF _Toc")) {
+		forceNativeUpgrade := false
+		if needDocParseUpgrade && (ext == ".pdf" || ext == ".doc" || ext == ".xls" || ext == ".xlsb" || ext == ".ppt" || ext == ".odt" || ext == ".ods" || ext == ".odp" || ext == ".epub") {
+			if prev, ok := existingByRel[rel]; ok && !prev.OCRIndexed && !cloudOnly {
+				forceNativeUpgrade = true
+			}
+		}
+		if prev, ok := existingByRel[rel]; ok && !forceNativeUpgrade && prev.ModTime == modTime && prev.Size == size && prev.CloudOnly == cloudOnly && prev.Kind == kind && !(ext == ".docx" && strings.Contains(prev.ExtractedText, "PAGEREF _Toc")) {
 			return nil
 		}
 
@@ -758,9 +946,11 @@ func (s *Service) IndexWorkspace(workspaceID string) error {
 			doc.Note = prev.Note
 			doc.Starred = prev.Starred
 			doc.MCPReadCount = prev.MCPReadCount
-			if kind == KindImage && prev.OCRIndexed && prev.ModTime == modTime {
+			if (kind == KindImage || kind == KindPDF) && prev.OCRIndexed && prev.ModTime == modTime {
 				doc.ExtractedText = prev.ExtractedText
 				doc.Excerpt = prev.Excerpt
+				doc.Outline = prev.Outline
+				doc.PageCount = prev.PageCount
 				doc.OCRIndexed = true
 			}
 		}
@@ -839,6 +1029,9 @@ INSERT OR REPLACE INTO wd_documents(
 			})
 		})
 	})
+	if err == nil && needDocParseUpgrade {
+		s.markDocParseUpgradeIndexed(workspaceID)
+	}
 	return err
 }
 
@@ -897,6 +1090,7 @@ func (s *Service) reindexSingleDoc(ws Workspace, fullPath string) (Document, err
 	s.docs[doc.ID] = doc
 	s.recountWorkspaceDocsLocked()
 	s.mu.Unlock()
+	s.invalidateHitDocsCache()
 	_ = s.persistDocument(doc)
 	s.notifyChange()
 	return doc, nil
@@ -917,6 +1111,20 @@ func (s *Service) recountWorkspaceDocsLocked() {
 // -----------------------------------------------------------------------------
 
 func (s *Service) Stats(workspaceID string) ServiceStats {
+	curRev := s.rev.Load()
+	s.mu.RLock()
+	indexing := s.indexing
+	s.mu.RUnlock()
+
+	s.queryCacheMu.Lock()
+	if s.statsCacheMap != nil && s.statsCacheRev == curRev && s.statsCacheIndexing == indexing {
+		if cached, ok := s.statsCacheMap[workspaceID]; ok {
+			s.queryCacheMu.Unlock()
+			return cached
+		}
+	}
+	s.queryCacheMu.Unlock()
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	st := ServiceStats{
@@ -955,6 +1163,14 @@ func (s *Service) Stats(workspaceID string) ServiceStats {
 			st.VersionGroups++
 		}
 	}
+	s.queryCacheMu.Lock()
+	if s.statsCacheMap == nil || s.statsCacheRev != curRev || s.statsCacheIndexing != st.Indexing {
+		s.statsCacheMap = make(map[string]ServiceStats, 4)
+		s.statsCacheRev = curRev
+		s.statsCacheIndexing = st.Indexing
+	}
+	s.statsCacheMap[workspaceID] = st
+	s.queryCacheMu.Unlock()
 	return st
 }
 
@@ -1389,6 +1605,29 @@ func (s *Service) RunDocumentOCR(docID string) (Document, error) {
 	if d.CloudOnly {
 		return Document{}, errors.New("纯云端文件请先在本地同步后再执行 OCR")
 	}
+	if d.Kind == KindPDF {
+		extDoc, err := ExtractPDFWithOCR(d.FullPath, s.ocr)
+		if err != nil {
+			return d, err
+		}
+		s.mu.Lock()
+		d = s.docs[docID]
+		d.ExtractedText = strings.TrimSpace(extDoc.Text)
+		d.Excerpt = firstNonEmpty(extDoc.Excerpt, buildExcerpt(d.ExtractedText, 180))
+		if len(extDoc.Outline) > 0 {
+			d.Outline = extDoc.Outline
+		}
+		if extDoc.PageCount > 0 {
+			d.PageCount = extDoc.PageCount
+		}
+		d.OCRIndexed = true
+		s.docs[docID] = d
+		s.mu.Unlock()
+		s.invalidateHitDocsCache()
+		_ = s.persistDocument(d)
+		s.notifyChange()
+		return d, nil
+	}
 	res := s.ocr.RecognizeImagePath(d.FullPath)
 	if !res.OK {
 		return d, errors.New(firstNonEmpty(res.Error, "OCR 识别失败"))
@@ -1401,6 +1640,7 @@ func (s *Service) RunDocumentOCR(docID string) (Document, error) {
 	d.OCRIndexed = true
 	s.docs[docID] = d
 	s.mu.Unlock()
+	s.invalidateHitDocsCache()
 	_ = s.persistDocument(d)
 	s.notifyChange()
 	return d, nil
@@ -1434,26 +1674,88 @@ func enrichRedactionEntry(e RedactionEntry) RedactionEntry {
 }
 
 func (s *Service) RedactionEntries() []RedactionEntry {
+	curRev := s.rev.Load()
+	s.queryCacheMu.Lock()
+	if s.dictCacheValid && s.dictCacheRev == curRev {
+		out := make([]RedactionEntry, len(s.cachedRedactionEntries))
+		copy(out, s.cachedRedactionEntries)
+		s.queryCacheMu.Unlock()
+		return out
+	}
+	s.queryCacheMu.Unlock()
+
 	s.mu.RLock()
 	entries := make([]RedactionEntry, len(s.dictEntries))
 	copy(entries, s.dictEntries)
-	docs := make([]Document, 0, len(s.docs))
-	for _, d := range s.docs {
-		docs = append(docs, d)
-	}
+	docsCount := len(s.docs)
+	lastIdx := s.lastIndexAt.UnixNano()
 	s.mu.RUnlock()
+
+	// Reuse per-plaintext HitDocs cache whenever the document corpus hasn't changed,
+	// so editing dictionary aliases/categories never rescans thousands of documents.
+	s.queryCacheMu.Lock()
+	hitMap := s.hitDocsByPlaintext
+	if hitMap == nil || s.hitDocsCacheDocsCount != docsCount || s.hitDocsCacheLastIndex != lastIdx {
+		hitMap = make(map[string]int, len(entries))
+		s.hitDocsByPlaintext = hitMap
+		s.hitDocsCacheDocsCount = docsCount
+		s.hitDocsCacheLastIndex = lastIdx
+	}
+	var missingNeedles []string
+	missingSet := make(map[string]struct{})
+	for _, e := range entries {
+		if _, ok := hitMap[e.Plaintext]; !ok {
+			if _, queued := missingSet[e.Plaintext]; !queued {
+				missingSet[e.Plaintext] = struct{}{}
+				missingNeedles = append(missingNeedles, e.Plaintext)
+			}
+		}
+	}
+	s.queryCacheMu.Unlock()
+
+	if len(missingNeedles) > 0 {
+		s.mu.RLock()
+		docs := make([]Document, 0, len(s.docs))
+		for _, d := range s.docs {
+			docs = append(docs, d)
+		}
+		s.mu.RUnlock()
+
+		computed := make(map[string]int, len(missingNeedles))
+		for _, needle := range missingNeedles {
+			hits := 0
+			for _, d := range docs {
+				if strings.Contains(d.ExtractedText, needle) || strings.Contains(d.Name, needle) {
+					hits++
+				}
+			}
+			computed[needle] = hits
+		}
+		s.queryCacheMu.Lock()
+		if s.hitDocsCacheDocsCount == docsCount && s.hitDocsCacheLastIndex == lastIdx {
+			for k, v := range computed {
+				s.hitDocsByPlaintext[k] = v
+			}
+		}
+		hitMap = make(map[string]int, len(s.hitDocsByPlaintext))
+		for k, v := range s.hitDocsByPlaintext {
+			hitMap[k] = v
+		}
+		s.queryCacheMu.Unlock()
+	} else {
+		s.queryCacheMu.Lock()
+		snap := make(map[string]int, len(s.hitDocsByPlaintext))
+		for k, v := range s.hitDocsByPlaintext {
+			snap[k] = v
+		}
+		s.queryCacheMu.Unlock()
+		hitMap = snap
+	}
 
 	groupMinCreated := make(map[string]int64, len(entries))
 	for i := range entries {
 		entries[i] = enrichRedactionEntry(entries[i])
-		needle := entries[i].Plaintext
-		hits := 0
-		for _, d := range docs {
-			if strings.Contains(d.ExtractedText, needle) || strings.Contains(d.Name, needle) {
-				hits++
-			}
-		}
-		entries[i].HitDocs = hits
+		entries[i].HitDocs = hitMap[entries[i].Plaintext]
 		gk := entries[i].GroupKey
 		if gk == "" {
 			gk = entries[i].ID
@@ -1481,18 +1783,45 @@ func (s *Service) RedactionEntries() []RedactionEntry {
 		if entries[i].IsGroupAlias != entries[j].IsGroupAlias {
 			return !entries[i].IsGroupAlias
 		}
-		_, _, ai, _ := ParseTokenParts(entries[i].Token)
-		_, _, aj, _ := ParseTokenParts(entries[j].Token)
+		ai := TokenGroupSortSeq(entries[i].Token)
+		aj := TokenGroupSortSeq(entries[j].Token)
 		if ai != aj {
 			return ai < aj
 		}
 		return entries[i].Token < entries[j].Token
 	})
+
+	s.queryCacheMu.Lock()
+	s.dictCacheRev = curRev
+	s.dictCacheValid = true
+	s.cachedRedactionEntries = make([]RedactionEntry, len(entries))
+	copy(s.cachedRedactionEntries, entries)
+	s.queryCacheMu.Unlock()
 	return entries
 }
 
 func (s *Service) AddRedactionEntry(plaintext string, cat RedactionCategory, rehydratable bool) (RedactionEntry, error) {
 	return s.AddRedactionEntryWithOptions(plaintext, cat, "", "personal", rehydratable)
+}
+
+// AddRedactionEntryIfMissing inserts a redaction entry only when no entry with the same
+// plaintext exists yet. Unlike AddRedactionEntryWithOptions, it never overwrites an existing
+// entry's category, group, or token (safe for one-time legacy migrations).
+func (s *Service) AddRedactionEntryIfMissing(plaintext string, cat RedactionCategory, source string, rehydratable bool) (RedactionEntry, bool, error) {
+	plaintext = strings.TrimSpace(plaintext)
+	if plaintext == "" {
+		return RedactionEntry{}, false, errors.New("敏感词明文不能为空")
+	}
+	s.mu.RLock()
+	for _, e := range s.dictEntries {
+		if e.Plaintext == plaintext {
+			s.mu.RUnlock()
+			return e, false, nil
+		}
+	}
+	s.mu.RUnlock()
+	entry, err := s.AddRedactionEntryWithOptions(plaintext, cat, "", source, rehydratable)
+	return entry, err == nil, err
 }
 
 // AddRedactionEntryWithOptions adds or updates a curated redaction entry with an optional
@@ -1669,7 +1998,7 @@ func (s *Service) AddRedactionGroup(plaintexts []string, cat RedactionCategory, 
 		base = TokenGroupBase(firstLead)
 	}
 
-	leadTok := "⟪" + base + "⟫"
+	leadTok := groupRootTokenForBase(base)
 	hasToken := func(tok string) bool {
 		for _, e := range s.dictEntries {
 			if e.Token == tok {
@@ -1814,7 +2143,7 @@ func (s *Service) GroupRedactionEntries(entryIDs []string, targetBase string) (s
 		}
 	}
 
-	leadTok := "⟪" + base + "⟫"
+	leadTok := groupRootTokenForBase(base)
 	hasToken := func(tok string) bool {
 		for _, e := range s.dictEntries {
 			if e.Token == tok {
@@ -1898,6 +2227,16 @@ func (s *Service) UngroupRedactionEntry(entryID string) (RedactionEntry, error) 
 // substring/alias relationships (e.g. "国联", "无锡国联", "国联集团", "无锡国联集团") so users can
 // merge them under a single entity prefix in one click.
 func (s *Service) AutoSuggestRedactionGroups() []RedactionGroupSuggestion {
+	curRev := s.rev.Load()
+	s.queryCacheMu.Lock()
+	if s.suggestCacheValid && s.suggestCacheRev == curRev {
+		out := make([]RedactionGroupSuggestion, len(s.cachedGroupSuggestions))
+		copy(out, s.cachedGroupSuggestions)
+		s.queryCacheMu.Unlock()
+		return out
+	}
+	s.queryCacheMu.Unlock()
+
 	s.mu.RLock()
 	entries := make([]RedactionEntry, len(s.dictEntries))
 	copy(entries, s.dictEntries)
@@ -1998,6 +2337,12 @@ func (s *Service) AutoSuggestRedactionGroups() []RedactionGroupSuggestion {
 		}
 		return out[i].BaseKey < out[j].BaseKey
 	})
+	s.queryCacheMu.Lock()
+	s.suggestCacheRev = curRev
+	s.suggestCacheValid = true
+	s.cachedGroupSuggestions = make([]RedactionGroupSuggestion, len(out))
+	copy(s.cachedGroupSuggestions, out)
+	s.queryCacheMu.Unlock()
 	return out
 }
 
@@ -2028,36 +2373,295 @@ func (s *Service) UpdateRedactionEntryWithAlias(id string, plaintext string, cat
 		return RedactionEntry{}, errors.New("词条不存在")
 	}
 	entry := s.dictEntries[idx]
+	oldToken := entry.Token
+	oldBase := TokenGroupBase(oldToken)
+	oldIsRoot := oldBase != "" && !TokenIsGroupAlias(oldToken)
+
+	// Find child alias indices belonging to this root entry before mutating.
+	var childIndices []int
+	if oldIsRoot {
+		for i, other := range s.dictEntries {
+			if i != idx && TokenIsGroupAlias(other.Token) && TokenGroupBase(other.Token) == oldBase {
+				childIndices = append(childIndices, i)
+			}
+		}
+	}
+	// If this standalone entry uniquely matches an orphaned alias group (e.g. root drifted
+	// earlier while its `_001`/`_002`/`_003` children stayed orphaned), adopt them cleanly.
+	if len(childIndices) == 0 && !TokenIsGroupAlias(oldToken) {
+		if orphanBase := findOrphanedGroupBase(s.dictEntries, id, plaintext, cat); orphanBase != "" {
+			for i, other := range s.dictEntries {
+				if i != idx && TokenIsGroupAlias(other.Token) && TokenGroupBase(other.Token) == orphanBase {
+					childIndices = append(childIndices, i)
+				}
+			}
+		}
+	}
+	sort.SliceStable(childIndices, func(a, b int) bool {
+		sa := TokenGroupSortSeq(s.dictEntries[childIndices[a]].Token)
+		sb := TokenGroupSortSeq(s.dictEntries[childIndices[b]].Token)
+		if sa != sb {
+			return sa < sb
+		}
+		return s.dictEntries[childIndices[a]].Token < s.dictEntries[childIndices[b]].Token
+	})
+
+	memberSet := make(map[string]struct{}, 1+len(childIndices))
+	memberSet[id] = struct{}{}
+	for _, ci := range childIndices {
+		memberSet[s.dictEntries[ci].ID] = struct{}{}
+	}
+	tokenConflictsOutsideGroup := func(tok string) bool {
+		for _, other := range s.dictEntries {
+			if _, inGroup := memberSet[other.ID]; inGroup {
+				continue
+			}
+			if other.Token == tok {
+				return true
+			}
+		}
+		return false
+	}
+
 	entry.Plaintext = plaintext
 	entry.Category = cat
 	entry.Rehydratable = rehydratable
 	entry.BuiltIn = false
+	changedEntries := make([]RedactionEntry, 0, 1+len(childIndices))
+
+	syncChildrenToBase := func(newBase string) error {
+		if len(childIndices) == 0 || newBase == "" {
+			return nil
+		}
+		planned := make([]string, len(childIndices))
+		for n := range childIndices {
+			tok := groupAliasTokenForBase(newBase, n+1)
+			if tokenConflictsOutsideGroup(tok) {
+				return fmt.Errorf("同组派生令牌 %s 已被其他词条使用", tok)
+			}
+			planned[n] = tok
+		}
+		for n, ci := range childIndices {
+			ch := s.dictEntries[ci]
+			ch.Category = cat
+			if cat == CatSecret {
+				ch.Rehydratable = false
+			} else {
+				ch.Rehydratable = rehydratable
+			}
+			ch.Token = planned[n]
+			ch = enrichRedactionEntry(ch)
+			s.dictEntries[ci] = ch
+			changedEntries = append(changedEntries, ch)
+		}
+		return nil
+	}
+
 	if updateAlias {
 		desired := FormatSemanticToken(semanticAlias)
 		if desired != "" {
-			for _, other := range s.dictEntries {
-				if other.ID != id && other.Token == desired {
-					s.mu.Unlock()
-					return RedactionEntry{}, fmt.Errorf("语义代号 %s 已被其他词条使用", desired)
+			// When editing a group root with children, ensure the root itself gets `_001`
+			// so children cleanly follow as `_002`, `_003`, ... under the same semantic base.
+			if len(childIndices) > 0 {
+				if semBase := TokenGroupBase(desired); semBase != "" && !isCodedGroupBase(semBase) {
+					desired = groupRootTokenForBase(semBase)
 				}
+			}
+			if tokenConflictsOutsideGroup(desired) {
+				s.mu.Unlock()
+				return RedactionEntry{}, fmt.Errorf("语义代号 %s 已被其他词条使用", desired)
+			}
+			if err := syncChildrenToBase(TokenGroupBase(desired)); err != nil {
+				s.mu.Unlock()
+				return RedactionEntry{}, err
 			}
 			entry.Token = desired
 		} else {
-			entry.Token = nextTokenForEntries(s.dictEntries, cat)
+			if reclaimed := findOrphanedGroupRootToken(s.dictEntries, id, plaintext, cat); reclaimed != "" {
+				entry.Token = reclaimed
+			} else if !tokenMatchesCategory(entry.Token, cat) || IsSemanticToken(entry.Token) {
+				entry.Token = nextTokenForEntries(s.dictEntries, cat)
+			}
+			if err := syncChildrenToBase(TokenGroupBase(entry.Token)); err != nil {
+				s.mu.Unlock()
+				return RedactionEntry{}, err
+			}
 		}
 	} else if !tokenMatchesCategory(entry.Token, cat) {
-		entry.Token = nextTokenForEntries(s.dictEntries, cat)
+		if reclaimed := findOrphanedGroupRootToken(s.dictEntries, id, plaintext, cat); reclaimed != "" {
+			entry.Token = reclaimed
+		} else {
+			entry.Token = nextTokenForEntries(s.dictEntries, cat)
+		}
+		_ = syncChildrenToBase(TokenGroupBase(entry.Token))
+	} else if len(childIndices) > 0 && TokenGroupBase(entry.Token) != "" {
+		// Re-sync children if an orphaned group was adopted or category/rehydratable changed.
+		_ = syncChildrenToBase(TokenGroupBase(entry.Token))
 	}
+
 	entry = enrichRedactionEntry(entry)
 	s.dictEntries[idx] = entry
+	changedEntries = append([]RedactionEntry{entry}, changedEntries...)
 	entries := append([]RedactionEntry(nil), s.dictEntries...)
 	rules := s.rules
 	s.mu.Unlock()
 
 	s.redactor.Reload(rules, entries)
-	err := s.persistRedactionEntry(entry)
+	err := s.persistRedactionEntriesBatch(changedEntries)
 	s.notifyChange()
 	return entry, err
+}
+
+func findOrphanedGroupBase(entries []RedactionEntry, excludeID, plaintext string, cat RedactionCategory) string {
+	tok := findOrphanedGroupRootToken(entries, excludeID, plaintext, cat)
+	return TokenGroupBase(tok)
+}
+
+// findOrphanedGroupRootToken looks for an entity group base (e.g. "ORG_001") that has child
+// alias tokens ("⟪ORG_001_001⟫", ...) in category `cat` but no root token ("⟪ORG_001⟫"),
+// where every child alias plaintext contains `plaintext` (case-insensitive, >= 2 runes).
+func findOrphanedGroupRootToken(entries []RedactionEntry, excludeID, plaintext string, cat RedactionCategory) string {
+	needle := strings.ToLower(strings.TrimSpace(plaintext))
+	if len([]rune(needle)) < 2 {
+		return ""
+	}
+	rootPresent := make(map[string]bool)
+	aliasesByBase := make(map[string][]RedactionEntry)
+	for _, e := range entries {
+		if e.ID == excludeID {
+			continue
+		}
+		base := TokenGroupBase(e.Token)
+		if base == "" {
+			continue
+		}
+		if !TokenIsGroupAlias(e.Token) {
+			rootPresent[base] = true
+			continue
+		}
+		if tokenMatchesCategory(e.Token, cat) {
+			aliasesByBase[base] = append(aliasesByBase[base], e)
+		}
+	}
+	var candidates []string
+	for base, aliases := range aliasesByBase {
+		if rootPresent[base] || len(aliases) == 0 {
+			continue
+		}
+		allContain := true
+		for _, a := range aliases {
+			if !strings.Contains(strings.ToLower(strings.TrimSpace(a.Plaintext)), needle) {
+				allContain = false
+				break
+			}
+		}
+		if allContain {
+			candidates = append(candidates, base)
+		}
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	sort.Strings(candidates)
+	return "⟪" + candidates[0] + "⟫"
+}
+
+// repairOrphanedGroupRoots repairs any standalone entry whose token drifted away from its
+// orphaned child alias group (e.g. ORG_021 alongside orphaned ORG_001_001/002/003).
+// Returns the indices of repaired entries.
+func repairOrphanedGroupRoots(entries []RedactionEntry) []int {
+	rootPresent := make(map[string]bool)
+	aliasesByBase := make(map[string][]RedactionEntry)
+	for _, e := range entries {
+		base := TokenGroupBase(e.Token)
+		if base == "" {
+			continue
+		}
+		if !TokenIsGroupAlias(e.Token) {
+			rootPresent[base] = true
+		} else {
+			aliasesByBase[base] = append(aliasesByBase[base], e)
+		}
+	}
+	hasChildren := make(map[string]bool, len(aliasesByBase))
+	for base := range aliasesByBase {
+		hasChildren[base] = true
+	}
+
+	var bases []string
+	for base, aliases := range aliasesByBase {
+		if !rootPresent[base] && len(aliases) > 0 {
+			bases = append(bases, base)
+		}
+	}
+	sort.Strings(bases)
+
+	var repaired []int
+	for _, base := range bases {
+		aliases := aliasesByBase[base]
+		cat := aliases[0].Category
+		matchIdx := -1
+		ambiguous := false
+		for i, e := range entries {
+			if e.Category != cat || TokenIsGroupAlias(e.Token) {
+				continue
+			}
+			if eb := TokenGroupBase(e.Token); eb != "" && hasChildren[eb] {
+				continue // already root of another group
+			}
+			needle := strings.ToLower(strings.TrimSpace(e.Plaintext))
+			if len([]rune(needle)) < 2 {
+				continue
+			}
+			allContain := true
+			for _, a := range aliases {
+				if !strings.Contains(strings.ToLower(strings.TrimSpace(a.Plaintext)), needle) {
+					allContain = false
+					break
+				}
+			}
+			if allContain {
+				if matchIdx >= 0 {
+					ambiguous = true
+					break
+				}
+				matchIdx = i
+			}
+		}
+		if matchIdx >= 0 && !ambiguous {
+			if IsSemanticToken(entries[matchIdx].Token) {
+				// Preserve user-chosen semantic alias (e.g. `⟪集团总部⟫` -> `⟪集团总部_001⟫`)
+				// and re-attach orphaned children as `⟪集团总部_002⟫`, `⟪集团总部_003⟫`, ...
+				rootTok := FormatSemanticToken(entries[matchIdx].Token)
+				semBase := TokenGroupBase(rootTok)
+				entries[matchIdx].Token = groupRootTokenForBase(semBase)
+				entries[matchIdx] = enrichRedactionEntry(entries[matchIdx])
+				repaired = append(repaired, matchIdx)
+
+				var orphanIdxs []int
+				for i, e := range entries {
+					if i != matchIdx && TokenIsGroupAlias(e.Token) && TokenGroupBase(e.Token) == base {
+						orphanIdxs = append(orphanIdxs, i)
+					}
+				}
+				sort.SliceStable(orphanIdxs, func(a, b int) bool {
+					return TokenGroupSortSeq(entries[orphanIdxs[a]].Token) < TokenGroupSortSeq(entries[orphanIdxs[b]].Token)
+				})
+				for n, oi := range orphanIdxs {
+					entries[oi].Token = groupAliasTokenForBase(semBase, n+1)
+					entries[oi] = enrichRedactionEntry(entries[oi])
+					repaired = append(repaired, oi)
+				}
+				rootPresent[semBase] = true
+			} else {
+				entries[matchIdx].Token = groupRootTokenForBase(base)
+				entries[matchIdx] = enrichRedactionEntry(entries[matchIdx])
+				rootPresent[base] = true
+				repaired = append(repaired, matchIdx)
+			}
+		}
+	}
+	return repaired
 }
 
 func (s *Service) DeleteRedactionEntry(id string) error {
@@ -2380,6 +2984,20 @@ func (s *Service) OverwriteDocumentFile(
 		return Document{}, OverwriteSnapshot{}, errors.New("安全护栏拒绝覆盖可执行或脚本类型文件")
 	}
 
+	if s.isPathExcluded(ws.ID, targetRel) {
+		msg := "目标路径位于已排除目录 · 已拦截"
+		s.recordAudit(AuditEntry{
+			ClientName:    clientName,
+			Tool:          "docs_overwrite_file",
+			DocID:         docID,
+			TargetDisplay: targetRel,
+			RelPath:       targetRel,
+			Status:        "denied",
+			Detail:        msg,
+		})
+		return Document{}, OverwriteSnapshot{}, errors.New(msg)
+	}
+
 	access := s.ResolveDirAccess(ws.ID, targetRel)
 	if access != AccessReadWrite {
 		msg := "目录策略禁止写入"
@@ -2494,9 +3112,12 @@ func (s *Service) OverwriteDocumentFile(
 
 	s.mu.Lock()
 	s.snapshots = append([]OverwriteSnapshot{snap}, s.snapshots...)
-	s.pruneSnapshotsLocked(docID, cfg.SnapshotKeep)
+	prunedIDs := s.pruneSnapshotsLocked(docID, cfg.SnapshotKeep)
 	s.mu.Unlock()
 	_ = s.persistSnapshot(snap)
+	if len(prunedIDs) > 0 {
+		_ = s.deleteSnapshotsByIDs(prunedIDs)
+	}
 
 	s.recordAudit(AuditEntry{
 		ClientName:    clientName,
@@ -2616,14 +3237,16 @@ func (s *Service) recordAudit(entry AuditEntry) {
 	}
 	s.mu.Unlock()
 	_ = s.persistAudit(entry)
-	s.notifyChange()
+	s.auditRev.Add(1)
+	s.notifyUIOnly()
 }
 
-func (s *Service) pruneSnapshotsLocked(docID string, keep int) {
+func (s *Service) pruneSnapshotsLocked(docID string, keep int) []string {
 	if keep <= 0 {
 		keep = 20
 	}
 	count := 0
+	var prunedIDs []string
 	kept := make([]OverwriteSnapshot, 0, len(s.snapshots))
 	for _, snap := range s.snapshots {
 		if snap.DocID == docID {
@@ -2632,12 +3255,14 @@ func (s *Service) pruneSnapshotsLocked(docID string, keep int) {
 				if snap.BackupPath != "" {
 					_ = os.Remove(snap.BackupPath)
 				}
+				prunedIDs = append(prunedIDs, snap.ID)
 				continue
 			}
 		}
 		kept = append(kept, snap)
 	}
 	s.snapshots = kept
+	return prunedIDs
 }
 
 // -----------------------------------------------------------------------------
@@ -2728,13 +3353,37 @@ func matchDocument(d Document, terms []string, scope string) (SearchHit, bool) {
 }
 
 func extractMatchSnippet(text, term string, maxRunes int) string {
-	lower := strings.ToLower(text)
-	idx := strings.Index(lower, strings.ToLower(term))
-	if idx < 0 {
+	termRunes := []rune(strings.ToLower(term))
+	if len(termRunes) == 0 || text == "" {
 		return ""
 	}
 	runes := []rune(text)
-	runeIdx := len([]rune(text[:idx]))
+	if len(runes) < len(termRunes) {
+		return ""
+	}
+	// Rune-safe case-insensitive search so Unicode case-folding (e.g. Turkish İ -> i\u0307)
+	// can never produce out-of-bounds byte offsets on the original string.
+	runeIdx := -1
+	limit := len(runes) - len(termRunes)
+	for i := 0; i <= limit; i++ {
+		if unicode.ToLower(runes[i]) != termRunes[0] {
+			continue
+		}
+		matched := true
+		for j := 1; j < len(termRunes); j++ {
+			if unicode.ToLower(runes[i+j]) != termRunes[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			runeIdx = i
+			break
+		}
+	}
+	if runeIdx < 0 {
+		return ""
+	}
 	start := runeIdx - 32
 	if start < 0 {
 		start = 0
@@ -2800,9 +3449,38 @@ func isSafeOverwriteExtension(path string) bool {
 	}
 }
 
+func resolveRealPathWithAncestors(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Abs(resolved)
+	}
+	// Walk up to the nearest existing ancestor and resolve symlinks there, then re-append tail.
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Abs(filepath.Join(parts...))
+		}
+	}
+}
+
 func isPathInsideRoot(target, root string) bool {
-	absRoot, err1 := filepath.Abs(root)
-	absTarget, err2 := filepath.Abs(target)
+	absRoot, err1 := resolveRealPathWithAncestors(root)
+	absTarget, err2 := resolveRealPathWithAncestors(target)
 	if err1 != nil || err2 != nil {
 		return false
 	}

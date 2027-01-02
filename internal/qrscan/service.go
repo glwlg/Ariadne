@@ -1,8 +1,10 @@
 package qrscan
 
 import (
+	"bytes"
 	"fmt"
 	"image"
+	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"os"
@@ -14,6 +16,8 @@ import (
 
 	"github.com/makiuchi-d/gozxing"
 	"github.com/makiuchi-d/gozxing/qrcode"
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/webp"
 )
 
 type CaptureProvider interface {
@@ -39,6 +43,8 @@ type Service struct {
 	captures CaptureProvider
 	last     Result
 }
+
+var captureCurrentScreenForQR = capturehistory.CaptureScreenPNGFast
 
 func NewService(captures CaptureProvider) *Service {
 	return &Service{captures: captures}
@@ -71,32 +77,24 @@ func (s *Service) DecodeCapture(captureID string) Result {
 	return s.record(result)
 }
 
+// DecodeCurrentScreen captures the current screen directly in memory without
+// polluting capturehistory with transient scan screenshots.
 func (s *Service) DecodeCurrentScreen() Result {
-	if s.captures == nil {
-		return s.record(Result{OK: false, Error: "截图历史服务不可用", DecodedAt: time.Now().Unix()})
+	raw, bounds, err := captureCurrentScreenForQR()
+	if err != nil {
+		return s.record(Result{OK: false, Source: "current_screen", Error: err.Error(), DecodedAt: time.Now().Unix()})
 	}
-	status := s.captures.CaptureScreen("qr_scan")
-	if status.LastCaptureError != "" {
-		return s.record(Result{OK: false, Source: "current_screen", Error: status.LastCaptureError, DecodedAt: time.Now().Unix()})
+	if len(raw) == 0 {
+		return s.record(Result{OK: false, Source: "current_screen", Error: "屏幕捕获返回空图像", DecodedAt: time.Now().Unix()})
 	}
-	var newest capturehistory.Entry
-	for _, entry := range status.Entries {
-		if entry.Source != "qr_scan" {
-			continue
-		}
-		if newest.ID == "" || entry.CreatedAt > newest.CreatedAt {
-			newest = entry
-		}
-	}
-	if newest.ID == "" {
-		return s.record(Result{OK: false, Source: "current_screen", Error: "截图服务未返回二维码识别记录", DecodedAt: time.Now().Unix()})
-	}
-	result := decodeImagePath(newest.ImagePath)
+	result := decodeImageBytes(raw)
 	result.Source = "current_screen"
-	result.CaptureID = newest.ID
-	result.ImagePath = newest.ImagePath
-	result.Width = newest.Width
-	result.Height = newest.Height
+	if result.Width == 0 {
+		result.Width = bounds.Width
+	}
+	if result.Height == 0 {
+		result.Height = bounds.Height
+	}
 	return s.record(result)
 }
 
@@ -135,23 +133,68 @@ func decodeImagePath(path string) Result {
 	if err != nil {
 		return Result{OK: false, ImagePath: path, Error: "图片解码失败: " + err.Error(), DecodedAt: time.Now().Unix()}
 	}
-	bitmap, err := gozxing.NewBinaryBitmapFromImage(img)
+	res := decodeQRImage(img)
+	res.ImagePath = path
+	return res
+}
+
+func decodeImageBytes(data []byte) Result {
+	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
-		return Result{OK: false, ImagePath: path, Error: err.Error(), DecodedAt: time.Now().Unix()}
+		return Result{OK: false, Error: "图片解码失败: " + err.Error(), DecodedAt: time.Now().Unix()}
 	}
-	decoded, err := qrcode.NewQRCodeReader().Decode(bitmap, nil)
-	if err != nil {
-		return Result{OK: false, ImagePath: path, Error: "未识别到二维码", DecodedAt: time.Now().Unix()}
+	return decodeQRImage(img)
+}
+
+func decodeQRImage(img image.Image) Result {
+	b := img.Bounds()
+	hints := map[gozxing.DecodeHintType]any{
+		gozxing.DecodeHintType_TRY_HARDER:    true,
+		gozxing.DecodeHintType_CHARACTER_SET: "UTF-8",
 	}
-	text := strings.TrimSpace(decoded.GetText())
-	if text == "" {
-		return Result{OK: false, ImagePath: path, Error: "二维码内容为空", DecodedAt: time.Now().Unix()}
+
+	lum := gozxing.NewLuminanceSourceFromImage(img)
+	invLum := gozxing.NewInvertedLuminanceSource(lum)
+
+	// Try standard HybridBinarizer, then GlobalHistogramBinarizer, then inverted
+	// luminance variants so dark-mode / light-on-dark QR codes decode reliably.
+	binarizers := []gozxing.Binarizer{
+		gozxing.NewHybridBinarizer(lum),
+		gozxing.NewGlobalHistgramBinarizer(lum),
+		gozxing.NewHybridBinarizer(invLum),
+		gozxing.NewGlobalHistgramBinarizer(invLum),
 	}
+
+	reader := qrcode.NewQRCodeReader()
+	for _, bin := range binarizers {
+		bitmap, err := gozxing.NewBinaryBitmap(bin)
+		if err != nil {
+			continue
+		}
+		reader.Reset()
+		decoded, err := reader.Decode(bitmap, hints)
+		if err != nil || decoded == nil {
+			continue
+		}
+		text := strings.TrimSpace(decoded.GetText())
+		if text == "" {
+			return Result{OK: false, Width: b.Dx(), Height: b.Dy(), Error: "二维码内容为空", DecodedAt: time.Now().Unix()}
+		}
+		return Result{
+			OK:        true,
+			Text:      text,
+			Format:    fmt.Sprint(decoded.GetBarcodeFormat()),
+			Width:     b.Dx(),
+			Height:    b.Dy(),
+			DecodedAt: time.Now().Unix(),
+		}
+	}
+
 	return Result{
-		OK:        true,
-		Text:      text,
-		Format:    fmt.Sprint(decoded.GetBarcodeFormat()),
-		ImagePath: path,
+		OK:        false,
+		Width:     b.Dx(),
+		Height:    b.Dy(),
+		Error:     "未识别到二维码",
 		DecodedAt: time.Now().Unix(),
 	}
 }

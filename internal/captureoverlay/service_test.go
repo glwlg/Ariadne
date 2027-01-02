@@ -18,6 +18,7 @@ import (
 	"fancun/internal/ocr"
 	"fancun/internal/pinnedimage"
 
+	"github.com/egoist/mygo"
 	goqrcode "github.com/skip2/go-qrcode"
 )
 
@@ -1080,3 +1081,121 @@ func TestNativePinImageActionReusesCaptureIDAndOpensFromFile(t *testing.T) {
 }
 
 var _ PinService = failingPinService{}
+
+func TestNativeClipboardSatisfiedRespectsUnifiedSensitiveMatcher(t *testing.T) {
+	service := NewService(nil, nil, nil)
+	service.SetSensitiveMatcher(func(text string) []SensitiveSpan {
+		if idx := strings.Index(text, "机密"); idx >= 0 {
+			return []SensitiveSpan{{Start: idx, End: idx + len("机密")}}
+		}
+		return nil
+	})
+	resp := nativecapture.Response{Action: "copy", ClipboardWritten: true}
+	policy := ScreenshotPolicy{AutoRedact: true, RedactPhones: false, RedactKeywords: nil}
+	if service.nativeClipboardSatisfied(resp, "copy", policy) {
+		t.Fatal("nativeClipboardSatisfied must return false when unified sensitiveMatcher is active")
+	}
+}
+
+func TestPersistNativePinnedSelectionFailClosedAndAudits(t *testing.T) {
+	dir := t.TempDir()
+	captures := capturehistory.NewServiceWithPaths(filepath.Join(dir, "capture_history.json"), filepath.Join(dir, "capture_images"))
+	ocrProvider := &fakeOCRProvider{result: ocr.Result{OK: false, Error: "ocr offline"}}
+	service := NewService(captures, nil, ocrProvider)
+	copied := stubPNGClipboardWriter(t)
+
+	var auditRegions int
+	var auditReason string
+	service.SetOnRedactionAudit(func(regions int, blockedReason string) {
+		auditRegions = regions
+		auditReason = blockedReason
+	})
+
+	service.persistNativePinnedSelection(
+		nativecapture.Response{Action: "pin", Width: 10, Height: 6, Pinned: true},
+		ScreenshotPolicy{AutoRedact: true, RedactPhones: true, AutoCopy: true},
+		testOverlayPNG(t, 10, 6),
+		10,
+		6,
+		"pin",
+		nil,
+		true,
+	)
+
+	if captures.Status().Count != 0 {
+		t.Fatalf("fail-closed pin must not save unredacted history, count=%d", captures.Status().Count)
+	}
+	if len(*copied) != 0 {
+		t.Fatalf("fail-closed pin must not copy unredacted png to clipboard")
+	}
+	if auditRegions != 0 || !strings.Contains(auditReason, "ocr offline") {
+		t.Fatalf("expected fail-closed redaction audit, got regions=%d reason=%q", auditRegions, auditReason)
+	}
+}
+
+func TestScrollSaveAndRedactCopyApplyFailClosedRedactionAndAudit(t *testing.T) {
+	dir := t.TempDir()
+	captures := capturehistory.NewServiceWithPaths(filepath.Join(dir, "capture_history.json"), filepath.Join(dir, "capture_images"))
+	ocrProvider := &fakeOCRProvider{
+		result: ocr.Result{
+			OK: true,
+			Lines: []ocr.Line{
+				{Text: "  客户 13800138000", Rect: ocr.Rect{X: 0, Y: 0, Width: 100, Height: 12}},
+			},
+		},
+	}
+	service := NewService(captures, nil, ocrProvider)
+	service.ApplyScreenshotPolicy(ScreenshotPolicy{AutoRedact: true, RedactPhones: true})
+	copied := stubPNGClipboardWriter(t)
+
+	var audits []struct {
+		regions int
+		reason  string
+	}
+	service.SetOnRedactionAudit(func(regions int, blockedReason string) {
+		audits = append(audits, struct {
+			regions int
+			reason  string
+		}{regions, blockedReason})
+	})
+
+	tempPath := filepath.Join(t.TempDir(), "scroll_secret.png")
+	if err := os.WriteFile(tempPath, testOverlayPNG(t, 100, 16), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	scrollResp := service.handleNativePinAction(nativecapture.PinActionRequest{
+		Action:    "scroll_save",
+		ImagePath: tempPath,
+	})
+	if !scrollResp.OK || scrollResp.CaptureID == "" {
+		t.Fatalf("expected redacted scroll_save success, got %+v", scrollResp)
+	}
+	if len(*copied) == 0 {
+		t.Fatal("expected redacted scroll_save to update clipboard with redacted PNG")
+	}
+
+	redactResp := service.handleNativePinAction(nativecapture.PinActionRequest{
+		Action:    "redact_copy",
+		ImagePath: tempPath,
+	})
+	if !redactResp.OK {
+		t.Fatalf("expected redact_copy success, got %+v", redactResp)
+	}
+	if len(audits) < 2 || audits[0].regions == 0 || audits[1].regions == 0 {
+		t.Fatalf("expected redaction audits for scroll_save and redact_copy, got %+v", audits)
+	}
+}
+
+func TestPhysicalToDIPPointMixedDPIMonitors(t *testing.T) {
+	displays := []mygo.Display{
+		{Bounds: mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080}, ScaleFactor: 1.0},
+		{Bounds: mygo.Rectangle{X: 1920, Y: 0, Width: 2560, Height: 1440}, ScaleFactor: 1.5},
+	}
+	// Secondary monitor starts at physical X=1920 (1920*minScale(1.0)), scale 1.5.
+	// Physical point (2220, 300) is +300px inside monitor 2 => +200 DIP => DIP (2120, 200).
+	got := physicalToDIPPoint(displays, mygo.Point{X: 2220, Y: 300})
+	if got.X != 2120 || got.Y != 200 {
+		t.Fatalf("expected mixed-DPI DIP (2120,200), got %+v", got)
+	}
+}

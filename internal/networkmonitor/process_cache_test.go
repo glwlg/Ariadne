@@ -10,32 +10,43 @@ func TestProcessIdentityCacheCachesAndEvictsExitedPIDs(t *testing.T) {
 	lookups := 0
 	lookup := func(pid uint32) [2]string {
 		lookups++
-		return [2]string{fmt.Sprintf("proc-%d", pid), fmt.Sprintf("C:\\bin\\proc-%d.exe", pid)}
+		return [2]string{fmt.Sprintf("proc-%d-%d", pid, lookups), fmt.Sprintf("C:\\bin\\proc-%d.exe", pid)}
 	}
 
+	k10a := processCacheKey{pid: 10, createTime: 1000}
+	k20a := processCacheKey{pid: 20, createTime: 2000}
+	k20b := processCacheKey{pid: 20, createTime: 3000}
+
 	// Snapshot 1: PIDs 10 and 20 active.
-	active1 := map[uint32]struct{}{}
-	got10 := cache.resolve(10, active1, lookup)
-	got20 := cache.resolve(20, active1, lookup)
+	active1 := map[processCacheKey]struct{}{}
+	got10 := cache.resolve(k10a, active1, lookup)
+	got20 := cache.resolve(k20a, active1, lookup)
 	cache.evictExcept(active1)
-	if lookups != 2 || got10[0] != "proc-10" || got20[0] != "proc-20" {
+	if lookups != 2 || got10[0] != "proc-10-1" || got20[0] != "proc-20-2" {
 		t.Fatalf("unexpected first snapshot results: lookups=%d got10=%v got20=%v", lookups, got10, got20)
 	}
 
-	// Snapshot 2: PID 10 still active (cache hit), PID 20 exited.
-	active2 := map[uint32]struct{}{}
-	cache.resolve(10, active2, lookup)
+	// Snapshot 2: PID 10 still active (cache hit), PID 20 recycled immediately with a NEW createTime!
+	active2 := map[processCacheKey]struct{}{}
+	got10Again := cache.resolve(k10a, active2, lookup)
+	got20Recycled := cache.resolve(k20b, active2, lookup)
 	cache.evictExcept(active2)
-	if lookups != 2 {
-		t.Fatalf("expected cache hit for surviving PID 10, got lookups=%d", lookups)
+	if lookups != 3 {
+		t.Fatalf("expected recycled PID 20 (new createTime) to trigger fresh lookup, got lookups=%d", lookups)
+	}
+	if got10Again[0] != "proc-10-1" || got20Recycled[0] != "proc-20-3" {
+		t.Fatalf("unexpected recycled PID identity: got10=%v got20=%v", got10Again, got20Recycled)
 	}
 
-	// Snapshot 3: PID 20 reused after eviction -> fresh lookup required.
-	active3 := map[uint32]struct{}{}
-	cache.resolve(10, active3, lookup)
-	cache.resolve(20, active3, lookup)
+	// Snapshot 3: PID 20 exited and was evicted; reusing its old key requires fresh lookup.
+	active3 := map[processCacheKey]struct{}{}
+	cache.resolve(k10a, active3, lookup)
 	cache.evictExcept(active3)
-	if lookups != 3 {
-		t.Fatalf("expected evicted PID 20 to re-resolve when reused, got lookups=%d", lookups)
+	active4 := map[processCacheKey]struct{}{}
+	cache.resolve(k10a, active4, lookup)
+	cache.resolve(k20a, active4, lookup)
+	cache.evictExcept(active4)
+	if lookups != 4 {
+		t.Fatalf("expected evicted key to re-resolve, got lookups=%d", lookups)
 	}
 }

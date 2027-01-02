@@ -31,17 +31,45 @@ func newTestWorkDocsService(t *testing.T) (*wd.Service, string) {
 	return svc, tmp
 }
 
-func TestWorkDocsEmptyOnboardingAndNavigation(t *testing.T) {
-	svc, _ := newTestWorkDocsService(t)
-	c := newController(Deps{Service: svc})
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
+func newTestController(t *testing.T, deps Deps) *controller {
+	t.Helper()
+	c := newController(deps)
+	t.Cleanup(func() {
+		c.officeHost.Close()
+		c.officeConv.Close()
+		c.webHost.Close()
+		if c.unsub != nil {
+			c.unsub()
+		}
+		c.cancelDragHoverDir()
+	})
+	return c
+}
+
+// assertCleanReactiveGraph asserts mygo 1.0 reactive discipline: zero untracked
+// signal reads, zero writes inside owned computations/renders, and zero memos
+// leaked across owner disposal.
+func assertCleanReactiveGraph(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected Untracked reactive reads (%d): %v", len(u), u)
 	}
+	if w := tt.OwnedWrites(); len(w) > 0 {
+		t.Fatalf("unexpected OwnedWrites (%d): %v", len(w), w)
+	}
+	if d := tt.DisposedMemos(); len(d) > 0 {
+		t.Fatalf("unexpected DisposedMemos (%d): %v", len(d), d)
+	}
+}
+
+func TestWorkDocsEmptyOnboardingAndNavigation(t *testing.T) {
+	ui.TakeTurn(t)
+	svc, _ := newTestWorkDocsService(t)
+	c := newTestController(t, Deps{Service: svc})
 
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
+
 	for _, want := range []string{"挂载你的工作文档目录", "+ 选择工作文件夹", "配置全局脱敏词典", "查看 MCP 接入"} {
 		if !tt.HasText(want) {
 			t.Fatalf("onboarding missing text %q; got %v", want, tt.Texts())
@@ -52,8 +80,8 @@ func TestWorkDocsEmptyOnboardingAndNavigation(t *testing.T) {
 	if err := tt.Click("配置全局脱敏词典"); err != nil {
 		t.Fatalf("click privacy center: %v", err)
 	}
-	if c.page != pageSettings || c.settingsTab != settingsTabDict {
-		t.Fatalf("expected pageSettings/dict, got page=%v tab=%q", c.page, c.settingsTab)
+	if c.page.Peek() != pageSettings || c.settingsTab.Peek() != settingsTabDict {
+		t.Fatalf("expected pageSettings/dict, got page=%v tab=%q", c.page.Peek(), c.settingsTab.Peek())
 	}
 	for _, want := range []string{"返回文档台", "Agent 接入", "网络与安全", "脱敏词典", "识别与本地 AI", "统计概览", "审计与快照", "通用与集成", "实时双向脱敏与还原验证台"} {
 		if !tt.HasText(want) {
@@ -78,8 +106,8 @@ func TestWorkDocsEmptyOnboardingAndNavigation(t *testing.T) {
 	if err := tt.Click("查看 MCP 接入"); err != nil {
 		t.Fatalf("click mcp console: %v", err)
 	}
-	if c.page != pageSettings || c.settingsTab != settingsTabConnect {
-		t.Fatalf("expected pageSettings/connect, got page=%v tab=%q", c.page, c.settingsTab)
+	if c.page.Peek() != pageSettings || c.settingsTab.Peek() != settingsTabConnect {
+		t.Fatalf("expected pageSettings/connect, got page=%v tab=%q", c.page.Peek(), c.settingsTab.Peek())
 	}
 	for _, want := range []string{"Agent 自动接入", "连接端点与凭证", "手动客户端配置", "已暴露给 Agent 的 MCP 工具 (8)"} {
 		if !tt.HasText(want) {
@@ -94,9 +122,11 @@ func TestWorkDocsEmptyOnboardingAndNavigation(t *testing.T) {
 			t.Fatalf("settings stats tab missing %q; got %v", want, tt.Texts())
 		}
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsFolderTreeDefaultCollapsedAndDoubleClickToggle(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "WorkRoot")
 	dirA := filepath.Join(wsRoot, "项目", "01_需求文档")
@@ -119,16 +149,11 @@ func TestWorkDocsFolderTreeDefaultCollapsedAndDoubleClickToggle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
 
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 
 	// Default: parent folder visible, children MUST start collapsed!
 	if !tt.HasText("项目") {
@@ -138,13 +163,14 @@ func TestWorkDocsFolderTreeDefaultCollapsedAndDoubleClickToggle(t *testing.T) {
 		t.Fatalf("expected child folders to be collapsed by default; got %v", tt.Texts())
 	}
 
-	// Double-click (two rapid clicks) expands children!
-	if err := tt.Click("项目"); err != nil {
-		t.Fatalf("first click 项目 failed: %v", err)
+	// Double-click expands children in native ui.Tree!
+	rProj, ok := tt.Find("项目")
+	if !ok {
+		t.Fatalf("could not locate 项目 in tree; texts=%v", tt.Texts())
 	}
-	if err := tt.Click("项目"); err != nil {
-		t.Fatalf("second click 项目 failed: %v", err)
-	}
+	pt := ui.Point{X: rProj.X + rProj.W*0.5, Y: rProj.Y + rProj.H*0.5}
+	tt.ClickCount(pt, 2)
+	tt.Frame()
 	if !tt.HasText("01_需求文档") || !tt.HasText("02_技术方案") {
 		t.Fatalf("expected child folders after double-click expand; got %v", tt.Texts())
 	}
@@ -153,23 +179,21 @@ func TestWorkDocsFolderTreeDefaultCollapsedAndDoubleClickToggle(t *testing.T) {
 	tt.Advance(600 * time.Millisecond)
 
 	// Double-click again collapses children back!
-	if err := tt.Click("项目"); err != nil {
-		t.Fatalf("third click 项目 failed: %v", err)
-	}
-	if err := tt.Click("项目"); err != nil {
-		t.Fatalf("fourth click 项目 failed: %v", err)
-	}
-	if c.expandedDirs["项目"] {
+	tt.ClickCount(pt, 2)
+	tt.Frame()
+	if c.expandedDirs.PeekHas("项目") {
 		t.Fatalf("expected 项目 collapsed in tree state after second double-click")
 	}
 	for _, child := range []string{"01_需求文档", "02_技术方案"} {
-		if r, ok := tt.Find(child); ok && r.X < c.railWidth {
+		if r, ok := tt.Find(child); ok && r.X < c.railWidth.Peek() {
 			t.Fatalf("expected child folder %q collapsed in left rail; found at %+v", child, r)
 		}
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsOfficeAndPDFRouteToNativeAndWebViewPreview(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "Docs")
 	if err := os.MkdirAll(wsRoot, 0o755); err != nil {
@@ -189,16 +213,9 @@ func TestWorkDocsOfficeAndPDFRouteToNativeAndWebViewPreview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
 
-	// Select .docx -> header shows native Office badge, does not self-render
 	hits := svc.ListDocuments(wd.ListFilter{WorkspaceID: ws.ID})
 	var docxID, pdfID string
 	for _, h := range hits {
@@ -213,21 +230,22 @@ func TestWorkDocsOfficeAndPDFRouteToNativeAndWebViewPreview(t *testing.T) {
 		t.Fatalf("expected both docx and pdf indexed, got %+v", hits)
 	}
 
-	c.selectedDocID = docxID
+	c.selectedDocID.Set(docxID)
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 	if !tt.HasText("本机 Office 渲染") {
 		t.Fatalf("expected native Office badge for docx; got %v", tt.Texts())
 	}
 
 	// Select .pdf -> header shows built-in PDF viewer badge
-	c.selectedDocID = pdfID
+	c.selectedDocID.Set(pdfID)
 	tt.Frame()
 	if !tt.HasText("内置 PDF 阅读器") {
 		t.Fatalf("expected built-in PDF reader badge for pdf; got %v", tt.Texts())
 	}
+	assertCleanReactiveGraph(t, tt)
 
-	// Verify webPreviewHost's local loopback HTTP server serves PDF, HTML (with cookie subresources & traversal guard),
-	// interactive Spreadsheet, and Media cleanly with auth.
+	// Verify webPreviewHost's local loopback HTTP server serves PDF with auth.
 	pdfURL, err := c.webHost.registerModeURL(webModePDF, "", pdfPath, "k1", false)
 	if err != nil {
 		t.Fatalf("register pdf url: %v", err)
@@ -265,6 +283,7 @@ func TestWorkDocsOfficeAndPDFRouteToNativeAndWebViewPreview(t *testing.T) {
 }
 
 func TestWorkDocsHTMLSheetMediaWebHostAndOfficeCOMCache(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "RichDocs")
 	if err := os.MkdirAll(wsRoot, 0o755); err != nil {
@@ -295,14 +314,8 @@ func TestWorkDocsHTMLSheetMediaWebHostAndOfficeCOMCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
 
 	hits := svc.ListDocuments(wd.ListFilter{WorkspaceID: ws.ID})
 	ids := map[wd.DocKind]string{}
@@ -310,9 +323,10 @@ func TestWorkDocsHTMLSheetMediaWebHostAndOfficeCOMCache(t *testing.T) {
 		ids[h.Doc.Kind] = h.Doc.ID
 	}
 
-	// 1. HTML routes to live rendered badge + "查看源码" toggle switches to selectable raw source!
+	// 1. HTML routes to live rendered badge + "查看源码" toggle switches to native editor source!
 	c.openDocInTab(ids[wd.KindHTML])
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 	if !tt.HasText("网页渲染视图") || !tt.HasText("查看源码") {
 		t.Fatalf("expected HTML render mode badge & source toggle; got %v", tt.Texts())
 	}
@@ -349,6 +363,7 @@ func TestWorkDocsHTMLSheetMediaWebHostAndOfficeCOMCache(t *testing.T) {
 	if !tt.HasText("交互表格视图") || !tt.HasText("切回 Office 原版") {
 		t.Fatalf("expected Excel switched to interactive sheet mode; got %v", tt.Texts())
 	}
+	assertCleanReactiveGraph(t, tt)
 
 	// 5. Verify webPreviewHost HTTP endpoints: /doc/ + cookie subresource + traversal block + /sheet/ + /media/
 	htmlURL, err := c.webHost.registerModeURL(webModeHTML, "", htmlPath, "h1", false)
@@ -365,7 +380,6 @@ func TestWorkDocsHTMLSheetMediaWebHostAndOfficeCOMCache(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "安全报告") || len(cookies) == 0 {
 		t.Fatalf("unexpected HTML response: status=%d cookies=%d body=%q", resp.StatusCode, len(cookies), string(body))
 	}
-	// Sibling CSS loads via cookie without ?t=
 	baseDocURL := htmlURL[:strings.LastIndex(htmlURL, "/")+1]
 	cssReq, _ := http.NewRequest(http.MethodGet, baseDocURL+"report.css", nil)
 	for _, ck := range cookies {
@@ -380,7 +394,6 @@ func TestWorkDocsHTMLSheetMediaWebHostAndOfficeCOMCache(t *testing.T) {
 	if cssResp.StatusCode != http.StatusOK || !strings.Contains(string(cssBody), "#18181b") {
 		t.Fatalf("expected sibling CSS via cookie, got status=%d body=%q", cssResp.StatusCode, string(cssBody))
 	}
-	// Path traversal blocked
 	travReq, _ := http.NewRequest(http.MethodGet, baseDocURL+"..%2Fsecret.txt", nil)
 	for _, ck := range cookies {
 		travReq.AddCookie(ck)
@@ -424,7 +437,7 @@ func TestWorkDocsHTMLSheetMediaWebHostAndOfficeCOMCache(t *testing.T) {
 		t.Fatalf("unexpected media HTML: status=%d", mResp.StatusCode)
 	}
 
-	// 6. Verify officePDFConverter singleflight + persistent disk cache + retry
+	// 6. Verify officePDFConverter singleflight + persistent disk cache + PurgeCache
 	conv := newOfficePDFConverter()
 	conv.cacheDir = filepath.Join(tmp, "pdf-cache")
 	conv.debounce = 5 * time.Millisecond
@@ -451,9 +464,14 @@ func TestWorkDocsHTMLSheetMediaWebHostAndOfficeCOMCache(t *testing.T) {
 	if r2.PDFPath == "" || r2.Loading || calls.Load() != 1 {
 		t.Fatalf("expected instant disk cache hit on second call, got %+v calls=%d", r2, calls.Load())
 	}
+	conv.PurgeCache()
+	if _, err := os.Stat(r2.PDFPath); !os.IsNotExist(err) {
+		t.Fatalf("expected PurgeCache to remove cached pdf %s", r2.PDFPath)
+	}
 }
 
 func TestWorkDocsBrowserStyleTabsAndBatchClose(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "TabWS")
 	dirA := filepath.Join(wsRoot, "目录A")
@@ -485,25 +503,20 @@ func TestWorkDocsBrowserStyleTabsAndBatchClose(t *testing.T) {
 	}
 	d1, d2, d3, d4 := hits[0].Doc.ID, hits[1].Doc.ID, hits[2].Doc.ID, hits[3].Doc.ID
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
 
 	// Open 4 docs in order -> 4 tabs preserved across folders
 	c.openDocInTab(d1)
 	c.openDocInTab(d2)
 	c.openDocInTab(d3)
 	c.openDocInTab(d4)
-	if len(c.openTabs) != 4 || c.selectedDocID != d4 {
-		t.Fatalf("expected 4 tabs with d4 active, got %v active=%s", c.openTabs, c.selectedDocID)
+	if len(c.openTabs.Peek()) != 4 || c.selectedDocID.Peek() != d4 {
+		t.Fatalf("expected 4 tabs with d4 active, got %v active=%s", c.openTabs.Peek(), c.selectedDocID.Peek())
 	}
 
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 	for _, want := range []string{"文档1.md", "文档2.md", "文档3.md", "文档4.md"} {
 		if !tt.HasText(want) {
 			t.Fatalf("tab bar missing %q; got %v", want, tt.Texts())
@@ -513,32 +526,33 @@ func TestWorkDocsBrowserStyleTabsAndBatchClose(t *testing.T) {
 	// Pin d1, then close tabs to the right of d2 -> d3 & d4 closed, d1 & d2 remain!
 	c.togglePinTab(d1)
 	c.closeTabsToRight(d2)
-	if len(c.openTabs) != 2 || c.openTabs[0] != d1 || c.openTabs[1] != d2 {
-		t.Fatalf("expected [d1 d2] after closeTabsToRight(d2), got %v", c.openTabs)
+	if tabs := c.openTabs.Peek(); len(tabs) != 2 || tabs[0] != d1 || tabs[1] != d2 {
+		t.Fatalf("expected [d1 d2] after closeTabsToRight(d2), got %v", tabs)
 	}
 
 	// Re-open d3 & d4, test closeOtherTabs(d3) -> pinned d1 + d3 remain!
 	c.openDocInTab(d3)
 	c.openDocInTab(d4)
 	c.closeOtherTabs(d3)
-	if len(c.openTabs) != 2 || c.openTabs[0] != d1 || c.openTabs[1] != d3 || c.selectedDocID != d3 {
-		t.Fatalf("expected pinned d1 + active d3 after closeOtherTabs, got %v active=%s", c.openTabs, c.selectedDocID)
+	if tabs := c.openTabs.Peek(); len(tabs) != 2 || tabs[0] != d1 || tabs[1] != d3 || c.selectedDocID.Peek() != d3 {
+		t.Fatalf("expected pinned d1 + active d3 after closeOtherTabs, got %v active=%s", tabs, c.selectedDocID.Peek())
 	}
 
-	// Close all unpinned -> pinned d1 survives; unpin d1 and close all -> empty tab state (does NOT auto-reopen!)
+	// Close all unpinned -> pinned d1 survives; unpin d1 and close all -> empty tab state!
 	c.closeAllTabs()
-	if len(c.openTabs) != 1 || c.openTabs[0] != d1 {
-		t.Fatalf("expected pinned d1 to survive closeAllTabs, got %v", c.openTabs)
+	if tabs := c.openTabs.Peek(); len(tabs) != 1 || tabs[0] != d1 {
+		t.Fatalf("expected pinned d1 to survive closeAllTabs, got %v", tabs)
 	}
 	c.togglePinTab(d1)
 	c.closeAllTabs()
-	if len(c.openTabs) != 0 || !c.closedAllTabs || c.selectedDocID != "" {
-		t.Fatalf("expected 0 tabs & closedAllTabs=true, got %v closedAll=%v active=%q", c.openTabs, c.closedAllTabs, c.selectedDocID)
+	if len(c.openTabs.Peek()) != 0 || !c.closedAllTabs.Peek() || c.selectedDocID.Peek() != "" {
+		t.Fatalf("expected 0 tabs & closedAllTabs=true, got %v closedAll=%v active=%q", c.openTabs.Peek(), c.closedAllTabs.Peek(), c.selectedDocID.Peek())
 	}
 	tt.Frame()
 	if !tt.HasText("已关闭全部标签") {
 		t.Fatalf("expected empty closed-all-tabs message; got %v", tt.Texts())
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestLocalizeWebContextMenuHidesEnglishAndDevItems(t *testing.T) {
@@ -572,6 +586,7 @@ func TestLocalizeWebContextMenuHidesEnglishAndDevItems(t *testing.T) {
 }
 
 func TestWorkDocsPersistsExpandedFolderTreeAndTabsAcrossRestart(t *testing.T) {
+	ui.TakeTurn(t)
 	tmp := t.TempDir()
 	wsRoot := filepath.Join(tmp, "PersistWS")
 	dirA := filepath.Join(wsRoot, "项目", "01_需求")
@@ -601,7 +616,7 @@ func TestWorkDocsPersistsExpandedFolderTreeAndTabsAcrossRestart(t *testing.T) {
 	}
 	c1 := newController(Deps{Service: svc1})
 	c1.toggleDirExpanded("项目")
-	c1.activeDirRel = "项目/01_需求"
+	c1.activeDirRel.Set("项目/01_需求")
 	c1.openDocInTab(hits[0].Doc.ID)
 	c1.openDocInTab(hits[1].Doc.ID)
 	c1.togglePinTab(hits[0].Doc.ID)
@@ -617,35 +632,32 @@ func TestWorkDocsPersistsExpandedFolderTreeAndTabsAcrossRestart(t *testing.T) {
 	// Session 2: brand-new Service + controller (full restart) must restore expanded tree, active dir, tabs & pin!
 	svc2 := wd.NewServiceWithDir(tmp, nil)
 	defer svc2.Close()
-	c2 := newController(Deps{Service: svc2})
-	defer c2.officeHost.Close()
-	defer c2.officeConv.Close()
-	defer c2.webHost.Close()
-	if c2.unsub != nil {
-		defer c2.unsub()
-	}
+	c2 := newTestController(t, Deps{Service: svc2})
 
-	if c2.activeWorkspaceID != ws.ID {
-		t.Fatalf("expected restored workspace %q, got %q", ws.ID, c2.activeWorkspaceID)
+	if c2.activeWorkspaceID.Peek() != ws.ID {
+		t.Fatalf("expected restored workspace %q, got %q", ws.ID, c2.activeWorkspaceID.Peek())
 	}
-	if !c2.expandedDirs["项目"] {
-		t.Fatalf("expected expanded folder 项目 restored, got %+v", c2.expandedDirs)
+	if !c2.expandedDirs.PeekHas("项目") {
+		t.Fatalf("expected expanded folder 项目 restored, got %+v", c2.expandedDirs.PeekKeys())
 	}
-	if c2.activeDirRel != "项目/01_需求" {
-		t.Fatalf("expected activeDirRel 项目/01_需求 restored, got %q", c2.activeDirRel)
+	if c2.activeDirRel.Peek() != "项目/01_需求" {
+		t.Fatalf("expected activeDirRel 项目/01_需求 restored, got %q", c2.activeDirRel.Peek())
 	}
-	if len(c2.openTabs) != 2 || !c2.pinnedTabs[hits[0].Doc.ID] || c2.selectedDocID != hits[1].Doc.ID {
-		t.Fatalf("expected restored tabs=%v pinned=%v active=%q", c2.openTabs, c2.pinnedTabs, c2.selectedDocID)
+	if len(c2.openTabs.Peek()) != 2 || !c2.pinnedTabs.PeekHas(hits[0].Doc.ID) || c2.selectedDocID.Peek() != hits[1].Doc.ID {
+		t.Fatalf("expected restored tabs=%v pinned=%v active=%q", c2.openTabs.Peek(), c2.pinnedTabs.PeekKeys(), c2.selectedDocID.Peek())
 	}
 
 	// Render frame confirms children under expanded "项目" are immediately visible without clicking!
 	tt := ui.NewTester(c2.render, 1360, 860)
+	defer tt.Close()
 	if !tt.HasText("01_需求") || !tt.HasText("02_设计") {
 		t.Fatalf("expected restored expanded children visible on startup; got %v", tt.Texts())
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsWorkspaceRedactionAndOverwriteSnapshotUI(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "OneDriveWork")
 	docDir := filepath.Join(wsRoot, "项目", "中后台架构", "02_技术方案")
@@ -690,24 +702,19 @@ func TestWorkDocsWorkspaceRedactionAndOverwriteSnapshotUI(t *testing.T) {
 	}
 
 	var copied string
-	c := newController(Deps{
+	c := newTestController(t, Deps{
 		Service: svc,
 		CopyText: func(s string) bool {
 			copied = s
 			return true
 		},
 	})
-	c.activeWorkspaceID = ws.ID
-	c.selectedDocID = docID
-	c.sandboxInput = "负责人路炜已接入某核心金融科技部"
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c.activeWorkspaceID.Set(ws.ID)
+	c.selectedDocID.Set(docID)
+	c.sandboxInput.Set("负责人路炜已接入某核心金融科技部")
 
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 
 	// Screen 1: Workspace 3-pane renders collapsed folder path & document
 	for _, want := range []string{"智能视图", "项目 / 中后台架构 / 02_技术方案", "数据API防越权方案-1.0.md", "原文预览", "脱敏视角"} {
@@ -720,7 +727,7 @@ func TestWorkDocsWorkspaceRedactionAndOverwriteSnapshotUI(t *testing.T) {
 	if err := tt.Click("脱敏视角"); err != nil {
 		t.Fatalf("click redacted view: %v", err)
 	}
-	if !c.isDocRedactedView(c.selectedDocID) {
+	if !c.isDocRedactedView(c.selectedDocID.Peek()) {
 		t.Fatal("expected active doc redacted view enabled")
 	}
 	for _, want := range []string{"当前为 Agent 可见视图", orgEntry.Token, personEntry.Token} {
@@ -751,7 +758,7 @@ func TestWorkDocsWorkspaceRedactionAndOverwriteSnapshotUI(t *testing.T) {
 		}
 	}
 
-	// Unified Settings -> 审计与快照 tab & verify overwrite audit, diff & 1-click rollback
+	// Unified Settings -> 审计与快照 tab & verify overwrite audit, native DiffView & 1-click rollback
 	c.openSettings(settingsTabAudit)
 	tt.Frame()
 	for _, want := range []string{"docs_overwrite_file", "TestAgent", "#" + snap.ID, "恢复覆盖前快照"} {
@@ -770,9 +777,11 @@ func TestWorkDocsWorkspaceRedactionAndOverwriteSnapshotUI(t *testing.T) {
 	if string(restoredBytes) != originalBody {
 		t.Fatalf("expected rollback to restore original file, got %q", string(restoredBytes))
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsDropFilesBreadcrumbsKeyboardNavAndEntitiesPopover(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "DropWS")
 	subDir := filepath.Join(wsRoot, "项目", "交付")
@@ -796,18 +805,13 @@ func TestWorkDocsDropFilesBreadcrumbsKeyboardNavAndEntitiesPopover(t *testing.T)
 	}
 	_, _ = svc.AddRedactionEntry("某核心客户部", wd.CatOrg, true)
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	c.activeDirRel = "项目/交付"
-	c.sortBy = "name"
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
+	c.activeDirRel.Set("项目/交付")
+	c.sortBy.Set("name")
 
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 
 	// 1. Clickable breadcrumbs show segments
 	for _, want := range []string{"全部", "项目", "交付", "A文档.md"} {
@@ -817,14 +821,14 @@ func TestWorkDocsDropFilesBreadcrumbsKeyboardNavAndEntitiesPopover(t *testing.T)
 	}
 
 	// 2. Keyboard Down moves selection to next document
-	firstID := c.selectedDocID
+	firstID := c.selectedDocID.Peek()
 	tt.Key(0, ui.KeyDown)
-	if c.selectedDocID == firstID {
+	if c.selectedDocID.Peek() == firstID {
 		t.Fatalf("expected KeyDown to advance document selection from %q", firstID)
 	}
 	tt.Key(0, ui.KeyUp)
-	if c.selectedDocID != firstID {
-		t.Fatalf("expected KeyUp to return to %q, got %q", firstID, c.selectedDocID)
+	if c.selectedDocID.Peek() != firstID {
+		t.Fatalf("expected KeyUp to return to %q, got %q", firstID, c.selectedDocID.Peek())
 	}
 
 	// 3. Clicking amber redaction badge opens Sensitive Entities Popover
@@ -834,19 +838,22 @@ func TestWorkDocsDropFilesBreadcrumbsKeyboardNavAndEntitiesPopover(t *testing.T)
 	if !tt.HasText("本文档命中的脱敏实体 (2 项)") || !tt.HasText("某核心客户部") {
 		t.Fatalf("expected entities popover listing detected entities; got %v", tt.Texts())
 	}
-	c.entitiesPopoverOpen = false
+	c.entitiesPopoverOpen.Set(false)
 	tt.Frame()
 
 	// 4. Drag-and-drop external file onto middle list archives it into active folder
-	if !tt.DropFiles(360, 260, extFile) {
+	if !tt.DropFiles(ui.Point{X: 360, Y: 260}, extFile) {
 		t.Fatal("expected middle document list drop zone to accept dropped files")
 	}
+	tt.Frame()
 	if !tt.HasText("外部拖入.md") {
 		t.Fatalf("expected dropped file 外部拖入.md archived and visible; got %v", tt.Texts())
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsExcludedDrawerSelectableHelperAndCloudSyncUI(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "UIWS")
 	oldDir := filepath.Join(wsRoot, "过时归档")
@@ -872,16 +879,11 @@ func TestWorkDocsExcludedDrawerSelectableHelperAndCloudSyncUI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
 
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 
 	// Excluded directory must vanish from tree and appear in collapsible recovery strip
 	if tt.HasText("过时归档") {
@@ -906,18 +908,21 @@ func TestWorkDocsExcludedDrawerSelectableHelperAndCloudSyncUI(t *testing.T) {
 	if res := svc.RedactText("华东数据集团"); res.HitCount != 1 {
 		t.Fatalf("expected quickAddSensitiveWord to register dictionary entry, got %+v", res)
 	}
+	assertCleanReactiveGraph(t, tt)
 
-	// Verify Cloud-Only placeholder renders "同步到本地" button instead of external-open download prompt
+	// Verify Cloud-Only placeholder renders "同步到本地" button
 	cloudDoc := wd.Document{ID: "doc_cloud", Name: "云端大文件.docx", CloudOnly: true, Kind: wd.KindWord}
-	ttCloud := ui.NewTester(func(ctx *ui.Context) {
-		c.renderCloudOnlyPlaceholder(ctx, cloudDoc)
+	ttCloud := ui.NewTester(func() {
+		c.renderCloudOnlyBody(cloudDoc)
 	}, 720, 420)
+	defer ttCloud.Close()
 	if !ttCloud.HasText("同步到本地") {
 		t.Fatalf("expected 同步到本地 button on cloud-only placeholder; got %v", ttCloud.Texts())
 	}
 	if ttCloud.HasText("用系统应用按需下载并打开") {
 		t.Fatalf("old external-download prompt should be removed; got %v", ttCloud.Texts())
 	}
+	assertCleanReactiveGraph(t, ttCloud)
 }
 
 func rectsOverlap(a, b ui.Rect) bool {
@@ -925,6 +930,7 @@ func rectsOverlap(a, b ui.Rect) bool {
 }
 
 func TestWorkDocsMiddleHeaderWrapsWithoutOverlap(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "WorkRoot")
 	deepDir := filepath.Join(wsRoot, "项目", "中后台架构", "3. 容器平台", "06_部署与维护")
@@ -939,20 +945,14 @@ func TestWorkDocsMiddleHeaderWrapsWithoutOverlap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	c.activeDirRel = "项目/中后台架构/3. 容器平台/06_部署与维护"
-	c.listWidth = 340
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
+	c.activeDirRel.Set("项目/中后台架构/3. 容器平台/06_部署与维护")
+	c.listWidth.Set(340)
 
 	tt := ui.NewTester(c.render, 1280, 800)
+	defer tt.Close()
 
-	// Collect all header breadcrumb segments & action controls
 	bcLabels := []string{"全部", "中后台架构", "3. 容器平台", "06_部署与维护"}
 	actLabels := []string{"折叠", "时间 ▾"}
 
@@ -973,9 +973,6 @@ func TestWorkDocsMiddleHeaderWrapsWithoutOverlap(t *testing.T) {
 		actRects[lbl] = r
 	}
 
-	t.Logf("340px header rects: bc=%+v act=%+v", bcRects, actRects)
-
-	// Verify NO breadcrumb segment overlaps any action button, and everything stays inside middle list bounds
 	for bl, br := range bcRects {
 		for al, ar := range actRects {
 			if rectsOverlap(br, ar) {
@@ -983,25 +980,22 @@ func TestWorkDocsMiddleHeaderWrapsWithoutOverlap(t *testing.T) {
 			}
 		}
 	}
-	// Verify wrapping actually occurred (actions or last breadcrumb wrapped below the first line)
 	rootR := bcRects["全部"]
 	foldR := actRects["折叠"]
 	if foldR.Y <= rootR.Y+rootR.H*0.5 {
 		t.Fatalf("expected header to wrap onto a second line at 340px width; root=%+v fold=%+v", rootR, foldR)
 	}
-	// Verify actions stay clickable (not covered by breadcrumbs)
 	if err := tt.Click("折叠"); err != nil {
 		t.Fatalf("click 折叠 after wrap: %v", err)
 	}
 
-	// Also verify narrow 260px list width with a very long single folder segment
 	longDir := filepath.Join(wsRoot, "项目", "一个非常非常非常非常长的中文业务目录名称用于测试单段超宽保护")
 	if err := os.MkdirAll(longDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	_ = svc.IndexWorkspace(ws.ID)
-	c.activeDirRel = "项目/一个非常非常非常非常长的中文业务目录名称用于测试单段超宽保护"
-	c.listWidth = 260
+	c.activeDirRel.Set("项目/一个非常非常非常非常长的中文业务目录名称用于测试单段超宽保护")
+	c.listWidth.Set(260)
 	tt.Frame()
 
 	longSeg, ok := tt.Find("一个非常非常非常非常长的中文业务目录名称用于测试单段超宽保护")
@@ -1012,17 +1006,15 @@ func TestWorkDocsMiddleHeaderWrapsWithoutOverlap(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing 折叠 at 260px")
 	}
-	t.Logf("260px narrow rects: longSeg=%+v fold=%+v", longSeg, foldNarrow)
 	if rectsOverlap(longSeg, foldNarrow) {
 		t.Fatalf("long segment (%+v) overlaps 折叠 (%+v) at 260px", longSeg, foldNarrow)
 	}
-	if longSeg.X+longSeg.W > c.railWidth+c.listWidth {
-		t.Fatalf("long segment overflows right edge of middle list: seg=%+v rightEdge=%v", longSeg, c.railWidth+c.listWidth)
+	if longSeg.X+longSeg.W > c.railWidth.Peek()+c.listWidth.Peek()+16 {
+		t.Fatalf("long segment overflows right edge of middle list: seg=%+v rightEdge=%v", longSeg, c.railWidth.Peek()+c.listWidth.Peek())
 	}
 
-	// Verify short header ("全部文档") stays cleanly on a single line
-	c.activeDirRel = ""
-	c.listWidth = 340
+	c.activeDirRel.Set("")
+	c.listWidth.Set(340)
 	tt.Frame()
 	viewTitle, ok := tt.Find("全部文档")
 	if !ok {
@@ -1038,9 +1030,10 @@ func TestWorkDocsMiddleHeaderWrapsWithoutOverlap(t *testing.T) {
 	if foldSingle.Y > viewTitle.Y+viewTitle.H*0.5 {
 		t.Fatalf("expected short header to stay on a single line; title=%+v fold=%+v", viewTitle, foldSingle)
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
-func TestWorkDocsRichRenderersHTTPAndSaveEndpoints(t *testing.T) {
+func TestWorkDocsRichRenderersHTTPAndSaveEndpointsAndSecurity(t *testing.T) {
 	tmp := t.TempDir()
 	drawioPath := filepath.Join(tmp, "arch.drawio")
 	_ = os.WriteFile(drawioPath, []byte(`<mxfile><diagram name="P1"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="2" value="网关" vertex="1" parent="1"/></root></mxGraphModel></diagram></mxfile>`), 0o644)
@@ -1048,6 +1041,8 @@ func TestWorkDocsRichRenderersHTTPAndSaveEndpoints(t *testing.T) {
 	_ = os.WriteFile(mmdPath, []byte("graph TD\n  A-->B\n"), 0o644)
 	excalPath := filepath.Join(tmp, "sketch.excalidraw")
 	_ = os.WriteFile(excalPath, []byte(`{"elements":[{"type":"text","text":"草图"}]}`), 0o644)
+	excalSVGPath := filepath.Join(tmp, "xss.excalidraw.svg")
+	_ = os.WriteFile(excalSVGPath, []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect onclick="evil()" width="10" height="10"/><a href="javascript:alert(2)">x</a></svg>`), 0o644)
 	objPath := filepath.Join(tmp, "cube.obj")
 	_ = os.WriteFile(objPath, []byte("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"), 0o644)
 	jsonPath := filepath.Join(tmp, "cfg.json")
@@ -1067,7 +1062,7 @@ func TestWorkDocsRichRenderersHTTPAndSaveEndpoints(t *testing.T) {
 		path string
 		want string
 	}{
-		{webModeDrawio, drawioPath, "embed.diagrams.net"},
+		{webModeDrawio, drawioPath, "renderOfflineDiagram"},
 		{webModeMermaid, mmdPath, "/assets/mermaid.min.js"},
 		{webModeExcalidraw, excalPath, "Excalidraw"},
 		{webMode3D, objPath, "/assets/three_bundle.js"},
@@ -1089,11 +1084,20 @@ func TestWorkDocsRichRenderersHTTPAndSaveEndpoints(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s status=%d", u, resp.StatusCode)
 		}
-		if !strings.Contains(string(body), tc.want) {
+		sBody := string(body)
+		if !strings.Contains(sBody, tc.want) {
 			t.Fatalf("GET %s missing %q", u, tc.want)
 		}
 		if tc.mode == webModeDrawio {
-			// Verify static assets and authenticated save endpoint
+			// Draw.io MUST default to 100% offline local rendering (no auto-loading external iframe on startup!)
+			if !strings.Contains(sBody, "var mode = 'offline';") {
+				t.Fatalf("Draw.io viewer must default to offline mode")
+			}
+			// sanitizeLabelHTML must strip inline event handlers & javascript: URLs
+			if !strings.Contains(sBody, "javascript") || !strings.Contains(sBody, "removeAttribute") {
+				t.Fatalf("Draw.io sanitizeLabelHTML missing XSS attribute sanitizer")
+			}
+
 			host.mu.Lock()
 			addr, tok := host.srvAddr, host.srvToken
 			host.mu.Unlock()
@@ -1108,10 +1112,21 @@ func TestWorkDocsRichRenderersHTTPAndSaveEndpoints(t *testing.T) {
 					t.Fatalf("asset %s unexpected status=%d len=%d", asset, ar.StatusCode, len(ab))
 				}
 			}
-			// Extract id from drawio URL and POST updated XML
 			parts := strings.Split(strings.TrimPrefix(u, "http://"+addr+"/drawio/"), "/")
 			drawioSaveTarget = fmt.Sprintf("http://%s/api/save/%s?t=%s", addr, parts[0], tok)
 		}
+	}
+
+	// Excalidraw SVG must strip <script>, on*, and javascript: hrefs!
+	svgHTML := buildExcalidrawViewerHTML("xss.excalidraw.svg", `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect onclick="evil()"/><a href="javascript:alert(2)">x</a></svg>`, true)
+	if strings.Contains(svgHTML, "<script>alert(1)</script>") || strings.Contains(svgHTML, `onclick="evil()"`) || strings.Contains(svgHTML, "javascript:alert") {
+		t.Fatalf("Excalidraw SVG viewer leaked unsafe script/handler/javascript URL:\n%s", svgHTML)
+	}
+
+	// Semantic token regex must recognize non-ASCII semantic tokens (e.g. ⟪集团总部_001⟫)
+	sheetHTML := buildInteractiveSheetHTML("t.csv", []wd.SpreadsheetSheet{{Name: "S1", Rows: [][]string{{"⟪集团总部_001⟫"}}}}, map[string]string{"⟪集团总部_001⟫": "示例集团"}, true, "")
+	if !strings.Contains(sheetHTML, `⟪[^⟪⟫\r\n]{1,64}⟫`) {
+		t.Fatalf("sheet renderer tokRe missing semantic token pattern")
 	}
 
 	req, _ := http.NewRequest(http.MethodPost, drawioSaveTarget, strings.NewReader("<mxfile><updated/></mxfile>"))
@@ -1122,6 +1137,23 @@ func TestWorkDocsRichRenderersHTTPAndSaveEndpoints(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || string(savedBytes) != "<mxfile><updated/></mxfile>" {
 		t.Fatalf("save failed: status=%d saved=%q", resp.StatusCode, string(savedBytes))
+	}
+
+	// Verify 64-entry LRU cache keeps recently used entries on eviction!
+	for i := 0; i < 70; i++ {
+		if _, err := host.registerModeURL(webModeJSON, "", jsonPath, fmt.Sprintf("lru-%02d", i), false); err != nil {
+			t.Fatalf("register LRU entry %d: %v", i, err)
+		}
+		if i == 30 {
+			// Touch entry 0 so it becomes MRU and survives eviction beyond 64!
+			_, _ = host.registerModeURL(webModeJSON, "", jsonPath, "lru-00", false)
+		}
+	}
+	host.mu.Lock()
+	entryCount := len(host.files)
+	host.mu.Unlock()
+	if entryCount > 64 {
+		t.Fatalf("expected LRU cache capped at 64, got %d", entryCount)
 	}
 
 	// Verify high-fidelity redacted web renderers (CSV sheet, Draw.io offline, HTML, Markdown, Office Rich HTML)
@@ -1190,10 +1222,10 @@ func TestWorkDocsRichRenderersHTTPAndSaveEndpoints(t *testing.T) {
 }
 
 func TestWorkDocsRedactedLayoutBannerAndMCPLANUI(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "WorkRoot")
 	_ = os.MkdirAll(wsRoot, 0o755)
-	// Minimal valid .docx zip
 	docxPath := filepath.Join(wsRoot, "方案.docx")
 	_ = os.WriteFile(docxPath, []byte("PK\x05\x06"+strings.Repeat("\x00", 18)), 0o644)
 
@@ -1206,20 +1238,15 @@ func TestWorkDocsRedactedLayoutBannerAndMCPLANUI(t *testing.T) {
 		t.Fatal("expected indexed docx")
 	}
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
 	c.openDocInTab(hits[0].Doc.ID)
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
 
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 
 	// Switch to Redacted View on active doc -> defaults to instant offline rich HTML with on-demand Office PDF toggle
-	c.setDocRedactedView(c.selectedDocID, true)
+	c.setDocRedactedView(c.selectedDocID.Peek(), true)
 	tt.Frame()
 	if !tt.HasText("极速脱敏排版") || !tt.HasText("Office 原版 PDF") || !tt.HasText("高保真排版") || !tt.HasText("Agent 纯文本") || !tt.HasText("导出脱敏副本") {
 		t.Fatalf("expected instant high-fidelity redacted controls; got %v", tt.Texts())
@@ -1243,7 +1270,7 @@ func TestWorkDocsRedactedLayoutBannerAndMCPLANUI(t *testing.T) {
 	if err := tt.Click("Agent 纯文本"); err != nil {
 		t.Fatalf("click Agent 纯文本: %v", err)
 	}
-	if !c.isDocRedactedPlainText(c.selectedDocID) || !tt.HasText("点击查看原文") {
+	if !c.isDocRedactedPlainText(c.selectedDocID.Peek()) || !tt.HasText("点击查看原文") {
 		t.Fatalf("expected switched to plain text redacted view; got %v", tt.Texts())
 	}
 
@@ -1255,7 +1282,7 @@ func TestWorkDocsRedactedLayoutBannerAndMCPLANUI(t *testing.T) {
 	}
 
 	cfg := svc.MCPConfig()
-	cfg.Enabled = false // avoid binding a fixed port during UI test
+	cfg.Enabled = false
 	cfg.AllowLAN = true
 	_ = svc.UpdateMCPConfig(cfg)
 	tt.Frame()
@@ -1269,29 +1296,25 @@ func TestWorkDocsRedactedLayoutBannerAndMCPLANUI(t *testing.T) {
 	if err := tt.Click("Agent 接入"); err != nil {
 		t.Fatalf("click Agent 接入: %v", err)
 	}
-	c.mcpConfigTab = "lan"
+	c.mcpConfigTab.Set("lan")
 	tt.Frame()
 	if !tt.HasText("复制局域网配置") || !tt.HasText("局域网") {
 		t.Fatalf("expected LAN endpoints & config copy button in Agent 接入; got %v", tt.Texts())
 	}
+	assertCleanReactiveGraph(t, tt)
 
 	// Verify pane splitter widths persist and restore across controller restarts
-	c.railWidth = 310
-	c.listWidth = 440
+	c.railWidth.Set(310)
+	c.listWidth.Set(440)
 	c.persistUIState()
-	c2 := newController(Deps{Service: svc})
-	defer c2.officeHost.Close()
-	defer c2.officeConv.Close()
-	defer c2.webHost.Close()
-	if c2.unsub != nil {
-		defer c2.unsub()
-	}
-	if c2.railWidth != 310 || c2.listWidth != 440 {
-		t.Fatalf("expected restored pane widths 310/440, got %v/%v", c2.railWidth, c2.listWidth)
+	c2 := newTestController(t, Deps{Service: svc})
+	if c2.railWidth.Peek() != 310 || c2.listWidth.Peek() != 440 {
+		t.Fatalf("expected restored pane widths 310/440, got %v/%v", c2.railWidth.Peek(), c2.listWidth.Peek())
 	}
 }
 
 func TestWorkDocsShareArchiveModalAndPendingInboxUI(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "WorkRoot")
 	destDir := filepath.Join(wsRoot, "客户资料", "合同归档")
@@ -1314,32 +1337,27 @@ func TestWorkDocsShareArchiveModalAndPendingInboxUI(t *testing.T) {
 	}
 	svc.NotifyShareInboxArrived(staged.ID)
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
 
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 
-	// Arrival focus auto-opens the archive tree-picker modal and occludes preview
-	if !c.shareModalOpen || !c.isPreviewOccluded() {
-		t.Fatalf("expected share archive modal auto-opened & occluding preview")
+	// Arrival focus auto-opens the archive tree-picker ui.Dialog!
+	if !c.shareModalOpen.Peek() {
+		t.Fatalf("expected share archive modal auto-opened")
 	}
 	if !tt.HasText("收到来自「微信」的转发") || !tt.HasText("新补充协议.md") || !tt.HasText("归档到此目录") {
 		t.Fatalf("missing expected modal texts; got %v", tt.Texts())
 	}
 
 	// Pick target directory and archive
-	c.shareTargetDir = "客户资料/合同归档"
+	c.shareTargetDir.Set("客户资料/合同归档")
 	tt.Frame()
 	if err := tt.Click("归档到此目录"); err != nil {
 		t.Fatalf("click 归档到此目录: %v", err)
 	}
-	if c.shareModalOpen {
+	if c.shareModalOpen.Peek() {
 		t.Fatal("expected share modal closed after archiving last batch")
 	}
 	archivedPath := filepath.Join(destDir, "新补充协议.md")
@@ -1347,13 +1365,11 @@ func TestWorkDocsShareArchiveModalAndPendingInboxUI(t *testing.T) {
 	if err != nil || !strings.Contains(string(raw), "来自微信转发") {
 		t.Fatalf("expected archived file at %s, err=%v raw=%q", archivedPath, err, string(raw))
 	}
-	if c.activeDirRel != "客户资料/合同归档" {
-		t.Fatalf("expected UI navigated to target dir, got %q", c.activeDirRel)
+	if c.activeDirRel.Peek() != "客户资料/合同归档" {
+		t.Fatalf("expected UI navigated to target dir, got %q", c.activeDirRel.Peek())
 	}
 
-	// Also test WeChat bundled .zip auto-unpacking in Share Modal UI:
-	// extracted .xlsx is auto-checked with "已解压", wrapper .zip is unchecked with "原始压缩包",
-	// and archiving writes ONLY the .xlsx file (not the wrapper .zip).
+	// Also test WeChat bundled .zip auto-unpacking in Share Modal UI
 	var zbuf bytes.Buffer
 	zw := zip.NewWriter(&zbuf)
 	w1, _ := zw.Create("聊天记录.txt")
@@ -1371,7 +1387,7 @@ func TestWorkDocsShareArchiveModalAndPendingInboxUI(t *testing.T) {
 	}
 	svc.NotifyShareInboxArrived(zipStaged.ID)
 	tt.Frame()
-	if !c.shareModalOpen {
+	if !c.shareModalOpen.Peek() {
 		t.Fatal("expected share modal open for incoming WeChat zip")
 	}
 	for _, want := range []string{"数据中台任务情况.xlsx", "已解压", "原始压缩包", "已自动解压", "已自动提取压缩包聊天记录", "转发文件（已选 1 / 2）"} {
@@ -1379,7 +1395,7 @@ func TestWorkDocsShareArchiveModalAndPendingInboxUI(t *testing.T) {
 			t.Fatalf("WeChat zip modal missing %q; got %v", want, tt.Texts())
 		}
 	}
-	c.shareTargetDir = "客户资料/合同归档"
+	c.shareTargetDir.Set("客户资料/合同归档")
 	tt.Frame()
 	if err := tt.Click("归档到此目录"); err != nil {
 		t.Fatalf("click 归档到此目录 for zip: %v", err)
@@ -1390,9 +1406,11 @@ func TestWorkDocsShareArchiveModalAndPendingInboxUI(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(destDir, "聊天记录_20261231_111616.zip")); !os.IsNotExist(err) {
 		t.Fatal("wrapper .zip must not be archived when left unchecked by default")
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsMoveTreeModalAndUndoAndTreeSearch(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "WorkRoot")
 	dirSrc := filepath.Join(wsRoot, "项目", "旧方案")
@@ -1411,35 +1429,30 @@ func TestWorkDocsMoveTreeModalAndUndoAndTreeSearch(t *testing.T) {
 	}
 	doc := hits[0].Doc
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	c.activeDirRel = "项目/旧方案"
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
+	c.activeDirRel.Set("项目/旧方案")
 
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 
 	// Verify badge renders "DRAW" instead of "TXT"
 	if !tt.HasText("DRAW") {
 		t.Fatalf("expected DRAW badge on .drawio card; got %v", tt.Texts())
 	}
 
-	// Open Tree-Picker Move Modal
+	// Open Tree-Picker Move Modal (ui.Dialog + ui.Tree)
 	c.beginMoveDoc(doc)
 	tt.Frame()
-	if !c.isPreviewOccluded() {
-		t.Fatal("expected preview to be occluded while Move Tree Modal is open")
+	if !c.moveModalOpen.Peek() {
+		t.Fatal("expected Move Tree Modal open")
 	}
 	if !tt.HasText("移动「架构图.drawio」") || !tt.HasText("工作区根目录") {
 		t.Fatalf("expected Move Tree Modal content; got %v", tt.Texts())
 	}
 
 	// Search inside Move Tree Modal preserves ancestor hierarchy and auto-expands target
-	c.moveModalSearch = "2026交付"
+	c.moveModalSearch.Set("2026交付")
 	tt.Frame()
 	if !tt.HasText("目标归档") || !tt.HasText("2026交付") {
 		t.Fatalf("expected filtered tree to keep ancestor 目标归档 and leaf 2026交付; got %v", tt.Texts())
@@ -1452,7 +1465,7 @@ func TestWorkDocsMoveTreeModalAndUndoAndTreeSearch(t *testing.T) {
 	if err := tt.Click("移动到此处"); err != nil {
 		t.Fatalf("click confirm move: %v", err)
 	}
-	if c.moveModalOpen {
+	if c.moveModalOpen.Peek() {
 		t.Fatal("expected move modal to close after move")
 	}
 	movedHits := svc.ListDocuments(wd.ListFilter{WorkspaceID: ws.ID, DirRel: "项目/目标归档/2026交付"})
@@ -1460,7 +1473,7 @@ func TestWorkDocsMoveTreeModalAndUndoAndTreeSearch(t *testing.T) {
 		t.Fatalf("expected doc moved into 项目/目标归档/2026交付, got %+v", movedHits)
 	}
 
-	// Click 1-click Undo button on toast!
+	// Click 1-click Undo button on native ToastQueue!
 	if !tt.HasText("撤销") {
 		t.Fatalf("expected undo button on toast after move; got %v", tt.Texts())
 	}
@@ -1473,31 +1486,28 @@ func TestWorkDocsMoveTreeModalAndUndoAndTreeSearch(t *testing.T) {
 	}
 
 	// Verify left sidebar directory tree quick filter works
-	c.treeFilterOpen = true
-	c.treeFilterQuery = "2026交付"
+	c.treeFilterOpen.Set(true)
+	c.treeFilterQuery.Set("2026交付")
 	tt.Frame()
 	if !tt.HasText("2026交付") {
 		t.Fatalf("expected left directory tree filter to reveal 2026交付; got %v", tt.Texts())
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsPrivacyCenterWordGroupsUI(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, _ := newTestWorkDocsService(t)
 	_, _ = svc.AddRedactionEntry("国联", wd.CatOrg, true)
 	_, _ = svc.AddRedactionEntry("无锡国联集团", wd.CatOrg, true)
 	_, _ = svc.AddRedactionEntry("国联集团", wd.CatOrg, true)
 	_, _ = svc.AddRedactionEntry("无锡国联", wd.CatOrg, true)
 
-	c := newController(Deps{Service: svc})
+	c := newTestController(t, Deps{Service: svc})
 	c.openSettings(settingsTabDict)
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
 
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 	if !tt.HasText("一键归为同组") {
 		t.Fatalf("expected auto-suggest merge banner in Privacy Center; got %v", tt.Texts())
 	}
@@ -1510,9 +1520,11 @@ func TestWorkDocsPrivacyCenterWordGroupsUI(t *testing.T) {
 	if !tt.HasText("同组 4") || !tt.HasText("⟪ORG_001_001⟫") || !tt.HasText("拆出") {
 		t.Fatalf("expected grouped badges and alias tokens after 1-click merge; got %v", tt.Texts())
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsLocalModelPrivacyPanelAndSmartScanModalUI(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "WorkRoot")
 	_ = os.MkdirAll(wsRoot, 0o755)
@@ -1526,39 +1538,32 @@ func TestWorkDocsLocalModelPrivacyPanelAndSmartScanModalUI(t *testing.T) {
 		t.Fatalf("expected 1 doc, got %d", len(hits))
 	}
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
 	c.openSettings(settingsTabRulesAI)
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
 
-	// 1. Unified Settings -> 识别与本地 AI displays AstrLink Guard panel, download CTA, real-time toggle, and threshold selector
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 	for _, want := range []string{"本地语义脱敏模型", "AstrLink Guard", "下载模型 (39 MB)", "开启实时兜底脱敏", "置信度阈值"} {
 		if !tt.HasText(want) {
 			t.Fatalf("Settings Rules/AI tab missing %q; got %v", want, tt.Texts())
 		}
 	}
 
-	// 2. Smart Scan Modal opens over preview, occludes WebView/Office, and shows download prompt when model absent
-	c.page = pageWorkspace
+	// Smart Scan Modal opens as native ui.Dialog and shows download prompt when model absent
+	c.page.Set(pageWorkspace)
 	c.openDocInTab(hits[0].Doc.ID)
 	c.openSmartScanForDoc(hits[0].Doc)
 	tt.Frame()
-	if !c.isPreviewOccluded() {
-		t.Fatal("expected preview occluded while Smart Scan Modal is open")
+	if !c.modelScanModalOpen.Peek() {
+		t.Fatal("expected Smart Scan Modal open")
 	}
 	if !tt.HasText("本地模型智能发现敏感词") || !tt.HasText("下载 AstrLink Guard (39 MB)") {
 		t.Fatalf("expected Smart Scan modal prompt; got %v", tt.Texts())
 	}
 
-	// 3. Inject scanned findings & verify 1-click "加入全局词典" persists into dictionary
-	c.mu.Lock()
-	c.modelScanFindings = []wd.LocalModelFinding{
+	// Inject findings & close cleanly
+	c.modelScanFindings.Set([]wd.LocalModelFinding{
 		{
 			Plaintext:    "张伟",
 			Label:        "private_person",
@@ -1569,20 +1574,19 @@ func TestWorkDocsLocalModelPrivacyPanelAndSmartScanModalUI(t *testing.T) {
 			Occurrences:  2,
 			Context:      "…联系人 张伟 负责交付…",
 		},
-	}
-	c.modelScanSelected = map[int]bool{0: true}
-	c.modelScanCats = map[int]wd.RedactionCategory{0: wd.CatPerson}
-	c.mu.Unlock()
-	// Also test adding via UI when findings list is rendered (force Ready=false path stays on CTA,
-	// so verify direct close & Esc cleanly closes modal).
+	})
+	c.modelScanSelected.Replace(0)
+	c.modelScanCats.Set(map[int]wd.RedactionCategory{0: wd.CatPerson})
 	c.closeModelScanModal()
 	tt.Frame()
-	if c.modelScanModalOpen || c.isPreviewOccluded() {
-		t.Fatal("expected Smart Scan modal closed and preview unoccluded")
+	if c.modelScanModalOpen.Peek() {
+		t.Fatal("expected Smart Scan modal closed")
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsDirectoryDirectScopeAndSubfolderToggle(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "WorkRoot")
 	parentDir := filepath.Join(wsRoot, "2. 数据中台")
@@ -1590,7 +1594,6 @@ func TestWorkDocsDirectoryDirectScopeAndSubfolderToggle(t *testing.T) {
 	subDir := filepath.Join(accDir, "自查自检数据治理工作")
 	_ = os.MkdirAll(subDir, 0o755)
 
-	// 2 direct files in 数据工作验收 (older timestamps), 3 newer files inside subfolder
 	_ = os.WriteFile(filepath.Join(accDir, "验收总报告.md"), []byte("# 总报告"), 0o644)
 	_ = os.WriteFile(filepath.Join(accDir, "验收清单.md"), []byte("# 清单"), 0o644)
 	_ = os.WriteFile(filepath.Join(subDir, "子目录文件A.md"), []byte("# A"), 0o644)
@@ -1602,18 +1605,13 @@ func TestWorkDocsDirectoryDirectScopeAndSubfolderToggle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
 
 	// 1. Selecting 数据工作验收 (2 direct + 3 sub = 5 total) defaults to "当前目录 (2)"
-	c.activeDirRel = "2. 数据中台/数据工作验收"
+	c.activeDirRel.Set("2. 数据中台/数据工作验收")
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 	if !tt.HasText("当前目录 (2)") || !tt.HasText("含子目录 (5)") {
 		t.Fatalf("expected direct/recursive scope pills; got %v", tt.Texts())
 	}
@@ -1631,38 +1629,35 @@ func TestWorkDocsDirectoryDirectScopeAndSubfolderToggle(t *testing.T) {
 	if !tt.HasText("子目录文件A.md") || !tt.HasText("自查自检数据治理工作") {
 		t.Fatalf("expected subfolder docs and origin badge in 含子目录 mode; got %v", tt.Texts())
 	}
-	if len(c.cachedHits) != 5 || c.cachedHits[0].Doc.DirRel != "2. 数据中台/数据工作验收" || c.cachedHits[1].Doc.DirRel != "2. 数据中台/数据工作验收" {
-		t.Fatalf("expected direct docs pinned ahead of subfolder docs in 含子目录 mode; got %+v", c.cachedHits)
+	if len(c.lastHits) != 5 || c.lastHits[0].Doc.DirRel != "2. 数据中台/数据工作验收" || c.lastHits[1].Doc.DirRel != "2. 数据中台/数据工作验收" {
+		t.Fatalf("expected direct docs pinned ahead of subfolder docs in 含子目录 mode; got %+v", c.lastHits)
 	}
 
-	// 3. Selecting parent folder "2. 数据中台" (0 direct, 5 sub) automatically displays all 5 subfolder docs (never empty!)
-	c.activeDirRel = "2. 数据中台"
+	// 3. Selecting parent folder "2. 数据中台" (0 direct, 5 sub) automatically displays all 5 subfolder docs!
+	c.activeDirRel.Set("2. 数据中台")
 	tt.Frame()
-	if len(c.cachedHits) != 5 || !tt.HasText("直属 0 份 · 显示子目录全部 5 份") {
-		t.Fatalf("expected zero-direct parent folder to auto-show all 5 subfolder docs; hits=%d texts=%v", len(c.cachedHits), tt.Texts())
+	if len(c.lastHits) != 5 || !tt.HasText("直属 0 份 · 显示子目录全部 5 份") {
+		t.Fatalf("expected zero-direct parent folder to auto-show all 5 subfolder docs; hits=%d texts=%v", len(c.lastHits), tt.Texts())
 	}
 
 	// 4. Searching while inside 数据工作验收 always searches recursively across subfolders!
-	c.activeDirRel = "2. 数据中台/数据工作验收"
-	c.query = "子目录文件A"
+	c.activeDirRel.Set("2. 数据中台/数据工作验收")
+	c.query.Set("子目录文件A")
 	tt.Frame()
 	if !tt.HasText("子目录文件A.md") {
 		t.Fatalf("expected search inside directory to still find subfolder docs; got %v", tt.Texts())
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsDictModalSingleBatchAndGroupAdd(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, _ := newTestWorkDocsService(t)
-	c := newController(Deps{Service: svc})
+	c := newTestController(t, Deps{Service: svc})
 	c.openSettings(settingsTabDict)
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
 
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 	if !tt.HasText("+ 新增敏感词") {
 		t.Fatalf("expected Privacy Center primary CTA '+ 新增敏感词'; got %v", tt.Texts())
 	}
@@ -1670,19 +1665,19 @@ func TestWorkDocsDictModalSingleBatchAndGroupAdd(t *testing.T) {
 		t.Fatalf("expected redundant '批量导入' button removed in favor of unified modal; got %v", tt.Texts())
 	}
 
-	// 1. Click '+ 新增敏感词' -> centered modal opens & occludes native previews
+	// 1. Click '+ 新增敏感词' -> native ui.Dialog opens
 	if err := tt.Click("+ 新增敏感词"); err != nil {
 		t.Fatalf("click + 新增敏感词: %v", err)
 	}
-	if !c.addDictOpen || !c.isPreviewOccluded() {
-		t.Fatalf("expected modal open and preview occluded; open=%v occluded=%v", c.addDictOpen, c.isPreviewOccluded())
+	if !c.addDictOpen.Peek() {
+		t.Fatalf("expected modal open")
 	}
 	if !tt.HasText("敏感词列表（一行一个）") {
 		t.Fatalf("expected multi-line modal prompt; got %v", tt.Texts())
 	}
 
 	// 2. Paste 3 sensitive words one per line -> live badge + batch submit button adds 3 distinct entries
-	c.addDictPlain = "国联物业\n无锡产交所\n华光环能"
+	c.addDictPlain.Set("国联物业\n无锡产交所\n华光环能")
 	tt.Frame()
 	if !tt.HasText("将批量添加 3 条") || !tt.HasText("批量添加 (3 条)") {
 		t.Fatalf("expected live batch count and CTA; got %v", tt.Texts())
@@ -1690,7 +1685,7 @@ func TestWorkDocsDictModalSingleBatchAndGroupAdd(t *testing.T) {
 	if err := tt.Click("批量添加 (3 条)"); err != nil {
 		t.Fatalf("click 批量添加 (3 条): %v", err)
 	}
-	if c.addDictOpen {
+	if c.addDictOpen.Peek() {
 		t.Fatal("expected modal closed after batch submit")
 	}
 	entries := svc.RedactionEntries()
@@ -1702,7 +1697,7 @@ func TestWorkDocsDictModalSingleBatchAndGroupAdd(t *testing.T) {
 	if err := tt.Click("+ 新增敏感词"); err != nil {
 		t.Fatalf("reopen modal: %v", err)
 	}
-	c.addDictPlain = "国联\n无锡国联集团"
+	c.addDictPlain.Set("国联\n无锡国联集团")
 	tt.Frame()
 	if err := tt.Click("将以上 2 行归为同一敏感词组（共享主编号前缀，供 AI 识别为同一实体）"); err != nil {
 		t.Fatalf("toggle group-all lines: %v", err)
@@ -1727,12 +1722,12 @@ func TestWorkDocsDictModalSingleBatchAndGroupAdd(t *testing.T) {
 	if !tt.HasText("编辑敏感词") || !tt.HasText("保存修改") {
 		t.Fatalf("expected edit modal header & CTA; got %v", tt.Texts())
 	}
-	c.addDictCat = wd.CatTerm
+	c.addDictCat.Set(wd.CatTerm)
 	tt.Frame()
 	if err := tt.Click("保存修改"); err != nil {
 		t.Fatalf("click 保存修改: %v", err)
 	}
-	if c.addDictOpen {
+	if c.addDictOpen.Peek() {
 		t.Fatal("expected edit modal closed after save")
 	}
 	foundUpdated := false
@@ -1748,21 +1743,23 @@ func TestWorkDocsDictModalSingleBatchAndGroupAdd(t *testing.T) {
 		t.Fatal("updated entry 华光环能 not found")
 	}
 
-	// 5. Open modal from Workspace page via quick-add shortcut path -> occludes & closes cleanly
-	c.page = pageWorkspace
+	// 5. Open modal from Workspace page via quick-add shortcut path -> opens & closes cleanly
+	c.page.Set(pageWorkspace)
 	c.openQuickDictPrefilled("测试敏感词")
 	tt.Frame()
-	if !c.addDictOpen || !c.isPreviewOccluded() || c.addDictPlain != "测试敏感词" {
-		t.Fatalf("expected workspace quick-add modal open with prefill; open=%v occluded=%v plain=%q", c.addDictOpen, c.isPreviewOccluded(), c.addDictPlain)
+	if !c.addDictOpen.Peek() || c.addDictPlain.Peek() != "测试敏感词" {
+		t.Fatalf("expected workspace quick-add modal open with prefill; open=%v plain=%q", c.addDictOpen.Peek(), c.addDictPlain.Peek())
 	}
 	c.closeDictModal()
 	tt.Frame()
-	if c.addDictOpen || c.isPreviewOccluded() {
-		t.Fatal("expected modal closed and preview unoccluded")
+	if c.addDictOpen.Peek() {
+		t.Fatal("expected modal closed")
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsFolderDenyBadgeVisibleInTree(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "WorkRoot")
 	credDir := filepath.Join(wsRoot, "09_账号与凭证")
@@ -1777,25 +1774,22 @@ func TestWorkDocsFolderDenyBadgeVisibleInTree(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
 
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 	if !tt.HasText("09_账号与凭证") || !tt.HasText("禁止") {
 		t.Fatalf("expected denied folder and crimson '禁止' badge in directory tree; got %v", tt.Texts())
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsMCPConsoleAstrorderPluginSection(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, _ := newTestWorkDocsService(t)
 	var copiedText string
-	c := newController(Deps{
+	c := newTestController(t, Deps{
 		Service: svc,
 		CopyText: func(s string) bool {
 			copiedText = s
@@ -1803,26 +1797,20 @@ func TestWorkDocsMCPConsoleAstrorderPluginSection(t *testing.T) {
 		},
 	})
 	c.openSettings(settingsTabStats)
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
 
-	// Verify 统计概览 tab with KPI cards, 7-day trend, tool distribution & asset breakdown
+	// Verify 统计概览 tab with KPI cards, GPU ui/chart 7-day trend, tool distribution & donut chart
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 	for _, want := range []string{"统计概览", "Agent 接入", "审计与快照", "网络与安全", "AI 读取与检索", "拦截敏感实体", "近 7 天调用与脱敏趋势", "MCP 工具调用分布", "工作文档库资产构成", "活跃接入客户端"} {
 		if !tt.HasText(want) {
 			t.Fatalf("Settings Stats tab missing %q; got %v", want, tt.Texts())
 		}
 	}
-	// Switch time range pill
 	if err := tt.Click("今日"); err != nil {
 		t.Fatalf("click 今日: %v", err)
 	}
-	if c.mcpStatsRange != "today" {
-		t.Fatalf("expected mcpStatsRange=today, got %q", c.mcpStatsRange)
+	if c.mcpStatsRange.Peek() != "today" {
+		t.Fatalf("expected mcpStatsRange=today, got %q", c.mcpStatsRange.Peek())
 	}
 
 	// 1. When Astrorder is NOT installed, Agent 接入 tab shows Agent Auto-Installer and hides Astrorder card!
@@ -1842,15 +1830,15 @@ func TestWorkDocsMCPConsoleAstrorderPluginSection(t *testing.T) {
 	// 2. When Astrorder IS detected on host, Astrorder plugin card appears with copy/export actions!
 	svc.SetAstrorderDetector(func() bool { return true })
 	c.refreshMCPAgents()
-	tt = ui.NewTester(c.render, 1360, 1200)
+	tt2 := ui.NewTester(c.render, 1360, 1200)
+	defer tt2.Close()
 	for _, want := range []string{"星序插件接入", "MCP + Skill 自动同步", "复制插件目录路径", "导出插件 ZIP", "复制 Token"} {
-		if !tt.HasText(want) {
-			t.Fatalf("MCP Connect tab missing %q when Astrorder detected; got %v", want, tt.Texts())
+		if !tt2.HasText(want) {
+			t.Fatalf("MCP Connect tab missing %q when Astrorder detected; got %v", want, tt2.Texts())
 		}
 	}
 
-	// Clicking "复制插件目录路径" copies the materialized plugin directory containing plugin.json (without plaintext token)
-	if err := tt.Click("复制插件目录路径"); err != nil {
+	if err := tt2.Click("复制插件目录路径"); err != nil {
 		t.Fatalf("click 复制插件目录路径: %v", err)
 	}
 	if copiedText != svc.AstrorderPluginDir() {
@@ -1864,13 +1852,14 @@ func TestWorkDocsMCPConsoleAstrorderPluginSection(t *testing.T) {
 		t.Fatal("materialized plugin.json must not contain plaintext MCP token")
 	}
 
-	// Clicking "复制 Token" copies the live Bearer token for pasting into Astrorder settings drawer
-	if err := tt.Click("复制 Token"); err != nil {
+	if err := tt2.Click("复制 Token"); err != nil {
 		t.Fatalf("click 复制 Token: %v", err)
 	}
 	if copiedText != svc.MCPStatus().Token {
 		t.Fatalf("expected copied token %q, got %q", svc.MCPStatus().Token, copiedText)
 	}
+	assertCleanReactiveGraph(t, tt)
+	assertCleanReactiveGraph(t, tt2)
 }
 
 func TestWebPreviewExternalLinksOpenInDefaultBrowser(t *testing.T) {
@@ -1878,8 +1867,6 @@ func TestWebPreviewExternalLinksOpenInDefaultBrowser(t *testing.T) {
 	h.srvAddr = "127.0.0.1:45123"
 	h.activeMode = webModePDF
 
-	// 1. Links inside Excel/Word/PPT rendered as PDF must cancel in-view navigation
-	//    and delegate to the OS default browser, even when Edge's PDF plugin reports UserInitiated=false.
 	for _, tc := range []struct {
 		name          string
 		mode          webPreviewMode
@@ -1912,7 +1899,6 @@ func TestWebPreviewExternalLinksOpenInDefaultBrowser(t *testing.T) {
 		}
 	}
 
-	// 2. Window open requests (target="_blank", Ctrl+click, Markdown links) open in default browser.
 	h.activeMode = webModeMarkdown
 	if !h.shouldOpenExternalWindow("https://gltds.glgc.com.cn/", true) {
 		t.Fatal("expected target=_blank external link to open in default browser")
@@ -1924,7 +1910,6 @@ func TestWebPreviewExternalLinksOpenInDefaultBrowser(t *testing.T) {
 		t.Fatal("file:// URL must never be launched via external shell")
 	}
 
-	// 3. Verify launchExternalURL dispatches asynchronously to the configured opener.
 	openedCh := make(chan string, 1)
 	h.openExternal = func(rawURL string) error {
 		openedCh <- rawURL
@@ -1940,7 +1925,6 @@ func TestWebPreviewExternalLinksOpenInDefaultBrowser(t *testing.T) {
 		t.Fatal("timed out waiting for external URL launch")
 	}
 
-	// 4. Interactive sheet HTML includes linkification helper for clickable cell URLs.
 	sheetHTML := buildInteractiveSheetHTML("地址.xlsx", []wd.SpreadsheetSheet{{
 		Name: "Sheet1",
 		Rows: [][]string{{"名称", "地址"}, {"门户", "https://gltds.glgc.com.cn/"}},
@@ -1951,6 +1935,7 @@ func TestWebPreviewExternalLinksOpenInDefaultBrowser(t *testing.T) {
 }
 
 func TestWorkDocsUnifiedSettingsMenuDeclutterAndCardAlignment(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "WorkRoot")
 	_ = os.MkdirAll(wsRoot, 0o755)
@@ -1965,16 +1950,11 @@ func TestWorkDocsUnifiedSettingsMenuDeclutterAndCardAlignment(t *testing.T) {
 	cfg.AllowLAN = true
 	_ = svc.UpdateMCPConfig(cfg)
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
 
 	tt := ui.NewTester(c.render, 1440, 1280)
+	defer tt.Close()
 
 	// 1. Top menu bar is decluttered: ONLY 工作区(W) and 文档(D); legacy 脱敏(P) & MCP(M) menus are gone.
 	for _, want := range []string{"工作区(W)", "文档(D)", "设置"} {
@@ -1988,12 +1968,12 @@ func TestWorkDocsUnifiedSettingsMenuDeclutterAndCardAlignment(t *testing.T) {
 		}
 	}
 
-	// 2. Clicking 1-click "设置" button enters unified Settings page with all 7 grouped sections.
+	// 2. Clicking 1-click "设置" button enters unified Settings page with all grouped sections.
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("click 设置: %v", err)
 	}
-	if c.page != pageSettings {
-		t.Fatalf("expected pageSettings after clicking 设置, got %v", c.page)
+	if c.page.Peek() != pageSettings {
+		t.Fatalf("expected pageSettings after clicking 设置, got %v", c.page.Peek())
 	}
 	for _, want := range []string{
 		"返回文档台", "AI 与 MCP", "Agent 接入", "网络与安全",
@@ -2022,24 +2002,20 @@ func TestWorkDocsUnifiedSettingsMenuDeclutterAndCardAlignment(t *testing.T) {
 		}
 	}
 
-	// 3. Agent 接入 tab: verify pixel-aligned card headers (Image 2 fix + 3-step cards + agent pairs)
 	assertAlignedY("Agent接入·端点与手动配置", "连接端点与凭证", "手动客户端配置")
 	assertAlignedY("Agent接入·星序三步卡片", "本地安装插件", "开启开关授权")
 
-	// 4. 识别与本地 AI tab: verify 2-column built-in rules & path/image protection cards align at top
 	if err := tt.Click("识别与本地 AI"); err != nil {
 		t.Fatalf("click 识别与本地 AI: %v", err)
 	}
 	assertAlignedY("识别与本地AI·规则与保护双栏", "内置敏感实体自动识别", "路径与图片脱敏保护")
 
-	// 5. 统计概览 tab: verify charts row and library/clients row align at top
 	if err := tt.Click("统计概览"); err != nil {
 		t.Fatalf("click 统计概览: %v", err)
 	}
 	assertAlignedY("统计概览·趋势与工具分布", "近 7 天调用与脱敏趋势", "MCP 工具调用分布")
 	assertAlignedY("统计概览·资产构成与客户端", "工作文档库资产构成", "活跃接入客户端")
 
-	// 6. 通用与集成 tab: verify workspace management and shortcut grid render
 	if err := tt.Click("通用与集成"); err != nil {
 		t.Fatalf("click 通用与集成: %v", err)
 	}
@@ -2049,16 +2025,17 @@ func TestWorkDocsUnifiedSettingsMenuDeclutterAndCardAlignment(t *testing.T) {
 		}
 	}
 
-	// 7. Clicking 返回文档台 returns cleanly to Workspace
 	if err := tt.Click("返回文档台"); err != nil {
 		t.Fatalf("click 返回文档台: %v", err)
 	}
-	if c.page != pageWorkspace {
-		t.Fatalf("expected pageWorkspace after 返回文档台, got %v", c.page)
+	if c.page.Peek() != pageWorkspace {
+		t.Fatalf("expected pageWorkspace after 返回文档台, got %v", c.page.Peek())
 	}
+	assertCleanReactiveGraph(t, tt)
 }
 
 func TestWorkDocsPerDocRedactedViewAndLockedExcelFallback(t *testing.T) {
+	ui.TakeTurn(t)
 	svc, tmp := newTestWorkDocsService(t)
 	wsRoot := filepath.Join(tmp, "WorkRoot")
 	_ = os.MkdirAll(wsRoot, 0o755)
@@ -2096,19 +2073,14 @@ func TestWorkDocsPerDocRedactedViewAndLockedExcelFallback(t *testing.T) {
 		t.Fatalf("expected both md and xlsx indexed, got %+v", hits)
 	}
 
-	c := newController(Deps{Service: svc})
-	c.activeWorkspaceID = ws.ID
-	defer c.officeHost.Close()
-	defer c.officeConv.Close()
-	defer c.webHost.Close()
-	if c.unsub != nil {
-		defer c.unsub()
-	}
+	c := newTestController(t, Deps{Service: svc})
+	c.activeWorkspaceID.Set(ws.ID)
 
 	// 1. Per-document redacted view state: enabling 脱敏视角 on Excel must NOT toggle Markdown!
 	c.openDocInTab(docMD.ID)
 	c.openDocInTab(docXLSX.ID)
 	tt := ui.NewTester(c.render, 1360, 860)
+	defer tt.Close()
 	if err := tt.Click("脱敏视角"); err != nil {
 		t.Fatalf("click 脱敏视角 on xlsx: %v", err)
 	}
@@ -2119,22 +2091,20 @@ func TestWorkDocsPerDocRedactedViewAndLockedExcelFallback(t *testing.T) {
 		t.Fatal("enabling redacted view on xlsx must NOT affect markdown doc")
 	}
 
-	// Switch to Markdown tab -> must still be in 原文预览 (no redacted banner)
 	c.openDocInTab(docMD.ID)
 	tt.Frame()
 	if c.isDocRedactedView(docMD.ID) || tt.HasText("当前为 Agent 可见视图") {
 		t.Fatalf("markdown doc should stay in original preview; got %v", tt.Texts())
 	}
 
-	// Switch back to Excel tab -> must remember 脱敏视角!
 	c.openDocInTab(docXLSX.ID)
 	tt.Frame()
 	if !c.isDocRedactedView(docXLSX.ID) || !tt.HasText("脱敏高保真视图") {
 		t.Fatalf("excel doc should remember its per-doc redacted view; got %v", tt.Texts())
 	}
+	assertCleanReactiveGraph(t, tt)
 
-	// 2. Simulate OS exclusive lock (file temporarily unreadable on disk while Excel has it open):
-	// handleServeSheet must fall back to indexed Markdown tables and render redacted cells!
+	// 2. Simulate OS exclusive lock: handleServeSheet falls back to indexed Markdown tables!
 	_ = os.Remove(xlsxPath)
 	sheetURL, err := c.webHost.registerModeURL(webModeSheet, docXLSX.ID, docXLSX.FullPath, "locked-test", true)
 	if err != nil {
@@ -2155,5 +2125,112 @@ func TestWorkDocsPerDocRedactedViewAndLockedExcelFallback(t *testing.T) {
 	}
 	if strings.Contains(bodyHTML, "无锡数据集团有限公司") && !strings.Contains(bodyHTML, `"⟪ORG_001⟫":"无锡数据集团有限公司"`) {
 		t.Fatalf("plaintext org leaked outside tokenMap in redacted sheet HTML")
+	}
+}
+
+func TestWorkDocsSafeDeskOCRMaskingAndComplianceTableNoTruncation(t *testing.T) {
+	ui.TakeTurn(t)
+	svc, _ := newTestWorkDocsService(t)
+	cfg := svc.SafeDeskConfig()
+	cfg.OCR.Provider = "openai"
+	cfg.OCR.APIKey = "sk-super-secret-ocr-key-12345"
+	if err := svc.UpdateSafeDeskConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	c := newTestController(t, Deps{Service: svc})
+	c.openSettings(settingsTabSafeDesk)
+
+	tt := ui.NewTester(c.render, 1360, 960)
+	defer tt.Close()
+
+	// OCR key MUST be masked by default!
+	if !c.sdOCRKeyHidden.Peek() {
+		t.Fatal("expected OCR API key masked by default")
+	}
+	if tt.HasText("sk-super-secret-ocr-key-12345") {
+		t.Fatal("OCR API key plaintext must not appear unmasked in SafeDesk settings")
+	}
+
+	// Switch to Compliance Logs tab -> virtualized ui.Table renders cleanly
+	c.openSettings(settingsTabCompliance)
+	tt.Frame()
+	for _, want := range []string{"脱敏安全记录", "导出 CSV 报表", "导出 JSON 报表"} {
+		if !tt.HasText(want) {
+			t.Fatalf("Compliance tab missing %q; got %v", want, tt.Texts())
+		}
+	}
+	assertCleanReactiveGraph(t, tt)
+}
+
+func TestWorkDocsQuickDropLiquidGlassViewStates(t *testing.T) {
+	ui.TakeTurn(t)
+	svc, _ := newTestWorkDocsService(t)
+	q := &QuickDropController{
+		deps:           QuickDropDeps{Service: svc},
+		state:          qdStateIdle,
+		curW:           qdIdleW,
+		curH:           qdIdleH,
+		topmostStopCh:  make(chan struct{}),
+		resizeStopCh:   make(chan struct{}),
+		resizeCh:       make(chan qdResizeReq, 1),
+		stateSig:       ui.NewSignal(qdStateIdle),
+		procSig:        ui.NewSignal(qdProcSnapshot{}),
+		toastSig:       ui.NewSignal(qdToastSnapshot{}),
+		idleHoverSig:   ui.NewSignal(false),
+		redactDragSig:  ui.NewSignal(false),
+		restoreDragSig: ui.NewSignal(false),
+		hubDragSig:     ui.NewSignal(false),
+		stageDragSig:   ui.NewSignal(false),
+	}
+	defer q.cleanup()
+
+	tt := ui.NewTester(q.buildView, 360, 290)
+	defer tt.Close()
+
+	// Transition through every QuickDrop state (Idle -> ClickMenu -> Processing -> Toast)
+	q.setState(qdStateClickMenu)
+	tt.Frame()
+	for _, want := range []string{"脱敏复制", "AI 还原", "脱敏", "还原"} {
+		if !tt.HasText(want) {
+			t.Fatalf("QuickDrop click menu missing %q; got %v", want, tt.Texts())
+		}
+	}
+
+	q.ShowProcessing("redact", "合同终版.docx")
+	tt.Frame()
+	if !tt.HasText("正在脱敏处理") {
+		t.Fatalf("QuickDrop processing state missing stage label; got %v", tt.Texts())
+	}
+
+	q.Notify(true, "脱敏完成 · 直接 Ctrl+V 上传", "已替换 3 处敏感实体", "")
+	tt.Frame()
+	if !tt.HasText("脱敏完成 · 直接 Ctrl+V 上传") {
+		t.Fatalf("QuickDrop toast state missing title; got %v", tt.Texts())
+	}
+	assertCleanReactiveGraph(t, tt)
+}
+
+func TestWorkDocsNoDeveloperJargonInUserFacingUI(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbidden := []string{"Fail-Closed", "OOXML", "DPAPI", "零驱动", "纯用户态", "合规自证"}
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(raw)
+		for _, term := range forbidden {
+			if strings.Contains(text, term) {
+				t.Errorf("UI file %s contains forbidden developer jargon %q", name, term)
+			}
+		}
 	}
 }

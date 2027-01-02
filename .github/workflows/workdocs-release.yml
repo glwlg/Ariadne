@@ -60,6 +60,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Run unit & race tests
         run: |
           go test -race ./internal/workdocs ./internal/mygotools/workdocs ./internal/releasepack ./internal/setupstub ./cmd/fancun-workdocs
@@ -74,9 +77,13 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+      - uses: dtolnay/rust-toolchain@stable
       - name: Verify Windows tests & vet
         shell: bash
         run: |
@@ -106,6 +113,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - name: Verify macOS tests & vet (incl. Darwin ONNX Runtime backend)
         run: |
           go vet ./internal/workdocs ./internal/mygotools/workdocs ./cmd/fancun-workdocs

@@ -81,3 +81,48 @@ func blankPNG(t *testing.T, width int, height int) []byte {
 	}
 	return buffer.Bytes()
 }
+
+func TestDecodeInvertedDarkModeQRCode(t *testing.T) {
+	text := "https://fancun.local/dark-mode-qr"
+	qr, err := goqrcode.New(text, goqrcode.Medium)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Invert colors (light modules on dark background) to simulate dark-mode QR.
+	qr.ForegroundColor = color.White
+	qr.BackgroundColor = color.RGBA{R: 18, G: 20, B: 24, A: 255}
+	data, err := qr.PNG(256)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result := decodeImageBytes(data)
+	if !result.OK || result.Text != text {
+		t.Fatalf("expected dark-mode inverted QR to decode, got %#v", result)
+	}
+}
+
+func TestDecodeCurrentScreenDoesNotPolluteCaptureHistory(t *testing.T) {
+	root := t.TempDir()
+	captures := capturehistory.NewServiceWithPaths(filepath.Join(root, "capture_history.json"), filepath.Join(root, "capture_images"))
+	text := "https://fancun.local/screen-qr"
+	qrPNG, err := goqrcode.Encode(text, goqrcode.Medium, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	orig := captureCurrentScreenForQR
+	captureCurrentScreenForQR = func() ([]byte, capturehistory.ScreenBounds, error) {
+		return qrPNG, capturehistory.ScreenBounds{Width: 256, Height: 256}, nil
+	}
+	t.Cleanup(func() { captureCurrentScreenForQR = orig })
+
+	service := NewService(captures)
+	res := service.DecodeCurrentScreen()
+	if !res.OK || res.Text != text {
+		t.Fatalf("expected DecodeCurrentScreen to succeed, got %#v", res)
+	}
+	if captures.Status().Count != 0 {
+		t.Fatalf("DecodeCurrentScreen must not pollute capturehistory, got count=%d", captures.Status().Count)
+	}
+}

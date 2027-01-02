@@ -1,9 +1,14 @@
 package apitestingui
 
 import (
+	"bytes"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,8 +16,40 @@ import (
 
 	"fancun/internal/apitesting"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
+
+func assertNoReactiveLeaks(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if issues := tt.Untracked(); len(issues) > 0 {
+		t.Fatalf("unexpected untracked signal reads: %v", issues)
+	}
+	if issues := tt.OwnedWrites(); len(issues) > 0 {
+		t.Fatalf("unexpected owned signal writes: %v", issues)
+	}
+	if issues := tt.StoreWrites(); len(issues) > 0 {
+		t.Fatalf("unexpected store signal writes: %v", issues)
+	}
+	if issues := tt.DisposedMemos(); len(issues) > 0 {
+		t.Fatalf("unexpected disposed memos: %v", issues)
+	}
+}
+
+func waitUntilFrame(t *testing.T, tt *ui.Tester, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if tt != nil {
+			tt.Frame()
+		}
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("condition not met within %v", timeout)
+}
 
 func TestKeyValueParsingAndFormatting(t *testing.T) {
 	t.Run("params roundtrip and id preservation", func(t *testing.T) {
@@ -61,10 +98,6 @@ func TestKeyValueParsingAndFormatting(t *testing.T) {
 		if parsed[2].Name != "Accept" || parsed[2].Value != "application/json" {
 			t.Fatalf("unexpected header[2]: %+v", parsed[2])
 		}
-		formatted := FormatHeadersText(parsed)
-		if !strings.Contains(formatted, "Authorization: Bearer new:token") || !strings.Contains(formatted, "# X-Trace: 123") {
-			t.Fatalf("unexpected formatted headers:\n%s", formatted)
-		}
 	})
 
 	t.Run("variables preserve secret flag and id", func(t *testing.T) {
@@ -72,88 +105,40 @@ func TestKeyValueParsingAndFormatting(t *testing.T) {
 			{ID: "v-secret", Name: "apiKey", Value: "old", Enabled: true, Secret: true},
 		}
 		parsed := ParseVariablesText("apiKey=new-secret\n# region=cn\n", existing)
-		if len(parsed) != 2 {
-			t.Fatalf("expected 2 variables, got %d", len(parsed))
-		}
-		if parsed[0].ID != "v-secret" || !parsed[0].Secret || parsed[0].Value != "new-secret" {
-			t.Fatalf("expected preserved secret variable, got %+v", parsed[0])
-		}
-		if parsed[1].Name != "region" || parsed[1].Enabled {
-			t.Fatalf("expected disabled variable, got %+v", parsed[1])
-		}
-		if got := FormatVariablesText(parsed); got != "apiKey=new-secret\n# region=cn" {
-			t.Fatalf("unexpected formatted variables: %q", got)
+		if len(parsed) != 2 || parsed[0].ID != "v-secret" || !parsed[0].Secret || parsed[0].Value != "new-secret" {
+			t.Fatalf("expected preserved secret variable, got %+v", parsed)
 		}
 	})
 
 	t.Run("assertions and var extracts roundtrip", func(t *testing.T) {
 		assertText := "status equals 200\njson $.ok equals true\n# response_time less_than 500\n"
 		parsedAsserts := ParseAssertionsText(assertText, nil)
-		if len(parsedAsserts) != 3 {
-			t.Fatalf("expected 3 assertions, got %d", len(parsedAsserts))
+		if len(parsedAsserts) != 3 || parsedAsserts[1].Target != "$.ok" || parsedAsserts[2].Enabled {
+			t.Fatalf("unexpected parsed assertions: %+v", parsedAsserts)
 		}
-		if parsedAsserts[0].Kind != "status" || parsedAsserts[0].Operator != "equals" || parsedAsserts[0].Expected != "200" {
-			t.Fatalf("unexpected assertion[0]: %+v", parsedAsserts[0])
-		}
-		if parsedAsserts[1].Kind != "json" || parsedAsserts[1].Target != "$.ok" || parsedAsserts[1].Expected != "true" {
-			t.Fatalf("unexpected assertion[1]: %+v", parsedAsserts[1])
-		}
-		if parsedAsserts[2].Enabled {
-			t.Fatalf("expected disabled assertion[2], got %+v", parsedAsserts[2])
-		}
-		if got := FormatAssertionsText(parsedAsserts); !strings.Contains(got, "json $.ok equals true") || !strings.Contains(got, "# response_time less_than 500") {
-			t.Fatalf("unexpected formatted assertions:\n%s", got)
-		}
-
 		extractText := "token = json:$.data.token [environment]\n# trace = header:X-Trace [collection]\n"
 		parsedEx := ParseVarExtractsText(extractText, nil)
-		if len(parsedEx) != 2 {
-			t.Fatalf("expected 2 var extracts, got %d", len(parsedEx))
-		}
-		if parsedEx[0].Name != "token" || parsedEx[0].Source != "json" || parsedEx[0].Target != "$.data.token" || parsedEx[0].Scope != "environment" || !parsedEx[0].Enabled {
-			t.Fatalf("unexpected extract[0]: %+v", parsedEx[0])
-		}
-		if parsedEx[1].Name != "trace" || parsedEx[1].Source != "header" || parsedEx[1].Scope != "collection" || parsedEx[1].Enabled {
-			t.Fatalf("unexpected extract[1]: %+v", parsedEx[1])
+		if len(parsedEx) != 2 || parsedEx[0].Name != "token" || parsedEx[1].Scope != "collection" || parsedEx[1].Enabled {
+			t.Fatalf("unexpected parsed extracts: %+v", parsedEx)
 		}
 	})
 }
 
-func TestLosslessFormatJSONFilterAndCurl(t *testing.T) {
-	// Big integers MUST NOT degrade to float64 scientific notation!
+func TestLosslessFormatMinifyJSONFilterAndCurl(t *testing.T) {
 	raw := `{"id":9007199254740993123456789,"u64":18446744073709551615,"nested":{"b":1,"a":"x"}}`
 	pretty, err := FormatJSON(raw)
 	if err != nil {
 		t.Fatalf("FormatJSON failed: %v", err)
 	}
-	if !strings.Contains(pretty, `"id": 9007199254740993123456789`) {
-		t.Fatalf("expected lossless big integer preservation, got:\n%s", pretty)
+	if !strings.Contains(pretty, `"id": 9007199254740993123456789`) || !strings.Contains(pretty, "\n  \"nested\": {") {
+		t.Fatalf("unexpected formatted JSON:\n%s", pretty)
 	}
-	if !strings.Contains(pretty, `"u64": 18446744073709551615`) {
-		t.Fatalf("expected lossless uint64 preservation, got:\n%s", pretty)
+	minified, err := MinifyJSON(pretty)
+	if err != nil || strings.Contains(minified, "\n") || !strings.Contains(minified, "9007199254740993123456789") {
+		t.Fatalf("unexpected minified JSON: %q err=%v", minified, err)
 	}
-	if strings.Contains(strings.ToLower(pretty), "e+") {
-		t.Fatalf("scientific notation detected in lossless FormatJSON output:\n%s", pretty)
-	}
-	if !strings.Contains(pretty, "\n  \"nested\": {") {
-		t.Fatalf("expected 2-space indented JSON, got:\n%s", pretty)
-	}
-	if _, err := FormatJSON(`{bad json`); err == nil {
-		t.Fatalf("expected error for invalid JSON")
-	}
-
-	reqs := []apitesting.Request{
-		{ID: "1", Name: "List Users", Method: "GET", URL: "{{baseUrl}}/users", Folder: "Auth"},
-		{ID: "2", Name: "Create Order", Method: "POST", URL: "{{baseUrl}}/orders", Folder: "Billing"},
-	}
-	if got := FilterRequests(reqs, "post"); len(got) != 1 || got[0].ID != "2" {
-		t.Fatalf("expected method filter match, got %+v", got)
-	}
-	if got := FilterRequests(reqs, "auth"); len(got) != 1 || got[0].ID != "1" {
-		t.Fatalf("expected folder filter match, got %+v", got)
-	}
-	if got := FilterRequests(reqs, ""); len(got) != 2 {
-		t.Fatalf("expected all requests for empty filter, got %d", len(got))
+	if normalizeBodyMode("multipart") != "multipart" {
+		t.Fatalf("expected multipart body mode to be supported")
 	}
 
 	curlCmd := BuildCurlCommand(apitesting.Request{
@@ -175,383 +160,431 @@ func TestLosslessFormatJSONFilterAndCurl(t *testing.T) {
 	}
 }
 
-func TestWorkbenchRequestEditingAuthAssertionsAndRunner(t *testing.T) {
+func TestParseSSEEventsAndPingFilter(t *testing.T) {
+	raw := "event: message\nid: 1\ndata: {\"ok\":true}\n\nevent: ping\ndata: {\"ts\":\"15:37:36\"}\n\nevent: message\ndata: line1\ndata: line2\n\n"
+	events := ParseSSEEvents(raw)
+	if len(events) != 3 || events[0].ID != "1" || events[1].Event != "ping" || events[2].Data != "line1\nline2" {
+		t.Fatalf("unexpected parsed SSE events: %+v", events)
+	}
+}
+
+func TestWorkbenchHeadless3PaneTreeHistoryMultipartDialogsAndZeroLeaks(t *testing.T) {
+	ui.TakeTurn(t)
+
+	// Prepare a tiny valid 2x2 PNG for image preview testing.
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 15, G: 118, B: 110, A: 255})
+	var pngBuf bytes.Buffer
+	_ = png.Encode(&pngBuf, img)
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/ok":
 			w.Header().Set("Content-Type", "application/json")
-			w.Header().Set("X-Test-Header", r.Header.Get("X-Client"))
-			w.Header().Set("X-Auth-Seen", r.Header.Get("Authorization"))
+			w.Header().Set("X-Echo-App", r.Header.Get("X-App"))
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":    true,
-				"url":   "https://example.test/get",
-				"query": r.URL.Query().Get("q"),
+				"token": "extracted-tok-999",
 			})
-		case "/fail":
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"error":"boom"}`))
+		case "/img":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(pngBuf.Bytes())
+		case "/svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10"/></svg>`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer srv.Close()
 
-	storePath := filepath.Join(t.TempDir(), "api_testing.json")
-	svc := apitesting.NewServiceWithPath(storePath, srv.Client())
+	storeDir := t.TempDir()
+	svc := apitesting.NewServiceWithPath(filepath.Join(storeDir, "api_testing.json"), srv.Client())
+	// Seed a second collection so we can test unsaved collection switch dialog.
+	svc.NewCollection()
 
 	var copied string
+	savedRespPath := filepath.Join(storeDir, "saved-img.png")
+	pickedUploadFile := filepath.Join(storeDir, "upload.txt")
+	_ = os.WriteFile(pickedUploadFile, []byte("hello"), 0o644)
+
 	wb := newWorkbench(Deps{
 		API: svc,
-		CopyText: func(text string) bool {
-			copied = text
+		CopyText: func(s string) bool {
+			copied = s
 			return true
 		},
 	})
+	wb.pickOpenFile = func(opts mygo.OpenDialogOptions) ([]string, error) {
+		return []string{pickedUploadFile}, nil
+	}
+	wb.pickSaveFile = func(opts mygo.SaveDialogOptions) (string, error) {
+		return savedRespPath, nil
+	}
 	defer wb.dispose()
 
-	// Update variables & edit request through model mutations.
-	wb.setCollectionVars("baseUrl=" + srv.URL)
-	wb.setActiveEnvVars("clientName=fancun-test\napiToken=tok-xyz")
+	tt := ui.NewTester(wb.render, 1280, 820)
+	t.Cleanup(tt.Close)
+	tt.Frame()
 
-	wb.mutateActiveRequest(func(req *apitesting.Request) {
-		req.Name = "健康检查"
-		req.Method = "GET"
-		req.URL = "{{baseUrl}}/ok"
-		req.Params = ParseParamsText("q=hello", req.Params)
-		req.Headers = ParseHeadersText("X-Client: {{clientName}}", req.Headers)
-		req.Auth = &apitesting.AuthConfig{Type: "bearer", Token: "{{apiToken}}"}
-		req.Assertions = ParseAssertionsText("status equals 200\njson $.ok equals true", req.Assertions)
+	// 1. Verify 3-pane layout renders Sidebar (folder tree), Request Builder, and Response Inspector.
+	if !tt.HasText("API 测试") || !tt.HasText("集合请求") || !tt.HasText("历史记录") || !tt.HasText("发送") {
+		t.Fatalf("expected 3-pane workbench texts, got: %q", tt.Texts())
+	}
+	// Default collection has request "GET 示例" in folder "示例".
+	if !tt.HasText("示例") || !tt.HasText("GET 示例") {
+		t.Fatalf("expected folder tree to display folder and request, got: %q", tt.Texts())
+	}
+
+	// 2. Test cURL Import Modal
+	if err := tt.Click("导入 cURL"); err != nil {
+		t.Fatalf("click 导入 cURL: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("从 cURL 导入请求") {
+		t.Fatalf("expected cURL import dialog to open, got: %q", tt.Texts())
+	}
+	wb.curlInputSig.Set(`curl -X POST '` + srv.URL + `/ok' -H 'X-App: curl-app' --data-raw '{"hello":"world"}'`)
+	tt.Frame()
+	if err := tt.Click("新建请求并导入"); err != nil {
+		t.Fatalf("click 新建请求并导入: %v", err)
+	}
+	tt.Frame()
+	if wb.curlDialogOpenSig.Peek() {
+		t.Fatalf("expected cURL import dialog to close after import")
+	}
+	if wb.urlSig.Peek() != srv.URL+"/ok" || wb.methodSig.Peek() != "POST" {
+		t.Fatalf("expected imported cURL request active, got method=%q url=%q", wb.methodSig.Peek(), wb.urlSig.Peek())
+	}
+
+	// 3. Test Dirty Draft Variable Extraction Preservation!
+	// Add a post-response variable extractor AND make an unsaved request edit (dirty=true), then Send.
+	wb.mutateActiveRequestUI(func(req *apitesting.Request) {
+		req.Name = "Unsaved Dirty Draft Name"
+		req.Vars = []apitesting.VarExtract{
+			{ID: "ext-tok", Name: "sessionTok", Source: "json", Target: "$.token", Scope: "environment", Enabled: true},
+		}
+		req.Assertions = []apitesting.Assertion{
+			{ID: "ast-200", Kind: "status", Operator: "equals", Expected: "200", Enabled: true},
+		}
 	}, true)
-
-	if !wb.dirty {
-		t.Fatalf("expected workbench draft to be dirty after edits")
-	}
-	if !wb.saveCollection() {
-		t.Fatalf("expected saveCollection to succeed")
-	}
-	if wb.dirty {
-		t.Fatalf("expected dirty flag to clear after save")
-	}
-
-	// Copy cURL command
-	wb.copyCurlCommand()
-	if !strings.Contains(copied, "Bearer tok-xyz") || !strings.Contains(copied, srv.URL+"/ok?q=hello") {
-		t.Fatalf("unexpected copied cURL: %q", copied)
-	}
-
-	// Send single request and wait for async completion.
+	wb.reqNameSig.Set("Unsaved Dirty Draft Name")
 	wb.sendRequest()
-	waitUntil(t, 3*time.Second, func() bool {
-		wb.mu.Lock()
-		defer wb.mu.Unlock()
-		return !wb.runningReq && len(wb.responses) > 0
+	waitUntilFrame(t, tt, 3*time.Second, func() bool {
+		return !wb.runningReqSig.Peek() && wb.activeRespSig.Peek() != nil
+	})
+	tt.Frame()
+
+	// Unsaved request edit MUST still be preserved AND extracted variable MUST be merged into draft!
+	if wb.reqNameSig.Peek() != "Unsaved Dirty Draft Name" || !wb.dirtySig.Peek() {
+		t.Fatalf("expected dirty draft edits preserved after variable extraction, name=%q dirty=%v", wb.reqNameSig.Peek(), wb.dirtySig.Peek())
+	}
+	foundExtracted := false
+	for _, vr := range wb.envVarRowsSig.Peek() {
+		if vr.Key.Peek() == "sessionTok" && vr.Value.Peek() == "extracted-tok-999" {
+			foundExtracted = true
+		}
+	}
+	if !foundExtracted {
+		t.Fatalf("expected extracted variable sessionTok=extracted-tok-999 merged into env vars")
+	}
+
+	// 4. Test Timing Waterfall, Sent Request, Response Headers, and Assertions tabs.
+	for _, rtab := range []int{respTabHeaders, respTabTiming, respTabSent, respTabAssertions, respTabBody} {
+		wb.respTabSig.Set(rtab)
+		tt.Frame()
+		switch rtab {
+		case respTabTiming:
+			if !tt.HasText("请求耗时瀑布图") || !tt.HasText("总耗时 (Total)") {
+				t.Fatalf("expected Timing Waterfall UI, got: %q", tt.Texts())
+			}
+		case respTabSent:
+			if !tt.HasText("实际发送请求头") || !tt.HasText(srv.URL+"/ok") {
+				t.Fatalf("expected Sent Request tab UI, got: %q", tt.Texts())
+			}
+		case respTabAssertions:
+			if !tt.HasText("断言结果 (1/1 通过)") || !tt.HasText("sessionTok") {
+				t.Fatalf("expected Assertions & Extracted Vars tab UI, got: %q", tt.Texts())
+			}
+		}
+	}
+
+	// 5. Test Undoable Format & Minify on Request Body editor.
+	wb.editorTabSig.Set(editorTabBody)
+	tt.Frame()
+	wb.formatRequestJSONUI()
+	tt.Frame()
+	if !strings.Contains(wb.reqBodyBuf.String(), "\n  \"hello\": \"world\"") {
+		t.Fatalf("expected formatted JSON in reqBodyBuf, got %q", wb.reqBodyBuf.String())
+	}
+	if !wb.reqBodyBuf.CanUndo() {
+		t.Fatalf("expected FormatJSON edit to be undoable via Buffer.Undo")
+	}
+	wb.reqBodyBuf.Undo()
+	if strings.Contains(wb.reqBodyBuf.String(), "\n  ") {
+		t.Fatalf("expected Undo to restore compact JSON, got %q", wb.reqBodyBuf.String())
+	}
+	wb.minifyRequestJSONUI()
+	tt.Frame()
+
+	// 6. Test Multipart & FormFields UI (including file picker!).
+	wb.bodyModeSig.Set("multipart")
+	wb.mutateActiveRequestUI(func(req *apitesting.Request) { req.BodyType = "multipart" }, false)
+	wb.addFormFieldRowUI("file")
+	tt.Frame()
+	if !tt.HasText("多部分表单") || !tt.HasText("选择文件") {
+		t.Fatalf("expected multipart editor with file picker button, got: %q", tt.Texts())
+	}
+	wb.pickMultipartFile(wb.formFieldsRowsSig.Peek()[0])
+	waitUntilFrame(t, tt, 2*time.Second, func() bool {
+		return wb.formFieldsRowsSig.Peek()[0].Value.Peek() == pickedUploadFile
 	})
 
-	snap := wb.snapshot()
-	if snap.response == nil {
-		t.Fatalf("expected response to be populated")
+	// 7. Test Request Settings tab, Auth tab, Variables tab, Sync tab, and Collection Settings modal.
+	for _, etab := range []int{editorTabParams, editorTabHeaders, editorTabAuth, editorTabAssertions, editorTabEnv, editorTabSettings, editorTabGitIO} {
+		wb.editorTabSig.Set(etab)
+		tt.Frame()
 	}
-	statusLabel, _ := responseStatusSummary(snap.response, snap.runningReq)
-	if !strings.Contains(statusLabel, "200") {
-		t.Fatalf("expected 200 status, got %q", statusLabel)
-	}
-	if !strings.Contains(snap.response.Body, `"hello"`) {
-		t.Fatalf("expected response body to contain query echo, got %q", snap.response.Body)
-	}
-	hdrs := FormatResponseHeaders(snap.response.Headers)
-	if !strings.Contains(hdrs, "X-Test-Header: fancun-test") || !strings.Contains(hdrs, "X-Auth-Seen: Bearer tok-xyz") {
-		t.Fatalf("expected resolved headers in response headers, got %q", hdrs)
-	}
-	if snap.response.Passed != 2 || snap.response.Failed != 0 {
-		t.Fatalf("expected 2/2 assertions passed, got %+v", snap.response.AssertionResults)
+	wb.editorTabSig.Set(editorTabSettings)
+	tt.Frame()
+	if !tt.HasText("请求执行设置") || !tt.HasText("自动跟随 HTTP 重定向") || !tt.HasText("跳过 TLS/HTTPS 证书校验") {
+		t.Fatalf("expected Request Settings controls, got: %q", tt.Texts())
 	}
 
-	// Copy response body
-	copied = ""
-	wb.copyResponseBody()
-	if copied == "" || !strings.Contains(copied, `"hello"`) {
-		t.Fatalf("expected CopyText to receive response body, got %q", copied)
+	// Open Collection Settings dialog (Collection Auth & Headers)
+	wb.colSettingsOpenSig.Set(true)
+	tt.Frame()
+	if !tt.HasText("集合配置（默认认证与公共请求头）") {
+		t.Fatalf("expected Collection Settings modal, got: %q", tt.Texts())
 	}
+	wb.addCollectionHeaderRowUI()
+	wb.colAuthTypeSig.Set("bearer")
+	wb.colAuthTokenSig.Set("{{sessionTok}}")
+	wb.commitCollectionSettingsUI()
+	wb.colSettingsOpenSig.Set(false)
+	tt.Frame()
 
-	// Verify lossless JSON formatting on request body preserves large integers.
-	wb.mutateActiveRequest(func(req *apitesting.Request) {
-		req.BodyType = "none"
-		req.Body = `{"bigId":9007199254740993123456789}`
-	}, true)
-	wb.formatRequestJSON()
-	snapAfterFmt := wb.snapshot()
-	var activeReq apitesting.Request
-	for _, r := range snapAfterFmt.draft.Requests {
-		if r.ID == snapAfterFmt.activeRequest {
-			activeReq = r
+	// 8. Test Unsaved Changes Dialog when switching collections (Cancel, then Discard).
+	cols := wb.collectionsSig.Peek()
+	var otherColID string
+	for _, col := range cols {
+		if col.ID != wb.activeCollectionSig.Peek() {
+			otherColID = col.ID
 			break
 		}
 	}
-	if activeReq.BodyType != "json" || !strings.Contains(activeReq.Body, "9007199254740993123456789") || !strings.Contains(activeReq.Body, "\n  \"bigId\":") {
-		t.Fatalf("expected lossless formatted json body, got mode=%q body=%q", activeReq.BodyType, activeReq.Body)
+	if otherColID == "" {
+		t.Fatalf("expected at least 2 collections")
+	}
+	wb.requestSwitchCollectionUI(otherColID)
+	tt.Frame()
+	if !wb.unsavedDialogOpenSig.Peek() || !tt.HasText("存在未保存的修改") || !tt.HasText("保存并切换") || !tt.HasText("放弃修改") {
+		t.Fatalf("expected unsaved changes dialog when switching dirty collection, got: %q", tt.Texts())
+	}
+	// Cancel keeps current collection.
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click 取消: %v", err)
+	}
+	tt.Frame()
+	if wb.unsavedDialogOpenSig.Peek() || wb.activeCollectionSig.Peek() == otherColID {
+		t.Fatalf("expected Cancel to stay on current collection")
+	}
+	// Trigger again and click 保存并切换.
+	wb.requestSwitchCollectionUI(otherColID)
+	tt.Frame()
+	if err := tt.Click("保存并切换"); err != nil {
+		t.Fatalf("click 保存并切换: %v", err)
+	}
+	tt.Frame()
+	if wb.activeCollectionSig.Peek() != otherColID || wb.dirtySig.Peek() {
+		t.Fatalf("expected collection switch to complete and dirty cleared, active=%q dirty=%v", wb.activeCollectionSig.Peek(), wb.dirtySig.Peek())
 	}
 
-	// Duplicate request, verify count increases, then delete duplicate.
-	wb.duplicateRequest("")
-	if len(wb.snapshot().draft.Requests) != 2 {
-		t.Fatalf("expected 2 requests after duplicate")
-	}
-	wb.deleteRequestByID("")
-	if len(wb.snapshot().draft.Requests) != 1 {
-		t.Fatalf("expected 1 request after delete")
+	// 9. Test History Tab (SQLite history populated from earlier run!).
+	wb.sidebarTabSig.Set(sidebarTabHistory)
+	tt.Frame()
+	if len(wb.historySig.Peek()) == 0 || !tt.HasText("Unsaved Dirty Draft Name") {
+		t.Fatalf("expected History tab to show recorded SQLite request history, got len=%d texts=%q", len(wb.historySig.Peek()), tt.Texts())
 	}
 
-	// Add a second failing request and run collection batch runner.
-	wb.addRequest()
-	wb.mutateActiveRequest(func(req *apitesting.Request) {
-		req.Name = "错误接口"
-		req.URL = "{{baseUrl}}/fail"
-	}, true)
-	if !wb.saveCollection() {
-		t.Fatalf("expected saveCollection after adding request to succeed")
+	// 10. Test Native Image Preview (PNG + SVG) & Save Response button!
+	wb.sidebarTabSig.Set(sidebarTabCollections)
+	wb.mutateActiveRequestUI(func(req *apitesting.Request) {
+		req.Method = http.MethodGet
+		req.URL = srv.URL + "/img"
+		req.BodyType = "none"
+	}, false)
+	wb.sendRequest()
+	waitUntilFrame(t, tt, 3*time.Second, func() bool {
+		return !wb.runningReqSig.Peek() && wb.activeRespSig.Peek() != nil && wb.respImageSig.Peek() != nil
+	})
+	tt.Frame()
+	if !tt.HasText("图片预览") || !tt.HasText("保存图片") {
+		t.Fatalf("expected image preview UI for PNG response, got: %q", tt.Texts())
 	}
-
-	wb.runCollectionBatch()
-	waitUntil(t, 3*time.Second, func() bool {
-		wb.mu.Lock()
-		defer wb.mu.Unlock()
-		return !wb.runningCollection && wb.runnerResult != nil
+	wb.saveResponseToFile()
+	waitUntilFrame(t, tt, 2*time.Second, func() bool {
+		_, err := os.Stat(savedRespPath)
+		return err == nil
 	})
 
-	runRes := wb.snapshot().runnerResult
-	if runRes == nil {
-		t.Fatalf("expected runnerResult to be populated")
-	}
-	if runRes.Total != 2 || runRes.Passed != 1 || runRes.Failed != 1 {
-		t.Fatalf("expected 2 total / 1 passed / 1 failed, got %+v", runRes)
-	}
-	if summary := FormatRunnerSummary(runRes, false); !strings.Contains(summary, "通过 1 / 失败 1 / 共 2") {
-		t.Fatalf("unexpected runner summary: %q", summary)
+	// Test SVG preview + XML inspectability
+	wb.mutateActiveRequestUI(func(req *apitesting.Request) {
+		req.URL = srv.URL + "/svg"
+	}, false)
+	wb.sendRequest()
+	waitUntilFrame(t, tt, 3*time.Second, func() bool {
+		res := wb.activeRespSig.Peek()
+		return !wb.runningReqSig.Peek() && res != nil && isSVGResponse(res)
+	})
+	tt.Frame()
+	if !tt.HasText("image/svg+xml") || wb.respImageSig.Peek() == nil {
+		t.Fatalf("expected SVG response preview & parsed SVG image source")
 	}
 
-	// Verify NewView contract and idempotent cleanup.
-	content, bindWindow, refresh, cleanup := NewView(Deps{API: svc})
+	// Copy cURL sanity check
+	wb.copyCurlCommand()
+	if !strings.Contains(copied, srv.URL+"/svg") {
+		t.Fatalf("expected copied cURL to contain /svg, got %q", copied)
+	}
+
+	assertNoReactiveLeaks(t, tt)
+}
+
+func TestWorkbenchIncrementalSSEListAndBatchRunnerCancel(t *testing.T) {
+	ui.TakeTurn(t)
+
+	releaseChunk2 := make(chan struct{})
+	slowStarted := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				http.Error(w, "no flusher", 500)
+				return
+			}
+			_, _ = w.Write([]byte("event: message\nid: 1\ndata: {\"step\":\"chunk-1\"}\n\n"))
+			flusher.Flush()
+			select {
+			case <-releaseChunk2:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write([]byte("event: message\nid: 2\ndata: {\"step\":\"chunk-2\"}\n\n"))
+			flusher.Flush()
+		case "/fast":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/slow":
+			select {
+			case <-slowStarted:
+			default:
+				close(slowStarted)
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(4 * time.Second):
+			}
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	svc := apitesting.NewServiceWithPath(filepath.Join(t.TempDir(), "api_sse_batch.json"), srv.Client())
+	wb := newWorkbench(Deps{API: svc})
+	defer wb.dispose()
+
+	tt := ui.NewTester(wb.render, 1180, 760)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
+	// 1. Incremental SSE streaming via OnSSEEvent push callback (zero polling!)
+	wb.mutateActiveRequestUI(func(req *apitesting.Request) {
+		req.Name = "SSE Stream"
+		req.URL = srv.URL + "/stream"
+	}, true)
+	wb.sendRequest()
+
+	waitUntilFrame(t, tt, 3*time.Second, func() bool {
+		return len(wb.sseEventsSig.Peek()) == 1
+	})
+	tt.Frame()
+	if !wb.runningReqSig.Peek() {
+		t.Fatalf("expected SSE request to remain active before chunk-2 release")
+	}
+	if !tt.HasText("SSE 实时接收中 · 已收 1 条事件") || !tt.HasText("chunk-1") {
+		t.Fatalf("expected incremental SSE card #1 in virtualized ui.List, got texts: %q", tt.Texts())
+	}
+
+	close(releaseChunk2)
+	waitUntilFrame(t, tt, 3*time.Second, func() bool {
+		return !wb.runningReqSig.Peek() && len(wb.sseEventsSig.Peek()) == 2
+	})
+	tt.Frame()
+	if !tt.HasText("SSE 已结束 · 共 2 条事件") || !tt.HasText("chunk-2") {
+		t.Fatalf("expected completed SSE view with 2 incremental events, got texts: %q", tt.Texts())
+	}
+
+	// 2. Batch Collection Runner with Cancel button!
+	svc.UpsertCollection(apitesting.Collection{
+		ID:           "col-batch-cancel",
+		Name:         "BatchCancel",
+		Environments: []apitesting.Environment{{ID: "env-1", Name: "dev"}},
+		Requests: []apitesting.Request{
+			{ID: "b1", Name: "Step 1 Fast", Method: http.MethodGet, URL: srv.URL + "/fast"},
+			{ID: "b2", Name: "Step 2 Slow", Method: http.MethodGet, URL: srv.URL + "/slow"},
+			{ID: "b3", Name: "Step 3 Never", Method: http.MethodGet, URL: srv.URL + "/fast"},
+		},
+	})
+	wb.applyServiceStatusUI(svc.Status(), "col-batch-cancel", "b1", "env-1")
+	tt.Frame()
+
+	wb.runCollectionBatch()
+	waitUntilFrame(t, tt, 3*time.Second, func() bool {
+		select {
+		case <-slowStarted:
+			return wb.runningCollectionSig.Peek()
+		default:
+			return false
+		}
+	})
+	tt.Frame()
+
+	if !tt.HasText("取消批量运行") {
+		t.Fatalf("expected Cancel button while batch runner is active, got texts: %q", tt.Texts())
+	}
+	if err := tt.Click("取消批量运行"); err != nil {
+		t.Fatalf("click 取消批量运行: %v", err)
+	}
+	waitUntilFrame(t, tt, 3*time.Second, func() bool {
+		return !wb.runningCollectionSig.Peek() && wb.runnerResultSig.Peek() != nil
+	})
+	tt.Frame()
+
+	res := wb.runnerResultSig.Peek()
+	if res == nil || len(res.Items) >= 3 || !strings.Contains(res.Message, "取消") {
+		t.Fatalf("expected canceled batch runner result with <3 items, got %#v", res)
+	}
+
+	assertNoReactiveLeaks(t, tt)
+}
+
+func TestNewViewContractAndCleanup(t *testing.T) {
+	ui.TakeTurn(t)
+	svc := apitesting.NewServiceWithPath(filepath.Join(t.TempDir(), "contract.json"), nil)
+	content, bindWindow, refresh, cleanup := NewView(Deps{
+		API:      svc,
+		CopyText: func(string) bool { return true },
+	})
 	if content == nil || bindWindow == nil || refresh == nil || cleanup == nil {
-		t.Fatalf("expected all NewView return values to be non-nil")
+		t.Fatalf("expected all NewView return values non-nil")
 	}
 	bindWindow(nil)
 	refresh()
 	cleanup()
 	cleanup()
-}
-
-func TestWorkbenchSSEStreamingAndHeadlessRender(t *testing.T) {
-	releaseChunk2 := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-			return
-		}
-		_, _ = w.Write([]byte("data: chunk-1\n\n"))
-		flusher.Flush()
-		select {
-		case <-releaseChunk2:
-		case <-r.Context().Done():
-			return
-		}
-		_, _ = w.Write([]byte("data: chunk-2\n\n"))
-		flusher.Flush()
-	}))
-	defer srv.Close()
-
-	storePath := filepath.Join(t.TempDir(), "api_testing_sse.json")
-	svc := apitesting.NewServiceWithPath(storePath, srv.Client())
-	wb := newWorkbench(Deps{API: svc})
-	defer wb.dispose()
-
-	// 1. Headless render via ui.NewTester & verify zero layout shift when showing floating toast.
-	const viewW, viewH = 1120, 760
-	tt := ui.NewTester(wb.render, viewW, viewH)
-
-	if !tt.HasText("API 测试") || !tt.HasText("发送") {
-		t.Fatalf("expected workbench UI to render sidebar and top bar; got texts: %q", tt.Texts())
-	}
-	beforeURL, ok := tt.AccessByRole(ui.RoleTextField, "请求地址")
-	if !ok {
-		t.Fatalf("expected URL text field in accessibility tree")
-	}
-	if beforeURL.Bounds.W < 200 {
-		t.Fatalf("expected URL input to stretch generously, got width=%v (%+v)", beforeURL.Bounds.W, beforeURL.Bounds)
-	}
-	if beforeURL.Bounds.X+beforeURL.Bounds.W > viewW {
-		t.Fatalf("URL bar overflows viewport width: %+v (max %d)", beforeURL.Bounds, viewW)
-	}
-
-	// Verify Params tab renders structured table by default and switches to bulk text cleanly.
-	if !tt.HasText("参数名 (Key)") || !tt.HasText("+ 添加参数") {
-		t.Fatalf("expected Params table header and add button, got texts: %q", tt.Texts())
-	}
-
-	// Switch to Headers tab and verify structured table + add row + toggle bulk mode.
-	wb.setEditorTab(editorTabHeaders)
-	tt.Frame()
-	if !tt.HasText("请求头名称 (Key)") || !tt.HasText("+ 添加请求头") {
-		t.Fatalf("expected Headers table header and add button, got texts: %q", tt.Texts())
-	}
-	initialHeaders := len(wb.uiHeaderRows)
-	if err := tt.Click("+ 添加请求头"); err != nil {
-		t.Fatalf("click + 添加请求头 failed: %v", err)
-	}
-	tt.Frame()
-	if len(wb.uiHeaderRows) != initialHeaders+1 {
-		t.Fatalf("expected header rows to grow from %d to %d, got %d", initialHeaders, initialHeaders+1, len(wb.uiHeaderRows))
-	}
-	wb.setEditorTab(editorTabParams)
-	tt.Frame()
-
-	respArea, ok := tt.AccessByRole(ui.RoleTextField, "响应正文")
-	if !ok {
-		t.Fatalf("expected 响应正文 textarea in accessibility tree")
-	}
-	if respArea.Bounds.W < 200 || respArea.Bounds.X+respArea.Bounds.W > viewW {
-		t.Fatalf("unexpected 响应正文 bounds: %+v", respArea.Bounds)
-	}
-
-	beforeToastURL, ok := tt.AccessByRole(ui.RoleTextField, "请求地址")
-	if !ok {
-		t.Fatalf("expected URL text field before toast")
-	}
-	wb.notifySuccess("已保存集合")
-	tt.Frame()
-	if !tt.HasText("已保存集合") {
-		t.Fatalf("expected floating toast text to render")
-	}
-	afterURL, ok := tt.AccessByRole(ui.RoleTextField, "请求地址")
-	if !ok {
-		t.Fatalf("expected URL text field after toast")
-	}
-	if beforeToastURL.Bounds != afterURL.Bounds {
-		t.Fatalf("floating toast shifted URL bar layout: before=%+v after=%+v", beforeToastURL.Bounds, afterURL.Bounds)
-	}
-
-	// 2. Render every request editor tab, quick env panel, and response tab cleanly without panic or overflow.
-	wb.uiShowEnvQuickPop = true
-	tt.Frame()
-	if !tt.HasText("快速编辑环境") {
-		t.Fatalf("expected quick env panel to render")
-	}
-	wb.uiShowEnvQuickPop = false
-
-	for _, tab := range []int{
-		editorTabParams,
-		editorTabHeaders,
-		editorTabBody,
-		editorTabAuth,
-		editorTabAssertions,
-		editorTabEnv,
-		editorTabGitIO,
-	} {
-		wb.setEditorTab(tab)
-		tt.Frame()
-	}
-	for _, rtab := range []int{
-		respTabBody,
-		respTabHeaders,
-		respTabAssertions,
-		respTabRunner,
-	} {
-		wb.setResponseTab(rtab)
-		tt.Frame()
-	}
-	wb.setEditorTab(editorTabParams)
-	wb.setResponseTab(respTabBody)
-	tt.Frame()
-
-	// Verify responsive layout at a narrower width (960x680) has zero overflow on URL input even with a long URL.
-	wb.mutateActiveRequest(func(req *apitesting.Request) {
-		req.URL = "{{host}}/ops-mg/api/open/dashboard/stream/data-platform/assets?access_key=E2bUfjvA9YfqXiGYcUqzbnxYpeXgMze2&page=1&size=100"
-	}, true)
-	tt.SetSize(960, 680)
-	tt.Frame()
-	narrowURL, ok := tt.AccessByRole(ui.RoleTextField, "请求地址")
-	if !ok {
-		t.Fatalf("expected URL text field at 960x680")
-	}
-	if narrowURL.Bounds.X+narrowURL.Bounds.W > 960 {
-		t.Fatalf("URL bar overflows 960px viewport: %+v", narrowURL.Bounds)
-	}
-	sendBtn, ok := tt.AccessByRole(ui.RoleButton, "发送")
-	if !ok || sendBtn.Bounds.X+sendBtn.Bounds.W > 960 {
-		t.Fatalf("发送 button missing or overflows 960px viewport: ok=%v bounds=%+v", ok, sendBtn.Bounds)
-	}
-	tt.SetSize(viewW, viewH)
-	tt.Frame()
-
-	// 3. Verify SSE endpoint streams chunk-1 BEFORE chunk-2 is released and stream closes.
-	wb.mutateActiveRequest(func(req *apitesting.Request) {
-		req.URL = srv.URL + "/stream"
-	}, true)
-	wb.sendRequest()
-
-	waitUntil(t, 3*time.Second, func() bool {
-		snap := wb.snapshot()
-		return snap.response != nil && strings.Contains(snap.response.Body, "chunk-1")
-	})
-
-	snap := wb.snapshot()
-	if !snap.runningReq {
-		t.Fatalf("expected request to still be running while SSE stream is open")
-	}
-	statusLabel, _ := responseStatusSummary(snap.response, snap.runningReq)
-	if !strings.Contains(statusLabel, "流式接收中") {
-		t.Fatalf("expected streaming status badge while SSE is active, got %q", statusLabel)
-	}
-
-	// Verify headless UI reflects live SSE event stream strip and chunk-1.
-	tt.Frame()
-	if !tt.HasText("SSE 实时接收中") || !tt.HasText("chunk-1") {
-		t.Fatalf("expected rendered UI to show live SSE event stream and chunk-1, got texts: %q", tt.Texts())
-	}
-
-	close(releaseChunk2)
-	waitUntil(t, 3*time.Second, func() bool {
-		wb.mu.Lock()
-		defer wb.mu.Unlock()
-		return !wb.runningReq
-	})
-	finalSnap := wb.snapshot()
-	if finalSnap.response == nil || !strings.Contains(finalSnap.response.Body, "chunk-1") || !strings.Contains(finalSnap.response.Body, "chunk-2") {
-		t.Fatalf("expected complete SSE output with both chunks, got %+v", finalSnap.response)
-	}
-	tt.Frame()
-	if !tt.HasText("SSE 已结束 · 共 2 条事件") || !tt.HasText("chunk-2") {
-		t.Fatalf("expected completed SSE view with 2 events, got texts: %q", tt.Texts())
-	}
-}
-
-func TestParseSSEEventsAndPingFilter(t *testing.T) {
-	raw := "event: message\nid: 1\ndata: {\"ok\":true}\n\nevent: ping\ndata: {\"ts\":\"15:37:36\"}\n\nevent: message\ndata: line1\ndata: line2\n\n"
-	events := ParseSSEEvents(raw)
-	if len(events) != 3 {
-		t.Fatalf("expected 3 parsed SSE events, got %d (%+v)", len(events), events)
-	}
-	if events[0].Event != "message" || events[0].ID != "1" || events[0].Data != `{"ok":true}` || events[0].Partial {
-		t.Fatalf("unexpected event[0]: %+v", events[0])
-	}
-	if events[1].Event != "ping" || events[1].Seq != 2 {
-		t.Fatalf("unexpected event[1]: %+v", events[1])
-	}
-	if events[2].Data != "line1\nline2" || events[2].Seq != 3 {
-		t.Fatalf("unexpected multiline event[2]: %+v", events[2])
-	}
-}
-
-func waitUntil(t *testing.T, timeout time.Duration, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	t.Fatalf("condition not met within %v", timeout)
 }

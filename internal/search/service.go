@@ -2,6 +2,8 @@ package search
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +46,10 @@ type ContextResultProvider interface {
 	SearchContext(ctx context.Context, query string) []contracts.SearchResult
 }
 
+type pluginStateProvider interface {
+	IsEnabled(id string) bool
+}
+
 type PerformanceStatus struct {
 	SampleCount     int    `json:"sampleCount"`
 	TargetP95Ms     int64  `json:"targetP95Ms"`
@@ -82,11 +88,11 @@ func NewServiceWithState(state *StateStore, providers ...ResultProvider) *Servic
 }
 
 func (s *Service) Search(ctx context.Context, query string) contracts.SearchResponse {
-	return s.search(ctx, query, nil)
+	return s.search(ctx, query, 0, nil)
 }
 
 func (s *Service) SearchProgressively(ctx context.Context, query, requestID string) contracts.SearchResponse {
-	return s.search(ctx, query, func(response contracts.SearchResponse) {
+	return s.search(ctx, query, 0, func(response contracts.SearchResponse) {
 		if s.onProgress != nil {
 			s.onProgress(Progress{RequestID: requestID, Response: response})
 		}
@@ -94,10 +100,17 @@ func (s *Service) SearchProgressively(ctx context.Context, query, requestID stri
 }
 
 func (s *Service) SearchWithProgress(ctx context.Context, query string, onProgress func(contracts.SearchResponse)) contracts.SearchResponse {
-	return s.search(ctx, query, onProgress)
+	return s.search(ctx, query, 0, onProgress)
 }
 
-func (s *Service) search(ctx context.Context, query string, progress func(contracts.SearchResponse)) contracts.SearchResponse {
+// SearchWithFileDelay runs fast in-memory providers immediately while delaying
+// cancellable disk/file providers (ContextResultProvider) by fileDelay so rapid
+// typing shows instant local matches without thrashing disk search.
+func (s *Service) SearchWithFileDelay(ctx context.Context, query string, fileDelay time.Duration, onProgress func(contracts.SearchResponse)) contracts.SearchResponse {
+	return s.search(ctx, query, fileDelay, onProgress)
+}
+
+func (s *Service) search(ctx context.Context, query string, fileDelay time.Duration, progress func(contracts.SearchResponse)) contracts.SearchResponse {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -112,10 +125,22 @@ func (s *Service) search(ctx context.Context, query string, progress func(contra
 
 	results := make([]contracts.SearchResult, 0, len(s.results))
 	seedSeen := make(map[string]struct{}, len(s.results))
+	var pluginChecker pluginStateProvider
+	for _, p := range s.providers {
+		if checker, ok := p.(pluginStateProvider); ok {
+			pluginChecker = checker
+			break
+		}
+	}
 
 	for _, result := range s.results {
 		if ctx.Err() != nil {
 			return newSearchResponse(query, results, started)
+		}
+		if pluginChecker != nil && result.Type == contracts.ResultPluginTrigger {
+			// When a real plugin service is registered, defer plugin triggers to it so
+			// disabled plugins are never surfaced via stale seed entries or duplicated.
+			continue
 		}
 		if matches(result, normalized) {
 			if _, exists := seedSeen[result.ID]; !exists {
@@ -136,16 +161,28 @@ func (s *Service) search(ctx context.Context, query string, progress func(contra
 	}
 	completed := make(chan providerResponse, len(s.providers))
 	for i, provider := range s.providers {
+		idx := i
+		prov := provider
+		_, isContextual := prov.(ContextResultProvider)
 		go func() {
+			if fileDelay > 0 && isContextual {
+				timer := time.NewTimer(fileDelay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				}
+			}
 			// One active call per provider also bounds legacy providers that cannot be cancelled.
 			select {
-			case s.providerSlots[i] <- struct{}{}:
+			case s.providerSlots[idx] <- struct{}{}:
 			case <-ctx.Done():
 				return
 			}
-			defer func() { <-s.providerSlots[i] }()
-			providerResults := searchProvider(ctx, provider, query)
-			completed <- providerResponse{i, limitSearchResults(providerResults, searchProviderResultLimit)}
+			defer func() { <-s.providerSlots[idx] }()
+			providerResults := searchProvider(ctx, prov, query)
+			completed <- providerResponse{idx, limitSearchResults(providerResults, searchProviderResultLimit)}
 		}()
 	}
 	providerResults := make([][]contracts.SearchResult, len(s.providers))
@@ -479,9 +516,22 @@ func appendTag(tags []string, next string) []string {
 	return append(tags, next)
 }
 
+func resolveExistingSeedFile(name string) (string, bool) {
+	info, err := os.Stat(name)
+	if err != nil || info.IsDir() {
+		return "", false
+	}
+	abs, err := filepath.Abs(name)
+	if err != nil || strings.TrimSpace(abs) == "" {
+		return "", false
+	}
+	return abs, true
+}
+
 func seedResults() []contracts.SearchResult {
-	return []contracts.SearchResult{
-		{
+	results := make([]contracts.SearchResult, 0, 3)
+	if readmePath, ok := resolveExistingSeedFile("README.md"); ok {
+		results = append(results, contracts.SearchResult{
 			ID:       "file-readme",
 			Type:     contracts.ResultFile,
 			Title:    "README.md",
@@ -495,17 +545,19 @@ func seedResults() []contracts.SearchResult {
 				Subtitle: "本地文件",
 				Text:     "方寸（Fancun）是一款专为 Windows 打造的本地搜索与效率工具，集成了命令启动器、截图贴图、插件和桌面工具。",
 				Meta: []contracts.LabelValue{
-					{Label: "路径", Value: "README.md"},
+					{Label: "路径", Value: readmePath},
 					{Label: "默认操作", Value: "打开文件 / 复制路径"},
 				},
 			},
 			Actions: []contracts.PreviewAction{
-				{ID: "open", Label: "打开文件", Icon: "open", Kind: contracts.ActionOpen, Shortcut: "Enter", Payload: map[string]interface{}{"path": "README.md"}},
-				{ID: "open_parent", Label: "打开所在文件夹", Icon: "folder", Kind: contracts.ActionOpenParent, Shortcut: "Ctrl+Enter", Payload: map[string]interface{}{"path": "README.md"}},
-				contracts.CopyAction("copy_path", "复制路径", "README.md", "Ctrl+Shift+C"),
+				{ID: "open", Label: "打开文件", Icon: "open", Kind: contracts.ActionOpen, Shortcut: "Enter", Payload: map[string]interface{}{"path": readmePath}},
+				{ID: "open_parent", Label: "打开所在文件夹", Icon: "folder", Kind: contracts.ActionOpenParent, Shortcut: "Ctrl+Enter", Payload: map[string]interface{}{"path": readmePath}},
+				contracts.CopyAction("copy_path", "复制路径", readmePath, "Ctrl+Shift+C"),
 			},
-		},
-		{
+		})
+	}
+	results = append(results,
+		contracts.SearchResult{
 			ID:       "plugin-uuid",
 			Type:     contracts.ResultPluginTrigger,
 			Title:    "UUID 生成器",
@@ -539,7 +591,7 @@ func seedResults() []contracts.SearchResult {
 				contracts.CopyAction("copy_command", "复制用法", "uuid [count]", ""),
 			},
 		},
-		{
+		contracts.SearchResult{
 			ID:       "settings-center",
 			Type:     contracts.ResultSettings,
 			Title:    "设置中心",
@@ -572,5 +624,6 @@ func seedResults() []contracts.SearchResult {
 				},
 			},
 		},
-	}
+	)
+	return results
 }

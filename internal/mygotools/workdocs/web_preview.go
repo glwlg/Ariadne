@@ -1,6 +1,7 @@
 package workdocsui
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -23,6 +24,7 @@ import (
 	wd "fancun/internal/workdocs"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -83,16 +85,57 @@ type webPreviewHost struct {
 	srv            *http.Server
 	srvAddr        string
 	srvToken       string
-	files          map[string]webServedFile // fileID -> served entry
+	files          map[string]*list.Element // fileID -> LRU list element (*webServedEntry)
+	fileLRU        *list.List
 	svc            *wd.Service
 	onAddSensitive func(text string, cat wd.RedactionCategory, openEdit bool)
 	onSaveFile     func(filePath string, data []byte) error
 	openExternal   func(rawURL string) error
+	postFn         func(func())
+
+	wvSig      *ui.Signal[*mygo.WebView]
+	loadingSig *ui.Signal[bool]
+	errSig     *ui.Signal[string]
 }
+
+type webServedEntry struct {
+	id   string
+	file webServedFile
+}
+
+const maxWebServedLRU = 64
 
 func newWebPreviewHost() *webPreviewHost {
 	return &webPreviewHost{
-		files: make(map[string]webServedFile),
+		files:      make(map[string]*list.Element),
+		fileLRU:    list.New(),
+		wvSig:      ui.NewSignal[*mygo.WebView](nil),
+		loadingSig: ui.NewSignal(false),
+		errSig:     ui.NewSignal(""),
+	}
+}
+
+func (h *webPreviewHost) SetPost(fn func(func())) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.postFn = fn
+	h.mu.Unlock()
+}
+
+func (h *webPreviewHost) dispatch(fn func()) {
+	h.mu.Lock()
+	p := h.postFn
+	win := h.win
+	h.mu.Unlock()
+	if p != nil {
+		p(fn)
+		return
+	}
+	fn()
+	if win != nil && !win.IsDestroyed() {
+		win.Invalidate()
 	}
 }
 
@@ -161,6 +204,11 @@ func (h *webPreviewHost) SetWindow(win *mygo.Window) {
 	if oldWV != nil && !oldWV.IsDestroyed() {
 		oldWV.Destroy()
 	}
+	h.dispatch(func() {
+		h.wvSig.Set(nil)
+		h.loadingSig.Set(false)
+		h.errSig.Set("")
+	})
 }
 
 // HasActivePage reports whether a live embedded page is currently mounted.
@@ -269,8 +317,14 @@ func (h *webPreviewHost) checkAuth(r *http.Request, allowCookie bool) bool {
 func (h *webPreviewHost) lookupServed(id string) (webServedFile, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	sf, ok := h.files[id]
-	return sf, ok
+	el, ok := h.files[id]
+	if !ok || el == nil {
+		return webServedFile{}, false
+	}
+	if h.fileLRU != nil {
+		h.fileLRU.MoveToFront(el)
+	}
+	return el.Value.(*webServedEntry).file, true
 }
 
 func (h *webPreviewHost) handleServePDF(w http.ResponseWriter, r *http.Request) {
@@ -896,17 +950,32 @@ func (h *webPreviewHost) registerModeURL(mode webPreviewMode, docID, filePath, c
 	sum := sha256.Sum256([]byte(string(mode) + "|" + redFlag + "|" + docID + "|" + cacheKey + "|" + cleanPath))
 	id := hex.EncodeToString(sum[:8])
 	if h.files == nil {
-		h.files = make(map[string]webServedFile)
+		h.files = make(map[string]*list.Element)
 	}
-	if len(h.files) > 32 {
-		h.files = make(map[string]webServedFile)
+	if h.fileLRU == nil {
+		h.fileLRU = list.New()
 	}
-	h.files[id] = webServedFile{
+	sf := webServedFile{
 		DocID:    docID,
 		Path:     cleanPath,
 		Dir:      filepath.Dir(cleanPath),
 		Mode:     mode,
 		Redacted: redacted,
+	}
+	if el, ok := h.files[id]; ok {
+		el.Value.(*webServedEntry).file = sf
+		h.fileLRU.MoveToFront(el)
+	} else {
+		el = h.fileLRU.PushFront(&webServedEntry{id: id, file: sf})
+		h.files[id] = el
+		for h.fileLRU.Len() > maxWebServedLRU {
+			oldest := h.fileLRU.Back()
+			if oldest == nil {
+				break
+			}
+			h.fileLRU.Remove(oldest)
+			delete(h.files, oldest.Value.(*webServedEntry).id)
+		}
 	}
 	fileName := url.PathEscape(filepath.Base(cleanPath))
 	switch mode {
@@ -937,12 +1006,13 @@ func (h *webPreviewHost) registerModeURL(mode webPreviewMode, docID, filePath, c
 	}
 }
 
-// Render displays the embedded rich viewer inside its layout box.
-// When occluded is true (e.g. a native popover is open), the surface is hidden
-// for that frame without destroying its loaded page.
-func (h *webPreviewHost) Render(c *ui.Context, mode webPreviewMode, docID, filePath, cacheKey string, redacted bool, occluded bool) webPreviewState {
-	if c == nil || h == nil || !h.Supported() {
-		return webPreviewState{Supported: false, Mode: mode}
+// EnsureTarget navigates (or lazily creates) the embedded WebView for the requested
+// mode/document. Thanks to mygo 1.0's hole-punched ui.WebView compositing, popovers,
+// menus, dialogs, tooltips, and toasts automatically paint above the WebView with no
+// occlusion hack needed.
+func (h *webPreviewHost) EnsureTarget(mode webPreviewMode, docID, filePath, cacheKey string, redacted bool) {
+	if h == nil || !h.Supported() {
+		return
 	}
 
 	redTag := "orig"
@@ -956,64 +1026,83 @@ func (h *webPreviewHost) Render(c *ui.Context, mode webPreviewMode, docID, fileP
 
 	h.mu.Lock()
 	win := h.win
-	wv := h.wv
-	creating := h.creating
 	activeKey := h.activeKey
-	lastErr := h.lastErr
-	gen := h.gen
 	h.mu.Unlock()
 
-	if win == nil || win.IsDestroyed() {
-		return webPreviewState{Supported: false, Mode: mode}
+	if win == nil || win.IsDestroyed() || activeKey == reqKey {
+		return
 	}
 
-	if activeKey != reqKey {
-		targetURL, err := h.registerModeURL(mode, docID, filePath, reqKey, redacted)
-		if err != nil {
-			h.mu.Lock()
-			h.lastErr = err.Error()
-			h.mu.Unlock()
-			return webPreviewState{Supported: true, ActivePath: filePath, Mode: mode, Error: err.Error()}
-		}
-
+	targetURL, err := h.registerModeURL(mode, docID, filePath, reqKey, redacted)
+	if err != nil {
 		h.mu.Lock()
-		h.activeKey = reqKey
-		h.activePath = filePath
-		h.activeMode = mode
-		h.lastErr = ""
-		h.gen++
-		gen = h.gen
-		wv = h.wv
-		if wv != nil && !wv.IsDestroyed() {
-			h.currentURL = targetURL
-			h.mu.Unlock()
-			if pg := wv.Page(); pg != nil {
-				_ = pg.LoadURL(targetURL)
-			}
-		} else {
-			h.creating = true
-			h.currentURL = targetURL
-			h.mu.Unlock()
-			go h.createWebViewAsync(gen, win, targetURL)
-		}
-		creating = wv == nil || wv.IsDestroyed()
-		lastErr = ""
+		h.lastErr = err.Error()
+		h.mu.Unlock()
+		errMsg := err.Error()
+		h.dispatch(func() {
+			h.loadingSig.Set(false)
+			h.errSig.Set(errMsg)
+		})
+		return
 	}
 
-	if lastErr != "" {
-		return webPreviewState{Supported: true, ActivePath: filePath, Mode: mode, Error: lastErr}
-	}
-
+	h.mu.Lock()
+	h.activeKey = reqKey
+	h.activePath = filePath
+	h.activeMode = mode
+	h.lastErr = ""
+	h.gen++
+	gen := h.gen
+	wv := h.wv
 	if wv != nil && !wv.IsDestroyed() {
-		if occluded {
-			ui.Box(c).Fill().Background(pal.canvas)
-		} else {
-			ui.WebView(c, wv).Fill()
+		h.currentURL = targetURL
+		h.creating = false
+		h.mu.Unlock()
+		if pg := wv.Page(); pg != nil {
+			_ = pg.LoadURL(targetURL)
 		}
-		return webPreviewState{Supported: true, Ready: true, ActivePath: filePath, Mode: mode}
+		h.dispatch(func() {
+			h.wvSig.Set(wv)
+			h.loadingSig.Set(false)
+			h.errSig.Set("")
+		})
+		return
 	}
+	h.creating = true
+	h.currentURL = targetURL
+	h.mu.Unlock()
 
-	return webPreviewState{Supported: true, Loading: creating, ActivePath: filePath, Mode: mode}
+	h.dispatch(func() {
+		h.loadingSig.Set(true)
+		h.errSig.Set("")
+	})
+	go h.createWebViewAsync(gen, win, targetURL)
+}
+
+// MountWebView mounts the retained hole-punched ui.WebView element inside the active container.
+func (h *webPreviewHost) MountWebView(loadingOverlay func(), errorOverlay func(errText string)) {
+	if h == nil {
+		return
+	}
+	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(s.Palette.Surface)).Children(func() {
+		ui.Dynamic(func() {
+			errMsg := h.errSig.Get()
+			if errMsg != "" {
+				if errorOverlay != nil {
+					errorOverlay(errMsg)
+				}
+				return
+			}
+			wv := h.wvSig.Get()
+			if wv != nil && !wv.IsDestroyed() {
+				ui.WebView(wv).Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1))
+				return
+			}
+			if loadingOverlay != nil {
+				loadingOverlay()
+			}
+		})
+	})
 }
 
 func (h *webPreviewHost) createWebViewAsync(gen uint64, win *mygo.Window, targetURL string) {
@@ -1023,13 +1112,18 @@ func (h *webPreviewHost) createWebViewAsync(gen uint64, win *mygo.Window, target
 	})
 	if err != nil {
 		h.mu.Lock()
-		if h.gen == gen {
+		matched := h.gen == gen
+		if matched {
 			h.creating = false
 			h.lastErr = err.Error()
 		}
 		h.mu.Unlock()
-		if !win.IsDestroyed() {
-			win.Invalidate()
+		if matched {
+			errMsg := err.Error()
+			h.dispatch(func() {
+				h.loadingSig.Set(false)
+				h.errSig.Set(errMsg)
+			})
 		}
 		return
 	}
@@ -1149,18 +1243,24 @@ func (h *webPreviewHost) createWebViewAsync(gen uint64, win *mygo.Window, target
 				h.mu.Unlock()
 				return
 			}
-			if h.gen == gen && h.wv == created {
+			matched := h.gen == gen && h.wv == created
+			if matched {
 				h.lastErr = loadErr.Description
 			}
 			h.mu.Unlock()
-			if !win.IsDestroyed() {
-				win.Invalidate()
+			if matched {
+				desc := loadErr.Description
+				h.dispatch(func() {
+					h.errSig.Set(desc)
+				})
 			}
 		})
 	}
-	if !win.IsDestroyed() {
-		win.Invalidate()
-	}
+	h.dispatch(func() {
+		h.wvSig.Set(created)
+		h.loadingSig.Set(false)
+		h.errSig.Set("")
+	})
 }
 
 // Release destroys the active embedded view immediately so memory is reclaimed
@@ -1188,6 +1288,11 @@ func (h *webPreviewHost) Release() {
 	if oldWV != nil && !oldWV.IsDestroyed() {
 		oldWV.Destroy()
 	}
+	h.dispatch(func() {
+		h.wvSig.Set(nil)
+		h.loadingSig.Set(false)
+		h.errSig.Set("")
+	})
 }
 
 // Close releases the embedded view and shuts down the ephemeral local HTTP server.
@@ -1495,7 +1600,7 @@ func buildInteractiveSheetHTML(title string, sheets []wd.SpreadsheetSheet, token
   var filterEl = document.getElementById('filter');
   var metaEl = document.getElementById('meta');
   var wrapEl = document.getElementById('wrap');
-  var tokRe = /(⟪[A-Z]+_\d{3,}(?:_\d{2,})?⟫)/g;
+  var tokRe = /(⟪[^⟪⟫\r\n]{1,64}⟫)/g;
   var urlRe = /(https?:\/\/[^\s<>"'，。；、）)》】]+)/g;
 
   function appendPlainWithLinks(el, text) {

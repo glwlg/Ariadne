@@ -286,15 +286,16 @@ func DecodeThumbnail(path string, maxSide int) (ui.ImageSource, error) {
 		return svgDoc, nil
 	}
 
-	// Fast scaled raster path for PNG/JPG/WebP/BMP/GIF (drops compressed source, keeps tiny pixels only).
+	// Fast scaled raster path for PNG/JPG/GIF (drops compressed source, keeps tiny pixels only).
+	// Do NOT call bmp.ReleasePixels() on this background worker goroutine — pixels must remain
+	// intact until uploaded on the main UI thread.
 	if ext != ".ico" && ext != ".tif" && ext != ".tiff" && !isICOBytes(raw) && !isTIFFBytes(raw) {
 		if bmp, decErr := ui.DecodeBitmapScaled(raw, maxSide); decErr == nil && bmp != nil {
-			bmp.ReleasePixels()
 			return bmp, nil
 		}
 	}
 
-	// Fallback for ICO, TIFF, and Windows WIC formats (AVIF, HEIC, etc.).
+	// Fallback for WebP, BMP, ICO, TIFF, and Windows WIC formats (AVIF, HEIC, etc.).
 	dec, decErr := DecodeBytes(raw, cleaned)
 	if decErr != nil {
 		return nil, decErr
@@ -310,7 +311,6 @@ func DecodeThumbnail(path string, maxSide int) (ui.ImageSource, error) {
 	}
 	scaled := downscaleRGBA(rgba, maxSide)
 	bmp := ui.NewBitmap(scaled)
-	bmp.ReleasePixels()
 	return bmp, nil
 }
 

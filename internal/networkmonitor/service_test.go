@@ -106,6 +106,84 @@ func TestProcessSnapshotUsesAdapterTotalAndKeepsUnattributedTrafficVisible(t *te
 	}
 }
 
+func TestSnapshotAndProcessSnapshotShareUnifiedAdapterBaseline(t *testing.T) {
+	now := time.Unix(200, 0)
+	adapterCalls := 0
+	service := NewServiceWithReader(func() ([]interfaceCounter, error) {
+		adapterCalls++
+		switch adapterCalls {
+		case 1:
+			return []interfaceCounter{counterFixture(1000, 2000)}, nil
+		default:
+			return []interfaceCounter{counterFixture(5096, 10192)}, nil
+		}
+	})
+	service.now = func() time.Time { return now }
+	service.processReader = func() ([]processCounter, error) {
+		return []processCounter{
+			{pid: 42, createTime: 9001, name: "app.exe", bytesSent: 500, bytesReceived: 1000},
+		}, nil
+	}
+
+	// Prime baseline via Snapshot()
+	first := service.Snapshot()
+	if first.UploadBytesPerSecond != 0 || first.DownloadBytesPerSecond != 0 {
+		t.Fatalf("expected zero initial rates, got %#v", first)
+	}
+
+	// Advance 2 seconds: call ProcessSnapshot() first, then Snapshot() within coalesce TTL.
+	// Both must report identical rates from the unified baseline with only 2 total adapter reads!
+	now = now.Add(2 * time.Second)
+	procSnap := service.ProcessSnapshot()
+	now = now.Add(100 * time.Millisecond)
+	trafficSnap := service.Snapshot()
+
+	if adapterCalls != 2 {
+		t.Fatalf("expected unified adapter reads to coalesce to 2 calls, got %d", adapterCalls)
+	}
+	if procSnap.UploadBytesPerSecond != trafficSnap.UploadBytesPerSecond ||
+		procSnap.DownloadBytesPerSecond != trafficSnap.DownloadBytesPerSecond {
+		t.Fatalf("rates diverged: process=(up=%v, down=%v) vs traffic=(up=%v, down=%v)",
+			procSnap.UploadBytesPerSecond, procSnap.DownloadBytesPerSecond,
+			trafficSnap.UploadBytesPerSecond, trafficSnap.DownloadBytesPerSecond)
+	}
+	if trafficSnap.UploadBytesPerSecond != 2048 || trafficSnap.DownloadBytesPerSecond != 4096 {
+		t.Fatalf("expected unified rates up=2048 down=4096, got %#v", trafficSnap)
+	}
+}
+
+func TestProcessSnapshotDoesNotMisattributeRecycledPID(t *testing.T) {
+	now := time.Unix(300, 0)
+	service := NewServiceWithReader(func() ([]interfaceCounter, error) {
+		return []interfaceCounter{counterFixture(1000, 1000)}, nil
+	})
+	service.now = func() time.Time { return now }
+
+	call := 0
+	service.processReader = func() ([]processCounter, error) {
+		call++
+		if call == 1 {
+			return []processCounter{
+				{pid: 88, createTime: 1000, name: "old.exe", bytesSent: 1000, bytesReceived: 1000},
+			}, nil
+		}
+		// Same PID 88, brand-new createTime 2000 with higher cumulative counter: must NOT attribute delta from old.exe!
+		return []processCounter{
+			{pid: 88, createTime: 2000, name: "new.exe", bytesSent: 5000, bytesReceived: 9000},
+		}, nil
+	}
+
+	_ = service.ProcessSnapshot()
+	now = now.Add(2 * time.Second)
+	second := service.ProcessSnapshot()
+	if len(second.Processes) != 1 || second.Processes[0].Name != "new.exe" {
+		t.Fatalf("expected new.exe, got %#v", second.Processes)
+	}
+	if second.Processes[0].DownloadBytesPerSecond != 0 || second.Processes[0].UploadBytesPerSecond != 0 {
+		t.Fatalf("recycled PID misattributed old process counters: %#v", second.Processes[0])
+	}
+}
+
 func counterFixture(sent uint64, received uint64) interfaceCounter {
 	return interfaceCounter{
 		name:                   "Ethernet",

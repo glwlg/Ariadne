@@ -113,6 +113,15 @@ func Build(options Options) (Result, error) {
 				files = append(files, nativeCaptureFiles...)
 			}
 		}
+		// Bundle native Rust anydoc + PDFium document parsing engine when present beside exe.
+		docParseDir := filepath.Join(filepath.Dir(options.ExePath), "doc-parse")
+		if info, statErr := os.Stat(filepath.Join(docParseDir, "fancun_docparse.dll")); statErr == nil && !info.IsDir() {
+			if docParseFiles, err := copyRequiredDirectory(docParseDir, filepath.Join(appDir, "doc-parse"), packageDir, "fancun_docparse.dll"); err != nil {
+				return Result{}, err
+			} else {
+				files = append(files, docParseFiles...)
+			}
+		}
 	} else {
 		nativeCaptureFiles, err := copyRequiredDirectory(filepath.Join(filepath.Dir(options.ExePath), "native-capture"), filepath.Join(appDir, "native-capture"), packageDir, "Fancun.CaptureHost.exe")
 		if err != nil {
@@ -139,6 +148,14 @@ func Build(options Options) (Result, error) {
 			return Result{}, err
 		}
 		files = append(files, diskRadarFiles...)
+		docParseDir := filepath.Join(filepath.Dir(options.ExePath), "doc-parse")
+		if info, statErr := os.Stat(filepath.Join(docParseDir, "fancun_docparse.dll")); statErr == nil && !info.IsDir() {
+			if docParseFiles, err := copyRequiredDirectory(docParseDir, filepath.Join(appDir, "doc-parse"), packageDir, "fancun_docparse.dll"); err != nil {
+				return Result{}, err
+			} else {
+				files = append(files, docParseFiles...)
+			}
+		}
 		viewerExePath := filepath.Join(filepath.Dir(options.ExePath), "fancun-viewer.exe")
 		if info, statErr := os.Stat(viewerExePath); statErr == nil && !info.IsDir() {
 			if file, err := copyPackageFile(viewerExePath, filepath.Join(appDir, "fancun-viewer.exe"), packageDir); err != nil {

@@ -67,6 +67,20 @@ rm -rf -- bin/disk-radar
 mkdir -p bin/disk-radar
 cp native/fancun-diskradar/target/x86_64-pc-windows-msvc/release/fancun_diskradar.dll bin/disk-radar/fancun_diskradar.dll
 
+# Build and test native Rust anydoc document-parser DLL (fancun_docparse.dll)
+(
+  cd native/fancun-docparse
+  cargo test --release
+  MSVC_LIB=$(ls -d "/mnt/c/Program Files (x86)/Microsoft Visual Studio/2022"/*/VC/Tools/MSVC/*/lib/x64 | sort -V | tail -n 1)
+  UCRT_LIB=$(ls -d "/mnt/c/Program Files (x86)/Windows Kits/10/Lib"/*/ucrt/x64 | sort -V | tail -n 1)
+  UM_LIB=$(ls -d "/mnt/c/Program Files (x86)/Windows Kits/10/Lib"/*/um/x64 | sort -V | tail -n 1)
+  SEP=$(printf '\x1f')
+  CARGO_ENCODED_RUSTFLAGS="-C${SEP}target-feature=+crt-static${SEP}-C${SEP}linker=rust-lld${SEP}-C${SEP}linker-flavor=lld-link${SEP}-C${SEP}link-arg=/LIBPATH:${MSVC_LIB}${SEP}-C${SEP}link-arg=/LIBPATH:${UCRT_LIB}${SEP}-C${SEP}link-arg=/LIBPATH:${UM_LIB}" \
+    cargo build --release --target x86_64-pc-windows-msvc
+)
+mkdir -p bin/doc-parse
+cp native/fancun-docparse/target/x86_64-pc-windows-msvc/release/fancun_docparse.dll bin/doc-parse/fancun_docparse.dll
+
 dotnet run --project native/Fancun.CaptureHost.Tests/Fancun.CaptureHost.Tests.csproj -c Release
 dotnet run --project native/Fancun.iPhoneControl.Tests/Fancun.iPhoneControl.Tests.csproj -c Release
 rm -rf -- bin/native-capture bin/iphone-control
@@ -80,8 +94,8 @@ go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/winres.json --arch am
 go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/viewer-winres.json --arch amd64 --out cmd/fancun-viewer/fancun_viewer_resource
 go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/share-target-winres.json --arch amd64 --out cmd/fancun-share-target/fancun_share_target_resource
 version=${FANCUN_VERSION:-dev}
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags mygo_noinspector -ldflags="-H windowsgui -s -w -X main.appVersion=$version" -o bin/fancun.exe .
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags mygo_noinspector -ldflags="-H windowsgui -s -w" -o bin/fancun-viewer.exe ./cmd/fancun-viewer
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags mygo_noinspector -trimpath -ldflags="-H windowsgui -s -w -X main.appVersion=$version -X github.com/egoist/mygo.production=1" -o bin/fancun.exe .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags mygo_noinspector -trimpath -ldflags="-H windowsgui -s -w -X github.com/egoist/mygo.production=1" -o bin/fancun-viewer.exe ./cmd/fancun-viewer
 rm -rf -- bin/share-target
 mkdir -p bin/share-target
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags="-H windowsgui -s -w" -o bin/share-target/FancunShareTarget.exe ./cmd/fancun-share-target

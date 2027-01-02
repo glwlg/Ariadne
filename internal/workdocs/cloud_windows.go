@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -18,6 +21,22 @@ const (
 	winAttrUnpinned           = 0x00100000
 	winCloudPlaceholderMask   = winAttrRecallOnDataAccess | winAttrRecallOnOpen | winAttrOffline
 )
+
+// winLongPath adds the Windows extended-length prefix (\\?\) when path approaches MAX_PATH
+// so GetFileAttributes / CreateFile never silently fail on deep OneDrive hierarchies.
+func winLongPath(path string) string {
+	clean := filepath.Clean(path)
+	if len(clean) < 248 || strings.HasPrefix(clean, `\\?\`) || strings.HasPrefix(clean, `\\.\`) {
+		return clean
+	}
+	if strings.HasPrefix(clean, `\\`) {
+		return `\\?\UNC\` + strings.TrimPrefix(clean, `\\`)
+	}
+	if len(clean) >= 2 && clean[1] == ':' {
+		return `\\?\` + clean
+	}
+	return clean
+}
 
 // cloudOnlyProbeHook & hydrateCloudHook let unit tests override placeholder behavior.
 var (
@@ -33,7 +52,14 @@ func isCloudOnlyFile(path string, info os.FileInfo) bool {
 			return v
 		}
 	}
-	u16, err := windows.UTF16PtrFromString(path)
+	if info != nil {
+		if data, ok := info.Sys().(*syscall.Win32FileAttributeData); ok && data != nil {
+			if data.FileAttributes&winCloudPlaceholderMask != 0 {
+				return true
+			}
+		}
+	}
+	u16, err := windows.UTF16PtrFromString(winLongPath(path))
 	if err != nil {
 		return false
 	}

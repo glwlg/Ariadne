@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,8 +17,9 @@ import (
 )
 
 const (
-	// LargeFileThresholdBytes switches files above 2 MB onto the zero-copy mmap engine.
-	LargeFileThresholdBytes int64 = 2 * 1024 * 1024
+	// LargeFileThresholdBytes switches files above 32 MB onto the zero-copy mmap engine,
+	// allowing files up to 32 MB to enjoy full ui/editor rope-buffer editing.
+	LargeFileThresholdBytes int64 = 32 * 1024 * 1024
 
 	// lineIndexStride stores 1 uint64 byte offset every 64 lines (~375 KB for 3 million lines).
 	lineIndexStride = 64
@@ -42,23 +44,86 @@ type LargeSearchMatch struct {
 	EndRune    int // rune end within decoded line
 }
 
+// mappedHandle reference-counts an OS mmap view so background indexers, concurrent searches,
+// and streaming saves never suffer a use-after-unmap race, while Save/Close/Rename can await
+// deterministic unmapping before replacing or renaming the underlying file on Windows.
+type mappedHandle struct {
+	mf   *mappedFile
+	refs atomic.Int32
+	done chan struct{}
+}
+
+func newMappedHandle(mf *mappedFile) *mappedHandle {
+	h := &mappedHandle{
+		mf:   mf,
+		done: make(chan struct{}),
+	}
+	h.refs.Store(1)
+	return h
+}
+
+func (h *mappedHandle) Retain() bool {
+	if h == nil {
+		return false
+	}
+	for {
+		n := h.refs.Load()
+		if n <= 0 {
+			return false
+		}
+		if h.refs.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+func (h *mappedHandle) Release() error {
+	if h == nil {
+		return nil
+	}
+	if h.refs.Add(-1) == 0 {
+		err := h.mf.Close()
+		close(h.done)
+		return err
+	}
+	return nil
+}
+
+func (h *mappedHandle) WaitClosed() {
+	if h == nil {
+		return
+	}
+	<-h.done
+}
+
+func (h *mappedHandle) Bytes() []byte {
+	if h == nil || h.mf == nil {
+		return nil
+	}
+	return h.mf.Bytes()
+}
+
 // LargeDoc provides zero-copy mmap access, sparse O(1) line indexing, fast chunked
-// search, on-the-fly encoding decoding, and streaming line edits for 10MB-500MB+ files.
+// search, on-the-fly encoding decoding, and streaming line edits for 32MB-500MB+ files.
 type LargeDoc struct {
-	mu           sync.RWMutex
-	path         string
-	mf           *mappedFile
-	size         int64
-	bomLen       int
-	encoding     Encoding
-	eol          EOL
-	utf16        bool
-	utf16BE      bool
-	checkpoints  []int64 // byte offset of line 0, 64, 128, ...
-	indexedLines int     // number of indexed lines so far (>= 1)
-	indexedBytes int64
-	indexingDone bool
-	closed       bool
+	saveMu sync.Mutex // serializes Save / SaveCopy / Rename
+	mu     sync.RWMutex
+
+	path           string
+	mh             *mappedHandle
+	size           int64
+	bomLen         int
+	sourceEncoding Encoding // encoding of the currently mapped bytes on disk
+	targetEncoding Encoding // encoding requested when saving
+	sourceEOL      EOL      // EOL detected on disk
+	eol            EOL      // target EOL when saving
+	utf16          bool     // true iff sourceEncoding is UTF-16 LE/BE
+	utf16BE        bool     // true iff sourceEncoding is UTF-16 BE
+	checkpoints    []int64  // byte offset of line 0, 64, 128, ...
+	indexedLines   int      // number of indexed lines so far (>= 1)
+	indexedBytes   int64
+	indexingDone   bool
+	closed         bool
 
 	// Per-line sparse edits overlay (0-based line -> replacement LF-free text)
 	edits map[int]string
@@ -66,6 +131,10 @@ type LargeDoc struct {
 	cancelBg context.CancelFunc
 	bgDone   chan struct{}
 	onUpdate func()
+
+	searchMu      sync.Mutex
+	nextSearchID  uint64
+	searchCancels map[uint64]context.CancelFunc
 
 	lineCountAtomic atomic.Int64
 	indexDoneAtomic atomic.Bool
@@ -82,19 +151,42 @@ func OpenLargeDoc(path string, onUpdate func()) (*LargeDoc, error) {
 	enc, eol, bomLen := sniffEncodingAndEOL(raw)
 
 	doc := &LargeDoc{
-		path:     path,
-		mf:       mf,
-		size:     int64(len(raw)),
-		bomLen:   bomLen,
-		encoding: enc,
-		eol:      eol,
-		utf16:    enc == EncodingUTF16LE || enc == EncodingUTF16BE,
-		utf16BE:  enc == EncodingUTF16BE,
-		edits:    make(map[int]string),
-		onUpdate: onUpdate,
+		path:           path,
+		mh:             newMappedHandle(mf),
+		size:           int64(len(raw)),
+		bomLen:         bomLen,
+		sourceEncoding: enc,
+		targetEncoding: enc,
+		sourceEOL:      eol,
+		eol:            eol,
+		utf16:          enc == EncodingUTF16LE || enc == EncodingUTF16BE,
+		utf16BE:        enc == EncodingUTF16BE,
+		edits:          make(map[int]string),
+		searchCancels:  make(map[uint64]context.CancelFunc),
+		onUpdate:       onUpdate,
 	}
+	doc.mu.Lock()
 	doc.startIndexingLocked()
+	doc.mu.Unlock()
 	return doc, nil
+}
+
+func bomLenFor(raw []byte, enc Encoding) int {
+	switch NormalizeEncoding(enc) {
+	case EncodingUTF8BOM:
+		if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+			return 3
+		}
+	case EncodingUTF16LE:
+		if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+			return 2
+		}
+	case EncodingUTF16BE:
+		if len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+			return 2
+		}
+	}
+	return 0
 }
 
 func sniffEncodingAndEOL(raw []byte) (Encoding, EOL, int) {
@@ -102,8 +194,10 @@ func sniffEncodingAndEOL(raw []byte) (Encoding, EOL, int) {
 		return EncodingUTF8, EOLCRLF, 0
 	}
 	sampleLen := len(raw)
+	truncated := false
 	if sampleLen > 64*1024 {
 		sampleLen = 64 * 1024
+		truncated = true
 	}
 	sample := raw[:sampleLen]
 
@@ -116,9 +210,13 @@ func sniffEncodingAndEOL(raw []byte) (Encoding, EOL, int) {
 		return EncodingUTF16BE, detectEOLUTF16(sample[2:], true), 2
 	}
 
+	if looksLikeBinary(sample) {
+		return EncodingUTF8, detectEOLBytes(sample), 0
+	}
+
 	// Trim potential truncated trailing UTF-8 sequence at the 64 KB sample boundary.
 	checkSample := sample
-	if sampleLen < len(raw) {
+	if truncated {
 		for trim := 0; trim < 4 && len(checkSample) > 0; trim++ {
 			if utf8.Valid(checkSample) {
 				break
@@ -129,55 +227,151 @@ func sniffEncodingAndEOL(raw []byte) (Encoding, EOL, int) {
 	if utf8.Valid(checkSample) {
 		return EncodingUTF8, detectEOLBytes(sample), 0
 	}
-	return EncodingGBK, detectEOLBytes(sample), 0
+	if looksLikeGBK(sample, truncated) {
+		return EncodingGBK, detectEOLBytes(sample), 0
+	}
+	return EncodingLatin1, detectEOLBytes(sample), 0
 }
 
 func detectEOLBytes(b []byte) EOL {
-	idx := bytes.IndexByte(b, '\n')
-	if idx < 0 {
+	var hasCRLF, hasLF, hasCR bool
+	for i := 0; i < len(b); i++ {
+		switch b[i] {
+		case '\r':
+			if i+1 < len(b) && b[i+1] == '\n' {
+				hasCRLF = true
+				i++
+			} else {
+				hasCR = true
+			}
+		case '\n':
+			hasLF = true
+		}
+		kinds := 0
+		if hasCRLF {
+			kinds++
+		}
+		if hasLF {
+			kinds++
+		}
+		if hasCR {
+			kinds++
+		}
+		if kinds > 1 {
+			return EOLMixed
+		}
+	}
+	switch {
+	case hasCRLF:
+		return EOLCRLF
+	case hasLF:
+		return EOLLF
+	case hasCR:
+		return EOLCR
+	default:
 		return EOLCRLF
 	}
-	if idx > 0 && b[idx-1] == '\r' {
-		return EOLCRLF
-	}
-	return EOLLF
 }
 
 func detectEOLUTF16(b []byte, bigEndian bool) EOL {
-	for i := 0; i+1 < len(b); i += 2 {
-		var code uint16
+	var hasCRLF, hasLF, hasCR bool
+	readU16 := func(off int) uint16 {
 		if bigEndian {
-			code = uint16(b[i])<<8 | uint16(b[i+1])
-		} else {
-			code = uint16(b[i+1])<<8 | uint16(b[i])
+			return uint16(b[off])<<8 | uint16(b[off+1])
 		}
-		if code == '\n' {
-			if i >= 2 {
-				var prev uint16
-				if bigEndian {
-					prev = uint16(b[i-2])<<8 | uint16(b[i-1])
-				} else {
-					prev = uint16(b[i-1])<<8 | uint16(b[i-2])
-				}
-				if prev == '\r' {
-					return EOLCRLF
-				}
+		return uint16(b[off+1])<<8 | uint16(b[off])
+	}
+	for i := 0; i+1 < len(b); i += 2 {
+		code := readU16(i)
+		switch code {
+		case '\r':
+			if i+3 < len(b) && readU16(i+2) == '\n' {
+				hasCRLF = true
+				i += 2
+			} else {
+				hasCR = true
 			}
-			return EOLLF
+		case '\n':
+			hasLF = true
+		}
+		kinds := 0
+		if hasCRLF {
+			kinds++
+		}
+		if hasLF {
+			kinds++
+		}
+		if hasCR {
+			kinds++
+		}
+		if kinds > 1 {
+			return EOLMixed
 		}
 	}
-	return EOLCRLF
+	switch {
+	case hasCRLF:
+		return EOLCRLF
+	case hasLF:
+		return EOLLF
+	case hasCR:
+		return EOLCR
+	default:
+		return EOLCRLF
+	}
+}
+
+func (d *LargeDoc) cancelActiveSearches() {
+	d.searchMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(d.searchCancels))
+	for _, fn := range d.searchCancels {
+		cancels = append(cancels, fn)
+	}
+	d.searchMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func (d *LargeDoc) registerSearchCancel(cancel context.CancelFunc) uint64 {
+	d.searchMu.Lock()
+	if d.searchCancels == nil {
+		d.searchCancels = make(map[uint64]context.CancelFunc)
+	}
+	d.nextSearchID++
+	id := d.nextSearchID
+	d.searchCancels[id] = cancel
+	d.searchMu.Unlock()
+	return id
+}
+
+func (d *LargeDoc) unregisterSearchCancel(id uint64) {
+	d.searchMu.Lock()
+	delete(d.searchCancels, id)
+	d.searchMu.Unlock()
+}
+
+func (d *LargeDoc) stopBackgroundIndexLocked() {
+	if d.cancelBg == nil && d.bgDone == nil {
+		return
+	}
+	cancel := d.cancelBg
+	done := d.bgDone
+	d.cancelBg = nil
+	d.bgDone = nil
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+	d.mu.Lock()
 }
 
 func (d *LargeDoc) startIndexingLocked() {
-	if d.cancelBg != nil {
-		d.cancelBg()
-		done := d.bgDone
-		d.mu.Unlock()
-		if done != nil {
-			<-done
-		}
-		d.mu.Lock()
+	d.stopBackgroundIndexLocked()
+	if d.closed {
+		return
 	}
 
 	startOff := int64(d.bomLen)
@@ -190,14 +384,14 @@ func (d *LargeDoc) startIndexingLocked() {
 	d.indexingDone = false
 	d.indexDoneAtomic.Store(false)
 
-	if d.mf == nil || len(d.mf.Bytes()) == 0 {
+	if d.mh == nil || len(d.mh.Bytes()) == 0 {
 		d.indexingDone = true
 		d.lineCountAtomic.Store(1)
 		d.indexDoneAtomic.Store(true)
 		return
 	}
 
-	raw := d.mf.Bytes()
+	raw := d.mh.Bytes()
 	syncEnd := startOff + initialSyncIndexBytes
 	if syncEnd > int64(len(raw)) {
 		syncEnd = int64(len(raw))
@@ -211,26 +405,32 @@ func (d *LargeDoc) startIndexingLocked() {
 		return
 	}
 
+	if !d.mh.Retain() {
+		return
+	}
+	h := d.mh
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	d.cancelBg = cancel
 	d.bgDone = done
 
-	go d.runBackgroundIndex(ctx, done)
+	go d.runBackgroundIndex(ctx, done, h)
 }
 
-func (d *LargeDoc) runBackgroundIndex(ctx context.Context, done chan struct{}) {
+func (d *LargeDoc) runBackgroundIndex(ctx context.Context, done chan struct{}, h *mappedHandle) {
 	defer close(done)
+	defer func() { _ = h.Release() }()
+
+	raw := h.Bytes()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		d.mu.RLock()
-		if d.closed || d.mf == nil {
+		if d.closed || d.mh != h {
 			d.mu.RUnlock()
 			return
 		}
-		raw := d.mf.Bytes()
 		pos := d.indexedBytes
 		utf16 := d.utf16
 		utf16BE := d.utf16BE
@@ -239,9 +439,12 @@ func (d *LargeDoc) runBackgroundIndex(ctx context.Context, done chan struct{}) {
 
 		if pos >= int64(len(raw)) {
 			d.mu.Lock()
-			d.indexingDone = true
-			d.indexDoneAtomic.Store(true)
-			cb := d.onUpdate
+			var cb func()
+			if !d.closed && d.mh == h {
+				d.indexingDone = true
+				d.indexDoneAtomic.Store(true)
+				cb = d.onUpdate
+			}
 			d.mu.Unlock()
 			if cb != nil {
 				cb()
@@ -257,7 +460,8 @@ func (d *LargeDoc) runBackgroundIndex(ctx context.Context, done chan struct{}) {
 			end++
 		}
 
-		// Scan outside the lock so UI scrolling stays 100% unblocked!
+		// Scan outside the lock using retained mappedHandle so UI scrolling stays 100% unblocked
+		// and mmap memory can NEVER be unmapped while scanning.
 		var newCheckpoints []int64
 		addedLines := 0
 		if utf16 {
@@ -271,7 +475,7 @@ func (d *LargeDoc) runBackgroundIndex(ctx context.Context, done chan struct{}) {
 		}
 
 		d.mu.Lock()
-		if d.closed {
+		if d.closed || d.mh != h {
 			d.mu.Unlock()
 			return
 		}
@@ -374,21 +578,21 @@ func (d *LargeDoc) Close() error {
 	done := d.bgDone
 	d.cancelBg = nil
 	d.bgDone = nil
+	oldH := d.mh
+	d.mh = nil
 	d.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
+	d.cancelActiveSearches()
 	if done != nil {
 		<-done
 	}
-
-	d.mu.Lock()
-	mf := d.mf
-	d.mf = nil
-	d.mu.Unlock()
-	if mf != nil {
-		return mf.Close()
+	if oldH != nil {
+		err := oldH.Release()
+		oldH.WaitClosed()
+		return err
 	}
 	return nil
 }
@@ -409,22 +613,19 @@ func (d *LargeDoc) SizeBytes() int64 {
 func (d *LargeDoc) SampleHead(maxBytes int) string {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	if d.closed || d.mf == nil {
+	if d.closed || d.mh == nil {
 		return ""
 	}
-	raw := d.mf.Bytes()
+	raw := d.mh.Bytes()
 	start := d.bomLen
 	if start >= len(raw) {
 		return ""
 	}
-	end := start + maxBytes
-	if end > len(raw) {
-		end = len(raw)
+	slice := raw[start:]
+	if len(slice) > maxBytes {
+		slice = clipEncodedLineBytes(slice, d.sourceEncoding, maxBytes)
 	}
-	if d.utf16 && (end-start)%2 != 0 && end > start {
-		end--
-	}
-	return NormalizeNewlinesToLF(d.decodeLineSliceLocked(raw[start:end]))
+	return NormalizeNewlinesToLF(decodeSliceForEncoding(slice, d.sourceEncoding))
 }
 
 func (d *LargeDoc) LineCount() int {
@@ -439,10 +640,25 @@ func (d *LargeDoc) IndexingDone() bool {
 	return d.indexDoneAtomic.Load()
 }
 
+// Encoding returns the active target encoding of the document.
 func (d *LargeDoc) Encoding() Encoding {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return d.encoding
+	return d.targetEncoding
+}
+
+// SourceEncoding returns the encoding currently used to interpret the mapped disk bytes.
+func (d *LargeDoc) SourceEncoding() Encoding {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.sourceEncoding
+}
+
+// TargetEncoding returns the encoding that Save/SaveCopy will write.
+func (d *LargeDoc) TargetEncoding() Encoding {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.targetEncoding
 }
 
 func (d *LargeDoc) EOL() EOL {
@@ -460,7 +676,7 @@ func (d *LargeDoc) SetEOL(eol EOL) {
 func (d *LargeDoc) Dirty() bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return len(d.edits) > 0
+	return len(d.edits) > 0 || d.targetEncoding != d.sourceEncoding || d.eol != d.sourceEOL
 }
 
 func (d *LargeDoc) EditedLineCount() int {
@@ -469,20 +685,44 @@ func (d *LargeDoc) EditedLineCount() int {
 	return len(d.edits)
 }
 
-// SetEncoding switches the active encoding. Switching between UTF-8 / UTF-8-BOM / GBK
-// is instant (0 ms); switching into/out of UTF-16 re-indexes line boundaries cleanly.
-func (d *LargeDoc) SetEncoding(enc Encoding) {
+// SetTargetEncoding changes the requested output encoding for Save/SaveCopy without altering
+// how existing mapped disk bytes are decoded (sourceEncoding remains intact until saved).
+func (d *LargeDoc) SetTargetEncoding(enc Encoding) {
+	enc = NormalizeEncoding(enc)
+	d.mu.Lock()
+	d.targetEncoding = enc
+	d.mu.Unlock()
+}
+
+// ReloadEncoding re-interprets the existing mapped disk bytes under enc (updating sourceEncoding,
+// targetEncoding, bomLen, UTF-16 alignment, and re-indexing whenever boundaries change).
+func (d *LargeDoc) ReloadEncoding(enc Encoding) {
 	enc = NormalizeEncoding(enc)
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
 	prevUTF16 := d.utf16
 	prevBE := d.utf16BE
-	d.encoding = enc
+	prevBom := d.bomLen
+	d.sourceEncoding = enc
+	d.targetEncoding = enc
 	d.utf16 = enc == EncodingUTF16LE || enc == EncodingUTF16BE
 	d.utf16BE = enc == EncodingUTF16BE
-	if d.utf16 != prevUTF16 || (d.utf16 && d.utf16BE != prevBE) {
+	if d.mh != nil {
+		d.bomLen = bomLenFor(d.mh.Bytes(), enc)
+	} else {
+		d.bomLen = 0
+	}
+	if d.utf16 != prevUTF16 || (d.utf16 && d.utf16BE != prevBE) || d.bomLen != prevBom {
 		d.startIndexingLocked()
 	}
+}
+
+// SetEncoding re-interprets the mapped bytes under enc (alias of ReloadEncoding for compatibility).
+func (d *LargeDoc) SetEncoding(enc Encoding) {
+	d.ReloadEncoding(enc)
 }
 
 // SetLineEdit records a sparse in-memory edit for a 0-based line index.
@@ -497,7 +737,7 @@ func (d *LargeDoc) SetLineEdit(lineIdx int, text string) {
 }
 
 // LineText returns the decoded text of 0-based lineIdx in O(1) time (max 63 newline hops).
-// Very long single lines are safely clipped for display when displayCap is true.
+// Very long single lines are safely clipped on valid UTF-8/UTF-16/GBK character boundaries when displayCap is true.
 func (d *LargeDoc) LineText(lineIdx int, displayCap bool) (string, bool) {
 	if lineIdx < 0 {
 		return "", false
@@ -512,11 +752,11 @@ func (d *LargeDoc) LineText(lineIdx int, displayCap bool) (string, bool) {
 		return edited, false
 	}
 
-	if d.closed || d.mf == nil || lineIdx >= d.indexedLines {
+	if d.closed || d.mh == nil || lineIdx >= d.indexedLines {
 		return "", false
 	}
-	raw := d.mf.Bytes()
-	start, end, ok := d.lineByteRangeLocked(raw, lineIdx)
+	raw := d.mh.Bytes()
+	start, end, ok := lineByteRange(raw, d.checkpoints, d.utf16, d.utf16BE, lineIdx)
 	if !ok {
 		return "", false
 	}
@@ -524,43 +764,106 @@ func (d *LargeDoc) LineText(lineIdx int, displayCap bool) (string, bool) {
 	truncated := false
 	slice := raw[start:end]
 	if displayCap && len(slice) > maxLineDisplayBytes {
-		slice = slice[:maxLineDisplayBytes]
+		slice = clipEncodedLineBytes(slice, d.sourceEncoding, maxLineDisplayBytes)
 		truncated = true
 	}
 
-	decoded := d.decodeLineSliceLocked(slice)
+	decoded := decodeSliceForEncoding(slice, d.sourceEncoding)
 	if truncated {
 		return decoded + " …", true
 	}
 	return decoded, false
 }
 
-func (d *LargeDoc) lineByteRangeLocked(raw []byte, lineIdx int) (int64, int64, bool) {
+// clipEncodedLineBytes trims slice to <= maxBytes without ever splitting a UTF-8 rune,
+// UTF-16 code unit / surrogate pair, or GBK/GB18030 multibyte sequence.
+func clipEncodedLineBytes(slice []byte, enc Encoding, maxBytes int) []byte {
+	if maxBytes <= 0 {
+		return nil
+	}
+	if len(slice) <= maxBytes {
+		return slice
+	}
+	switch NormalizeEncoding(enc) {
+	case EncodingUTF8, EncodingUTF8BOM:
+		cut := maxBytes
+		// If slice[cut] is a UTF-8 continuation byte (10xxxxxx), walk back to the start byte
+		// of the split character so the incomplete character is excluded cleanly.
+		for steps := 0; cut > 0 && steps < 4 && !utf8.RuneStart(slice[cut]); steps++ {
+			cut--
+		}
+		return slice[:cut]
+
+	case EncodingUTF16LE, EncodingUTF16BE:
+		cut := maxBytes &^ 1 // align to 2-byte UTF-16 code unit boundary
+		if cut >= 2 {
+			var last uint16
+			if enc == EncodingUTF16BE {
+				last = uint16(slice[cut-2])<<8 | uint16(slice[cut-1])
+			} else {
+				last = uint16(slice[cut-1])<<8 | uint16(slice[cut-2])
+			}
+			// Do not split a UTF-16 surrogate pair (high surrogate 0xD800..0xDBFF).
+			if last >= 0xD800 && last <= 0xDBFF {
+				cut -= 2
+			}
+		}
+		return slice[:cut]
+
+	case EncodingGBK:
+		i := 0
+		for i < maxBytes {
+			b := slice[i]
+			var step int
+			if b < 0x80 {
+				step = 1
+			} else if b >= 0x81 && b <= 0xFE && i+1 < len(slice) {
+				if slice[i+1] >= 0x30 && slice[i+1] <= 0x39 {
+					step = 4
+				} else {
+					step = 2
+				}
+			} else {
+				step = 1
+			}
+			if i+step > maxBytes {
+				break
+			}
+			i += step
+		}
+		return slice[:i]
+
+	default:
+		return slice[:maxBytes]
+	}
+}
+
+func lineByteRange(raw []byte, checkpoints []int64, utf16, utf16BE bool, lineIdx int) (int64, int64, bool) {
 	cpIdx := lineIdx / lineIndexStride
-	if cpIdx < 0 || cpIdx >= len(d.checkpoints) {
+	if cpIdx < 0 || cpIdx >= len(checkpoints) {
 		return 0, 0, false
 	}
-	pos := d.checkpoints[cpIdx]
+	pos := checkpoints[cpIdx]
 	rem := lineIdx % lineIndexStride
 	n := int64(len(raw))
 
-	if d.utf16 {
+	if utf16 {
 		for rem > 0 && pos+1 < n {
-			next := findUTF16Newline(raw, pos, n, d.utf16BE)
+			next := findUTF16Newline(raw, pos, n, utf16BE)
 			if next < 0 {
 				return 0, 0, false
 			}
 			pos = next + 2
 			rem--
 		}
-		end := findUTF16Newline(raw, pos, n, d.utf16BE)
+		end := findUTF16Newline(raw, pos, n, utf16BE)
 		if end < 0 {
 			end = n
 		}
 		// Strip trailing UTF-16 '\r'
 		if end-pos >= 2 {
 			var prev uint16
-			if d.utf16BE {
+			if utf16BE {
 				prev = uint16(raw[end-2])<<8 | uint16(raw[end-1])
 			} else {
 				prev = uint16(raw[end-1])<<8 | uint16(raw[end-2])
@@ -605,28 +908,12 @@ func findUTF16Newline(raw []byte, start, end int64, bigEndian bool) int64 {
 	return -1
 }
 
-func (d *LargeDoc) decodeLineSliceLocked(slice []byte) string {
-	if len(slice) == 0 {
-		return ""
-	}
-	switch d.encoding {
-	case EncodingUTF8, EncodingUTF8BOM:
-		return string(slice)
-	default:
-		decoded, err := DecodeWithEncoding(slice, d.encoding)
-		if err != nil {
-			return string(slice)
-		}
-		return decoded
-	}
-}
-
 func clipUTF8(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
 	}
 	i := maxBytes
-	for i > 0 && !utf8.RuneStart(s[i]) {
+	for steps := 0; i > 0 && steps < 4 && !utf8.RuneStart(s[i]); steps++ {
 		i--
 	}
 	return s[:i]
@@ -636,10 +923,10 @@ func clipUTF8(s string, maxBytes int) string {
 func (d *LargeDoc) LineByteOffset(lineIdx int) int64 {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	if d.closed || d.mf == nil || lineIdx < 0 || lineIdx >= d.indexedLines {
+	if d.closed || d.mh == nil || lineIdx < 0 || lineIdx >= d.indexedLines {
 		return 0
 	}
-	start, _, ok := d.lineByteRangeLocked(d.mf.Bytes(), lineIdx)
+	start, _, ok := lineByteRange(d.mh.Bytes(), d.checkpoints, d.utf16, d.utf16BE, lineIdx)
 	if !ok {
 		return 0
 	}
@@ -647,25 +934,40 @@ func (d *LargeDoc) LineByteOffset(lineIdx int) int64 {
 }
 
 // Search streams directly over the zero-copy mmap buffer using AVX2 bytes.Index (no string copy).
-// Respects ctx cancellation so typing in the Find box cancels stale searches instantly.
+// Retains the mappedHandle across worker execution so concurrent Close/Save never unmaps in-use memory.
 func (d *LargeDoc) Search(ctx context.Context, query string, caseSensitive bool) ([]LargeSearchMatch, bool) {
 	if query == "" {
 		return nil, false
 	}
 	d.mu.RLock()
-	if d.closed || d.mf == nil {
+	if d.closed || d.mh == nil || !d.mh.Retain() {
 		d.mu.RUnlock()
 		return nil, false
 	}
-	raw := d.mf.Bytes()
-	enc := d.encoding
+	h := d.mh
+	raw := h.Bytes()
+	enc := d.sourceEncoding
 	utf16 := d.utf16
 	utf16BE := d.utf16BE
 	bomLen := int64(d.bomLen)
+	canParallel := !utf16 && d.indexingDone && len(d.checkpoints) >= 4 && int64(len(raw)) >= 8*1024*1024
+	var cps []int64
+	if canParallel {
+		cps = append([]int64(nil), d.checkpoints...)
+	}
 	d.mu.RUnlock()
 
+	defer func() { _ = h.Release() }()
+
+	searchCtx, cancel := context.WithCancel(ctx)
+	searchID := d.registerSearchCancel(cancel)
+	defer func() {
+		d.unregisterSearchCancel(searchID)
+		cancel()
+	}()
+
 	if utf16 {
-		return d.searchUTF16(ctx, raw, bomLen, query, caseSensitive, utf16BE)
+		return d.searchUTF16(searchCtx, raw, bomLen, query, caseSensitive, utf16BE)
 	}
 
 	needleBytes, err := encodeSearchNeedle(query, enc)
@@ -684,21 +986,11 @@ func (d *LargeDoc) Search(ctx context.Context, query string, caseSensitive bool)
 		}
 	}
 
-	// Fast parallel path when indexed and file >= 8 MB: split along checkpoint boundaries
-	// so every worker knows its exact starting line index with zero extra pass.
-	d.mu.RLock()
-	canParallel := d.indexingDone && len(d.checkpoints) >= 4 && int64(len(raw)) >= 8*1024*1024
-	var cps []int64
 	if canParallel {
-		cps = append([]int64(nil), d.checkpoints...)
-	}
-	d.mu.RUnlock()
-
-	if canParallel {
-		return d.searchParallelByte(ctx, raw, cps, query, needleBytes, lowerNeedle, enc, caseSensitive, isASCII)
+		return d.searchParallelByte(searchCtx, raw, cps, query, needleBytes, lowerNeedle, enc, caseSensitive, isASCII)
 	}
 
-	return d.searchRangeByte(ctx, raw, bomLen, int64(len(raw)), 0, query, needleBytes, lowerNeedle, enc, caseSensitive, isASCII, maxLargeSearchMatches)
+	return d.searchRangeByte(searchCtx, raw, bomLen, int64(len(raw)), 0, query, needleBytes, lowerNeedle, enc, caseSensitive, isASCII, maxLargeSearchMatches)
 }
 
 func (d *LargeDoc) searchParallelByte(
@@ -812,7 +1104,7 @@ func (d *LargeDoc) searchRangeByte(
 				lastNL := bytes.LastIndexByte(raw[lineStart:matchOff], '\n')
 				lineStart = lineStart + int64(lastNL) + 1
 			}
-			prefix := d.decodeSliceForEncoding(raw[lineStart:matchOff], enc)
+			prefix := decodeSliceForEncoding(raw[lineStart:matchOff], enc)
 			startRune := utf8.RuneCountInString(prefix)
 			endRune := startRune + utf8.RuneCountInString(query)
 			matches = append(matches, LargeSearchMatch{
@@ -853,7 +1145,7 @@ func (d *LargeDoc) searchRangeByte(
 						break
 					}
 					matchLocal := off + hit
-					prefix := d.decodeSliceForEncoding(lineSlice[:matchLocal], enc)
+					prefix := decodeSliceForEncoding(lineSlice[:matchLocal], enc)
 					startRune := utf8.RuneCountInString(prefix)
 					endRune := startRune + utf8.RuneCountInString(query)
 					matches = append(matches, LargeSearchMatch{
@@ -868,7 +1160,7 @@ func (d *LargeDoc) searchRangeByte(
 					off = matchLocal + len(lowerNeedle)
 				}
 			} else {
-				decoded := d.decodeSliceForEncoding(lineSlice, enc)
+				decoded := decodeSliceForEncoding(lineSlice, enc)
 				for _, fm := range findLineMatchesCaseFold(decoded, query) {
 					matches = append(matches, LargeSearchMatch{
 						Line:       lineIdx,
@@ -908,7 +1200,7 @@ func (d *LargeDoc) searchUTF16(ctx context.Context, raw []byte, bomLen int64, qu
 		if end < 0 {
 			end = n
 		}
-		decoded := d.decodeSliceForEncoding(raw[pos:end], enc)
+		decoded := decodeSliceForEncoding(raw[pos:end], enc)
 		decoded = strings.TrimSuffix(decoded, "\r")
 		if caseSensitive {
 			for _, fm := range findLineMatchesExact(decoded, query) {
@@ -934,21 +1226,25 @@ func (d *LargeDoc) searchUTF16(ctx context.Context, raw []byte, bomLen int64, qu
 	return matches, false
 }
 
-func (d *LargeDoc) decodeSliceForEncoding(slice []byte, enc Encoding) string {
+func decodeSliceForEncoding(slice []byte, enc Encoding) string {
 	if len(slice) == 0 {
 		return ""
 	}
-	if enc == EncodingUTF8 || enc == EncodingUTF8BOM {
+	switch NormalizeEncoding(enc) {
+	case EncodingUTF8, EncodingUTF8BOM:
+		return string(slice)
+	case EncodingLatin1:
+		return decodeLatin1(slice)
+	default:
+		if decoded, err := DecodeWithEncoding(slice, enc); err == nil {
+			return decoded
+		}
 		return string(slice)
 	}
-	if decoded, err := DecodeWithEncoding(slice, enc); err == nil {
-		return decoded
-	}
-	return string(slice)
 }
 
 func encodeSearchNeedle(query string, enc Encoding) ([]byte, error) {
-	switch enc {
+	switch NormalizeEncoding(enc) {
 	case EncodingUTF8, EncodingUTF8BOM:
 		return []byte(query), nil
 	default:
@@ -1029,43 +1325,100 @@ func findLineMatchesCaseFold(line, query string) [][2]int {
 	return findLineMatchesExact(lowerLine, lowerQuery)
 }
 
-// Save streams the file (applying any per-line edits and active encoding/EOL) to a temp file,
-// atomically replaces targetPath (unmapping the old view first on Windows), and remaps cleanly.
-func (d *LargeDoc) Save(targetPath string) error {
+func needsLineTranscode(srcEnc, dstEnc Encoding) bool {
+	srcEnc = NormalizeEncoding(srcEnc)
+	dstEnc = NormalizeEncoding(dstEnc)
+	if srcEnc == dstEnc {
+		return false
+	}
+	isUTF8Pair := (srcEnc == EncodingUTF8 || srcEnc == EncodingUTF8BOM) &&
+		(dstEnc == EncodingUTF8 || dstEnc == EncodingUTF8BOM)
+	return !isUTF8Pair
+}
+
+func encodedEOLBytes(enc Encoding, eol EOL) []byte {
+	eol = NormalizeEOL(eol)
+	switch NormalizeEncoding(enc) {
+	case EncodingUTF16LE:
+		switch eol {
+		case EOLLF:
+			return []byte{'\n', 0}
+		case EOLCR:
+			return []byte{'\r', 0}
+		default:
+			return []byte{'\r', 0, '\n', 0}
+		}
+	case EncodingUTF16BE:
+		switch eol {
+		case EOLLF:
+			return []byte{0, '\n'}
+		case EOLCR:
+			return []byte{0, '\r'}
+		default:
+			return []byte{0, '\r', 0, '\n'}
+		}
+	default:
+		switch eol {
+		case EOLLF:
+			return []byte{'\n'}
+		case EOLCR:
+			return []byte{'\r'}
+		default:
+			return []byte{'\r', '\n'}
+		}
+	}
+}
+
+type largeSaveSnapshot struct {
+	sourcePath string
+	targetEnc  Encoding
+	targetEOL  EOL
+	edits      map[int]string
+}
+
+// streamToTempFile streams the document (with sparse edits overlay and encoding/EOL conversion)
+// into a temporary file in dir WITHOUT holding d.mu across disk I/O.
+func (d *LargeDoc) streamToTempFile(dir string) (string, largeSaveSnapshot, error) {
 	d.WaitIndex()
 
-	d.mu.Lock()
-	if d.closed || d.mf == nil {
-		d.mu.Unlock()
-		return errors.New("大文件句柄已关闭")
+	d.mu.RLock()
+	if d.closed || d.mh == nil || !d.mh.Retain() {
+		d.mu.RUnlock()
+		return "", largeSaveSnapshot{}, errors.New("大文件句柄已关闭")
 	}
-	if strings.TrimSpace(targetPath) == "" {
-		targetPath = d.path
-	}
-	raw := d.mf.Bytes()
+	h := d.mh
+	raw := h.Bytes()
+	sourcePath := d.path
 	totalLines := d.indexedLines
-	enc := d.encoding
-	eol := d.eol
+	srcEnc := d.sourceEncoding
+	dstEnc := d.targetEncoding
+	dstEOL := d.eol
+	utf16 := d.utf16
+	utf16BE := d.utf16BE
+	cps := append([]int64(nil), d.checkpoints...)
 	edits := make(map[int]string, len(d.edits))
 	for k, v := range d.edits {
 		edits[k] = v
 	}
-	dir := filepath.Dir(targetPath)
+	d.mu.RUnlock()
+
+	defer func() { _ = h.Release() }()
+
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		d.mu.Unlock()
-		return err
+		return "", largeSaveSnapshot{}, err
 	}
 	tmp, err := os.CreateTemp(dir, ".fancun-notepad-*.tmp")
 	if err != nil {
-		d.mu.Unlock()
-		return err
+		return "", largeSaveSnapshot{}, err
 	}
 	tmpPath := tmp.Name()
 	bw := bufio.NewWriterSize(tmp, 256*1024)
 
+	transcode := needsLineTranscode(srcEnc, dstEnc)
+	eolBytes := encodedEOLBytes(dstEnc, dstEOL)
+
 	writeErr := func() error {
-		// Write BOM if required
-		switch enc {
+		switch dstEnc {
 		case EncodingUTF8BOM:
 			if _, err := bw.Write([]byte{0xEF, 0xBB, 0xBF}); err != nil {
 				return err
@@ -1080,31 +1433,9 @@ func (d *LargeDoc) Save(targetPath string) error {
 			}
 		}
 
-		var eolBytes []byte
-		switch enc {
-		case EncodingUTF16LE:
-			if eol == EOLCRLF {
-				eolBytes = []byte{'\r', 0, '\n', 0}
-			} else {
-				eolBytes = []byte{'\n', 0}
-			}
-		case EncodingUTF16BE:
-			if eol == EOLCRLF {
-				eolBytes = []byte{0, '\r', 0, '\n'}
-			} else {
-				eolBytes = []byte{0, '\n'}
-			}
-		default:
-			if eol == EOLCRLF {
-				eolBytes = []byte{'\r', '\n'}
-			} else {
-				eolBytes = []byte{'\n'}
-			}
-		}
-
 		for lineIdx := 0; lineIdx < totalLines; lineIdx++ {
 			if edited, ok := edits[lineIdx]; ok {
-				encBytes, err := encodeLineNoBOM(edited, enc)
+				encBytes, err := encodeLineNoBOM(edited, dstEnc)
 				if err != nil {
 					return err
 				}
@@ -1112,10 +1443,21 @@ func (d *LargeDoc) Save(targetPath string) error {
 					return err
 				}
 			} else {
-				start, end, ok := d.lineByteRangeLocked(raw, lineIdx)
+				start, end, ok := lineByteRange(raw, cps, utf16, utf16BE, lineIdx)
 				if ok && end > start {
-					if _, err := bw.Write(raw[start:end]); err != nil {
-						return err
+					if transcode {
+						decoded := decodeSliceForEncoding(raw[start:end], srcEnc)
+						encBytes, err := encodeLineNoBOM(decoded, dstEnc)
+						if err != nil {
+							return err
+						}
+						if _, err := bw.Write(encBytes); err != nil {
+							return err
+						}
+					} else {
+						if _, err := bw.Write(raw[start:end]); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -1130,41 +1472,209 @@ func (d *LargeDoc) Save(targetPath string) error {
 	closeErr := tmp.Close()
 	if writeErr != nil || closeErr != nil {
 		_ = os.Remove(tmpPath)
-		d.mu.Unlock()
 		if writeErr != nil {
-			return writeErr
+			return "", largeSaveSnapshot{}, writeErr
 		}
-		return closeErr
+		return "", largeSaveSnapshot{}, closeErr
 	}
 
-	// Unmap current view BEFORE replacing targetPath so Windows allows atomic replace.
-	oldMF := d.mf
-	d.mf = nil
-	if oldMF != nil {
-		_ = oldMF.Close()
+	return tmpPath, largeSaveSnapshot{
+		sourcePath: sourcePath,
+		targetEnc:  dstEnc,
+		targetEOL:  dstEOL,
+		edits:      edits,
+	}, nil
+}
+
+// Save streams the file (applying sparse line edits and encoding/EOL transcoding) to a temp file
+// without holding the write lock across disk I/O, cleanly releases active mmaps before atomic replace,
+// and remaps with updated sourceEncoding and bomLen.
+func (d *LargeDoc) Save(targetPath string) error {
+	d.saveMu.Lock()
+	defer d.saveMu.Unlock()
+
+	if strings.TrimSpace(targetPath) == "" {
+		targetPath = d.Path()
+	}
+	dir := filepath.Dir(targetPath)
+	tmpPath, snap, err := d.streamToTempFile(dir)
+	if err != nil {
+		return err
+	}
+
+	// Preserve original file permissions when overwriting on Unix.
+	if info, statErr := os.Stat(targetPath); statErr == nil && !info.IsDir() {
+		_ = os.Chmod(tmpPath, info.Mode().Perm())
+	} else {
+		_ = os.Chmod(tmpPath, 0o644)
+	}
+
+	// Briefly acquire write lock to detach current mmap and cancel background workers/searches,
+	// then wait for all active mmap readers to release BEFORE calling replaceFile (required on Windows).
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		_ = os.Remove(tmpPath)
+		return errors.New("大文件句柄已关闭")
+	}
+	d.stopBackgroundIndexLocked()
+	if d.closed {
+		d.mu.Unlock()
+		_ = os.Remove(tmpPath)
+		return errors.New("大文件句柄已关闭")
+	}
+	oldH := d.mh
+	d.mh = nil
+	origPath := d.path
+	d.mu.Unlock()
+
+	d.cancelActiveSearches()
+	if oldH != nil {
+		_ = oldH.Release()
+		oldH.WaitClosed()
 	}
 
 	if err := replaceFile(tmpPath, targetPath); err != nil {
 		_ = os.Remove(tmpPath)
-		// Best-effort remap original file so user doesn't lose access
-		if remapped, rerr := openMappedFile(d.path); rerr == nil {
-			d.mf = remapped
+		// Best-effort remap original file so user never loses access or edits.
+		if remapped, rerr := openMappedFile(origPath); rerr == nil {
+			d.mu.Lock()
+			if !d.closed {
+				d.mh = newMappedHandle(remapped)
+			} else {
+				_ = remapped.Close()
+			}
+			d.mu.Unlock()
 		}
-		d.mu.Unlock()
 		return fmt.Errorf("替换文件失败: %w", err)
 	}
 
 	newMF, err := openMappedFile(targetPath)
 	if err != nil {
-		d.mu.Unlock()
 		return err
 	}
+	newH := newMappedHandle(newMF)
+	newRaw := newMF.Bytes()
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		_ = newH.Release()
+		return errors.New("大文件句柄已关闭")
+	}
 	d.path = targetPath
-	d.mf = newMF
-	d.size = int64(len(newMF.Bytes()))
-	_, _, d.bomLen = sniffEncodingAndEOL(newMF.Bytes())
-	clear(d.edits)
+	d.mh = newH
+	d.size = int64(len(newRaw))
+	d.sourceEncoding = snap.targetEnc
+	d.sourceEOL = snap.targetEOL
+	d.utf16 = snap.targetEnc == EncodingUTF16LE || snap.targetEnc == EncodingUTF16BE
+	d.utf16BE = snap.targetEnc == EncodingUTF16BE
+	d.bomLen = bomLenFor(newRaw, snap.targetEnc)
+	// Remove only the edits that were flushed in this snapshot (preserves any concurrent edits).
+	for k, savedVal := range snap.edits {
+		if curVal, ok := d.edits[k]; ok && curVal == savedVal {
+			delete(d.edits, k)
+		}
+	}
 	d.startIndexingLocked()
+	d.mu.Unlock()
+	return nil
+}
+
+// SaveCopy streams a copy of the large file (including unsaved edits and pending encoding/EOL conversion)
+// to targetPath without altering this LargeDoc's backing path, mmap handle, or dirty state.
+func (d *LargeDoc) SaveCopy(targetPath string) error {
+	if strings.TrimSpace(targetPath) == "" {
+		return errors.New("保存路径为空")
+	}
+	d.saveMu.Lock()
+	defer d.saveMu.Unlock()
+
+	if samePath(targetPath, d.Path()) {
+		return errors.New("副本路径不能与当前打开的大文件相同")
+	}
+	dir := filepath.Dir(targetPath)
+	tmpPath, _, err := d.streamToTempFile(dir)
+	if err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpPath, 0o644)
+	if err := replaceFile(tmpPath, targetPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("保存副本失败: %w", err)
+	}
+	return nil
+}
+
+// Rename renames the backing file on disk (cleanly releasing the mmap handle first so Windows allows it)
+// and remaps at newPath while preserving all unsaved line edits, target encoding, and EOL settings.
+func (d *LargeDoc) Rename(newPath string) error {
+	if strings.TrimSpace(newPath) == "" {
+		return errors.New("目标路径为空")
+	}
+	d.saveMu.Lock()
+	defer d.saveMu.Unlock()
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return errors.New("大文件句柄已关闭")
+	}
+	oldPath := d.path
+	if samePath(oldPath, newPath) {
+		d.mu.Unlock()
+		return nil
+	}
+	wasDone := d.indexingDone
+	d.stopBackgroundIndexLocked()
+	if d.closed {
+		d.mu.Unlock()
+		return errors.New("大文件句柄已关闭")
+	}
+	oldH := d.mh
+	d.mh = nil
+	d.mu.Unlock()
+
+	d.cancelActiveSearches()
+	if oldH != nil {
+		_ = oldH.Release()
+		oldH.WaitClosed()
+	}
+
+	if err := os.Rename(oldPath, newPath); err != nil {
+		// Restore original mapping cleanly on failure; all edits remain intact.
+		if remapped, rerr := openMappedFile(oldPath); rerr == nil {
+			d.mu.Lock()
+			if !d.closed {
+				d.mh = newMappedHandle(remapped)
+				if !wasDone {
+					d.startIndexingLocked()
+				}
+			} else {
+				_ = remapped.Close()
+			}
+			d.mu.Unlock()
+		}
+		return err
+	}
+
+	newMF, err := openMappedFile(newPath)
+	if err != nil {
+		return err
+	}
+	newH := newMappedHandle(newMF)
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		_ = newH.Release()
+		return errors.New("大文件句柄已关闭")
+	}
+	d.path = newPath
+	d.mh = newH
+	if !wasDone {
+		d.startIndexingLocked()
+	}
 	d.mu.Unlock()
 	return nil
 }
@@ -1177,7 +1687,7 @@ func encodeLineNoBOM(line string, enc Encoding) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	switch enc {
+	switch NormalizeEncoding(enc) {
 	case EncodingUTF8BOM:
 		return bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}), nil
 	case EncodingUTF16LE:
@@ -1189,13 +1699,36 @@ func encodeLineNoBOM(line string, enc Encoding) ([]byte, error) {
 	}
 }
 
-func replaceFile(src, dst string) error {
-	if err := os.Rename(src, dst); err == nil {
-		return nil
-	}
-	// On Windows, os.Rename fails if dst exists; remove dst after temp file is flushed.
-	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+// writeFileAtomic writes data to a temp file in targetPath's directory and atomically replaces targetPath,
+// ensuring an I/O or permission error never deletes or truncates the existing file.
+func writeFileAtomic(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.Rename(src, dst)
+	perm := fs.FileMode(0o644)
+	if info, err := os.Stat(targetPath); err == nil && !info.IsDir() {
+		perm = info.Mode().Perm()
+	}
+
+	tmp, err := os.CreateTemp(dir, ".fancun-notepad-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	_ = os.Chmod(tmpPath, perm)
+	if err := replaceFile(tmpPath, targetPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }

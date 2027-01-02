@@ -17,10 +17,11 @@ import (
 // Uses ole32.dll + windowscodecs.dll directly via syscall with zero CGo overhead.
 
 var (
-	ole32DLL           = syscall.NewLazyDLL("ole32.dll")
-	procCoInitializeEx = ole32DLL.NewProc("CoInitializeEx")
-	procCoUninitialize = ole32DLL.NewProc("CoUninitialize")
-	procCoCreateInst   = ole32DLL.NewProc("CoCreateInstance")
+	ole32DLL             = syscall.NewLazyDLL("ole32.dll")
+	procCoInitializeEx   = ole32DLL.NewProc("CoInitializeEx")
+	procCoUninitialize   = ole32DLL.NewProc("CoUninitialize")
+	procCoCreateInst     = ole32DLL.NewProc("CoCreateInstance")
+	procPropVariantClear = ole32DLL.NewProc("PropVariantClear")
 )
 
 type comGUID struct {
@@ -51,7 +52,104 @@ const (
 	wicDecodeMetadataOnLoad = 0x00000001
 	wicBitmapDitherNone     = 0
 	wicBitmapPaletteCustom  = 0
+
+	// WICBitmapTransformOptions
+	wicTransformRotate0        = 0x00
+	wicTransformRotate90       = 0x01
+	wicTransformRotate180      = 0x02
+	wicTransformRotate270      = 0x03
+	wicTransformFlipHorizontal = 0x08
+	wicTransformFlipVertical   = 0x10
+
+	vtUI2 = 18 // VT_UI2 (uint16)
+	vtUI4 = 19 // VT_UI4 (uint32)
+	vtI2  = 2  // VT_I2
+	vtI4  = 3  // VT_I4
 )
+
+// propVariant matches the 24-byte Win64 (16-byte Win32) PROPVARIANT layout.
+type propVariant struct {
+	vt        uint16
+	reserved1 uint16
+	reserved2 uint16
+	reserved3 uint16
+	val       uint64
+	extra     uint64
+}
+
+func wicOrientationTransform(orient uint16) uintptr {
+	switch orient {
+	case 2:
+		return wicTransformFlipHorizontal
+	case 3:
+		return wicTransformRotate180
+	case 4:
+		return wicTransformFlipVertical
+	case 5:
+		return wicTransformRotate90 | wicTransformFlipHorizontal
+	case 6:
+		return wicTransformRotate90
+	case 7:
+		return wicTransformRotate270 | wicTransformFlipHorizontal
+	case 8:
+		return wicTransformRotate270
+	default:
+		return wicTransformRotate0
+	}
+}
+
+func readWICExifOrientation(frame *comObject) uint16 {
+	if frame == nil || frame.vtbl == nil {
+		return 1
+	}
+	// IWICBitmapFrameDecode::GetMetadataQueryReader is vtable index 8
+	var reader *comObject
+	hr, _, _ := syscall.SyscallN(
+		frame.vtbl[8],
+		uintptr(unsafe.Pointer(frame)),
+		uintptr(unsafe.Pointer(&reader)),
+	)
+	if int32(hr) < 0 || reader == nil {
+		return 1
+	}
+	defer comRelease(reader)
+
+	// Query paths covering HEIC/AVIF/TIFF/JPEG EXIF orientation metadata.
+	queries := []string{
+		"System.Photo.Orientation",
+		"/ifd/{ushort=274}",
+		"/app1/ifd/{ushort=274}",
+	}
+	for _, q := range queries {
+		wstr, err := syscall.UTF16PtrFromString(q)
+		if err != nil {
+			continue
+		}
+		var pv propVariant
+		// IWICMetadataQueryReader::GetMetadataByName is vtable index 5
+		hr, _, _ = syscall.SyscallN(
+			reader.vtbl[5],
+			uintptr(unsafe.Pointer(reader)),
+			uintptr(unsafe.Pointer(wstr)),
+			uintptr(unsafe.Pointer(&pv)),
+		)
+		if int32(hr) < 0 {
+			continue
+		}
+		var orient uint16
+		switch pv.vt {
+		case vtUI2, vtI2:
+			orient = uint16(pv.val & 0xFFFF)
+		case vtUI4, vtI4:
+			orient = uint16(pv.val & 0xFFFF)
+		}
+		_, _, _ = procPropVariantClear.Call(uintptr(unsafe.Pointer(&pv)))
+		if orient >= 1 && orient <= 8 {
+			return orient
+		}
+	}
+	return 1
+}
 
 type comObject struct {
 	vtbl *[64]uintptr
@@ -70,6 +168,11 @@ func decodeWithWIC(data []byte, pathHint string) (*image.RGBA, string, error) {
 		return nil, "", ErrEmptyData
 	}
 	defer runtime.KeepAlive(data)
+
+	// Lock this goroutine to its OS thread so CoInitializeEx, all COM calls,
+	// Release defers, and CoUninitialize execute on the same thread (LIFO defer order).
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	// Initialize COM on this goroutine's thread if not already initialized.
 	hr, _, _ := procCoInitializeEx.Call(0, coinitMultiThreaded)
@@ -148,6 +251,31 @@ func decodeWithWIC(data []byte, pathHint string) (*image.RGBA, string, error) {
 	}
 	defer comRelease(frame)
 
+	// Apply EXIF orientation for HEIC/AVIF/TIFF/JPEG via IWICBitmapFlipRotator when needed.
+	source := frame
+	if transform := wicOrientationTransform(readWICExifOrientation(frame)); transform != wicTransformRotate0 {
+		// IWICImagingFactory::CreateBitmapFlipRotator is vtable index 13
+		var rotator *comObject
+		hr, _, _ = syscall.SyscallN(
+			factory.vtbl[13],
+			uintptr(unsafe.Pointer(factory)),
+			uintptr(unsafe.Pointer(&rotator)),
+		)
+		if int32(hr) >= 0 && rotator != nil {
+			defer comRelease(rotator)
+			// IWICBitmapFlipRotator::Initialize is vtable index 8
+			hr, _, _ = syscall.SyscallN(
+				rotator.vtbl[8],
+				uintptr(unsafe.Pointer(rotator)),
+				uintptr(unsafe.Pointer(frame)),
+				transform,
+			)
+			if int32(hr) >= 0 {
+				source = rotator
+			}
+		}
+	}
+
 	// IWICImagingFactory::CreateFormatConverter is vtable index 10
 	var converter *comObject
 	hr, _, _ = syscall.SyscallN(
@@ -166,7 +294,7 @@ func decodeWithWIC(data []byte, pathHint string) (*image.RGBA, string, error) {
 	hr, _, _ = syscall.SyscallN(
 		converter.vtbl[8],
 		uintptr(unsafe.Pointer(converter)),
-		uintptr(unsafe.Pointer(frame)),
+		uintptr(unsafe.Pointer(source)),
 		uintptr(unsafe.Pointer(&guidWICPixelFormat32bppRGBA)),
 		wicBitmapDitherNone,
 		0, // pIPalette
@@ -178,7 +306,7 @@ func decodeWithWIC(data []byte, pathHint string) (*image.RGBA, string, error) {
 		hr, _, _ = syscall.SyscallN(
 			converter.vtbl[8],
 			uintptr(unsafe.Pointer(converter)),
-			uintptr(unsafe.Pointer(frame)),
+			uintptr(unsafe.Pointer(source)),
 			uintptr(unsafe.Pointer(&guidWICPixelFormat32bppBGRA)),
 			wicBitmapDitherNone,
 			0,

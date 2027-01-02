@@ -19,10 +19,13 @@ import (
 )
 
 const (
-	networkCollectorPipe        = `\\.\pipe\FancunNetworkCollector.v1`
-	networkCollectorSDDL        = `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)`
-	collectorMissingBackoff     = 5 * time.Second
-	collectorMaxResponseBytes   = 4 * 1024 * 1024
+	networkCollectorPipe          = `\\.\pipe\FancunNetworkCollector.v1`
+	networkCollectorSDDL          = `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)`
+	collectorSessionName          = "FancunNetworkMonitor"
+	collectorMissingBackoff       = 5 * time.Second
+	collectorMaxResponseBytes     = 4 * 1024 * 1024
+	collectorMinFlushInterval     = 500 * time.Millisecond
+	collectorMaxConcurrentClients = 16
 )
 
 type collectorRequest struct {
@@ -36,11 +39,15 @@ type etwPropCache struct {
 }
 
 type kernelNetworkCollector struct {
-	accumulator *trafficAccumulator
-	session     *etw.RealTimeSession
-	consumer    *etw.Consumer
-	propMu      sync.RWMutex
-	propNames   map[uint16]etwPropCache
+	accumulator   *trafficAccumulator
+	session       *etw.RealTimeSession
+	consumer      *etw.Consumer
+	propMu        sync.RWMutex
+	propNames     map[uint16]etwPropCache
+	flushMu       sync.Mutex
+	lastFlushAt   time.Time
+	flushInterval time.Duration
+	flushFn       func() error
 }
 
 var (
@@ -72,6 +79,7 @@ func RunCollector(ctx context.Context) error {
 		_ = listener.Close()
 	}()
 
+	clientSem := make(chan struct{}, collectorMaxConcurrentClients)
 	for {
 		connection, acceptErr := listener.Accept()
 		if acceptErr != nil {
@@ -80,26 +88,51 @@ func RunCollector(ctx context.Context) error {
 			}
 			return acceptErr
 		}
-		go collector.handle(connection)
+		select {
+		case clientSem <- struct{}{}:
+			go func(conn net.Conn) {
+				defer func() { <-clientSem }()
+				collector.handle(conn)
+			}(connection)
+		default:
+			_ = connection.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			writeCollectorFrame(connection, privilegedTrafficSnapshot{LastError: "进程网络采集连接数已达上限"})
+			_ = connection.Close()
+		}
 	}
 }
 
 func startKernelNetworkCollector(ctx context.Context) (*kernelNetworkCollector, error) {
 	collector := &kernelNetworkCollector{
-		accumulator: newTrafficAccumulator(),
-		propNames:   make(map[uint16]etwPropCache, 16),
+		accumulator:   newTrafficAccumulator(),
+		propNames:     make(map[uint16]etwPropCache, 16),
+		flushInterval: collectorMinFlushInterval,
 	}
-	collector.session = etw.NewRealTimeSession("FancunNetworkMonitor")
 	provider := etw.Provider{
 		GUID:            *etw.MustParseGUID("{7DD42A49-5329-4832-8DFD-43D979153A88}"),
 		Name:            "Microsoft-Windows-Kernel-Network",
 		EnableLevel:     4,
 		MatchAnyKeyword: 0x30,
 	}
-	if err := collector.session.EnableProvider(provider); err != nil {
+
+	// Reclaim any stale orphaned ETW session left behind by a previously crashed process.
+	_ = etw.StopSession(collectorSessionName)
+
+	var enableErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		collector.session = etw.NewRealTimeSession(collectorSessionName)
+		enableErr = collector.session.EnableProvider(provider)
+		if enableErr == nil {
+			break
+		}
 		_ = collector.session.Stop()
-		return nil, fmt.Errorf("启动 Windows 进程网络跟踪: %w", err)
+		_ = etw.StopSession(collectorSessionName)
 	}
+	if enableErr != nil {
+		return nil, fmt.Errorf("启动 Windows 进程网络跟踪: %w", enableErr)
+	}
+	collector.flushFn = collector.session.Flush
+
 	collector.consumer = etw.NewConsumer(ctx).FromSessions(collector.session)
 	collector.consumer.EventCallback = func(event *etw.EventRecordHelper) error {
 		collector.consume(event)
@@ -110,6 +143,30 @@ func startKernelNetworkCollector(ctx context.Context) (*kernelNetworkCollector, 
 		return nil, fmt.Errorf("读取 Windows 进程网络事件: %w", err)
 	}
 	return collector, nil
+}
+
+func (c *kernelNetworkCollector) maybeFlush(now time.Time) error {
+	fn := c.flushFn
+	if fn == nil && c.session != nil {
+		fn = c.session.Flush
+	}
+	if fn == nil {
+		return nil
+	}
+	interval := c.flushInterval
+	if interval <= 0 {
+		interval = collectorMinFlushInterval
+	}
+	c.flushMu.Lock()
+	defer c.flushMu.Unlock()
+	if !c.lastFlushAt.IsZero() && now.Sub(c.lastFlushAt) < interval {
+		return nil
+	}
+	if err := fn(); err != nil {
+		return err
+	}
+	c.lastFlushAt = now
+	return nil
 }
 
 func (c *kernelNetworkCollector) consume(event *etw.EventRecordHelper) {
@@ -204,7 +261,7 @@ func (c *kernelNetworkCollector) handle(connection net.Conn) {
 			writeCollectorFrame(connection, privilegedTrafficSnapshot{LastError: "不支持的进程网络请求"})
 			return
 		}
-		if flushErr := c.session.Flush(); flushErr != nil {
+		if flushErr := c.maybeFlush(time.Now()); flushErr != nil {
 			writeCollectorFrame(connection, privilegedTrafficSnapshot{LastError: flushErr.Error()})
 			return
 		}

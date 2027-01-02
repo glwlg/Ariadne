@@ -118,6 +118,7 @@ type localModelCacheEntry struct {
 
 type localModelManager struct {
 	mu       sync.Mutex
+	beMu     sync.RWMutex // protects ORT backend across concurrent Detect/Run vs Unload/Close
 	modelDir string
 	onChange func()
 
@@ -283,6 +284,7 @@ func (m *localModelManager) setError(msg string) {
 
 // Unload releases the loaded ONNX session and tokenizer immediately so idle RAM drops to zero.
 func (m *localModelManager) Unload() {
+	m.beMu.Lock()
 	m.mu.Lock()
 	be := m.backend
 	m.backend = nil
@@ -293,6 +295,7 @@ func (m *localModelManager) Unload() {
 	if be != nil {
 		_ = be.Close()
 	}
+	m.beMu.Unlock()
 	m.notify()
 }
 
@@ -324,13 +327,22 @@ func (m *localModelManager) Detect(input string, threshold float64, maxWindows i
 	}
 	m.mu.Unlock()
 
-	tok, lbl, be, err := m.ensureLoaded()
-	if err != nil {
+	if _, _, _, err := m.ensureLoaded(); err != nil {
 		return nil, err
+	}
+
+	m.beMu.RLock()
+	m.mu.Lock()
+	tok, lbl, be := m.tok, m.labels, m.backend
+	m.mu.Unlock()
+	if tok == nil || lbl == nil || be == nil {
+		m.beMu.RUnlock()
+		return nil, errors.New("本地脱敏模型已卸载")
 	}
 
 	encoded := tok.encode(input)
 	if len(encoded) == 0 {
+		m.beMu.RUnlock()
 		return nil, nil
 	}
 	windows := tok.buildWindows(encoded, 512, 128, maxWindows)
@@ -338,11 +350,13 @@ func (m *localModelManager) Detect(input string, threshold float64, maxWindows i
 	for _, w := range windows {
 		logits, numLabels, err := be.Run(w.inputIDs, w.attentionMask, w.tokenTypeIDs)
 		if err != nil {
+			m.beMu.RUnlock()
 			return nil, err
 		}
 		spans := decodeWindowBIO(input, w, logits, numLabels, lbl, threshold)
 		allSpans = append(allSpans, spans...)
 	}
+	m.beMu.RUnlock()
 	merged := mergeOverlappingModelSpans(allSpans)
 
 	m.mu.Lock()

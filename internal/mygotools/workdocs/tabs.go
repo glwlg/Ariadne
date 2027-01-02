@@ -5,10 +5,11 @@ import (
 	"strings"
 
 	"fancun/internal/mygoui"
+	"fancun/internal/mygoui/lucide"
 	wd "fancun/internal/workdocs"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
 )
 
 const maxOpenDocTabs = 48
@@ -19,25 +20,25 @@ func (c *controller) openDocInTab(docID string) {
 	if docID == "" {
 		return
 	}
-	c.closedAllTabs = false
-	c.selectedDocID = docID
-	c.inspectedToken = ""
-	c.overflowOpen = false
-	c.entitiesPopoverOpen = false
-	c.tabMenuOpen = false
-	c.forceTextPreviewDocID = ""
+	c.closedAllTabs.Set(false)
+	c.selectedDocID.Set(docID)
+	c.inspectedToken.Set("")
+	c.overflowOpen.Set(false)
+	c.entitiesPopoverOpen.Set(false)
+	c.tabMenuOpen.Set(false)
+	c.forceTextPreviewDocID.Set("")
 
+	tabs := c.openTabs.Peek()
 	if c.findTabIndex(docID) < 0 {
-		c.openTabs = append(c.openTabs, docID)
-		c.enforceTabLimitLocked(docID)
-		c.tabRev++
+		next := append(append([]string(nil), tabs...), docID)
+		next = c.enforceTabLimit(next, docID)
+		c.openTabs.Set(next)
 	}
 	c.persistUIState()
-	c.invalidate()
 }
 
 func (c *controller) findTabIndex(docID string) int {
-	for i, id := range c.openTabs {
+	for i, id := range c.openTabs.Peek() {
 		if id == docID {
 			return i
 		}
@@ -45,11 +46,11 @@ func (c *controller) findTabIndex(docID string) int {
 	return -1
 }
 
-func (c *controller) enforceTabLimitLocked(keepID string) {
-	for len(c.openTabs) > maxOpenDocTabs {
+func (c *controller) enforceTabLimit(tabs []string, keepID string) []string {
+	for len(tabs) > maxOpenDocTabs {
 		dropIdx := -1
-		for i, id := range c.openTabs {
-			if id != keepID && !c.pinnedTabs[id] {
+		for i, id := range tabs {
+			if id != keepID && !c.pinnedTabs.PeekHas(id) {
 				dropIdx = i
 				break
 			}
@@ -57,23 +58,24 @@ func (c *controller) enforceTabLimitLocked(keepID string) {
 		if dropIdx < 0 {
 			break
 		}
-		c.openTabs = append(c.openTabs[:dropIdx], c.openTabs[dropIdx+1:]...)
+		tabs = append(tabs[:dropIdx], tabs[dropIdx+1:]...)
 	}
+	return tabs
 }
 
 func (c *controller) replaceTabID(oldID, newID string) {
 	if oldID == "" || newID == "" || oldID == newID {
 		return
 	}
-	wasPinned := c.pinnedTabs[oldID]
-	if wasPinned {
-		delete(c.pinnedTabs, oldID)
-		c.pinnedTabs[newID] = true
+	if c.pinnedTabs.PeekHas(oldID) {
+		c.pinnedTabs.Delete(oldID)
+		c.pinnedTabs.Add(newID)
 	}
+	tabs := append([]string(nil), c.openTabs.Peek()...)
 	replaced := false
-	for i, id := range c.openTabs {
+	for i, id := range tabs {
 		if id == oldID {
-			c.openTabs[i] = newID
+			tabs[i] = newID
 			replaced = true
 			break
 		}
@@ -82,12 +84,11 @@ func (c *controller) replaceTabID(oldID, newID string) {
 		c.openDocInTab(newID)
 		return
 	}
-	if c.selectedDocID == oldID {
-		c.selectedDocID = newID
+	c.openTabs.Set(tabs)
+	if c.selectedDocID.Peek() == oldID {
+		c.selectedDocID.Set(newID)
 	}
-	c.tabRev++
 	c.persistUIState()
-	c.invalidate()
 }
 
 func (c *controller) switchWorkspaceTabs(prevWS, nextWS string) {
@@ -107,29 +108,27 @@ func (c *controller) switchWorkspaceTabs(prevWS, nextWS string) {
 		c.activeDocByWS = make(map[string]string)
 	}
 	if prevWS != "" {
-		c.tabsByWorkspace[prevWS] = append([]string(nil), c.openTabs...)
-		expCopy := make(map[string]bool, len(c.expandedDirs))
-		for k, v := range c.expandedDirs {
-			if v {
+		c.tabsByWorkspace[prevWS] = append([]string(nil), c.openTabs.Peek()...)
+		expKeys := c.expandedDirs.PeekKeys()
+		expCopy := make(map[string]bool, len(expKeys))
+		for _, k := range expKeys {
+			if k != "" {
 				expCopy[k] = true
 			}
 		}
 		c.expandedDirsByWS[prevWS] = expCopy
-		c.activeDirByWS[prevWS] = c.activeDirRel
-		c.activeDocByWS[prevWS] = c.selectedDocID
+		c.activeDirByWS[prevWS] = c.activeDirRel.Peek()
+		c.activeDocByWS[prevWS] = c.selectedDocID.Peek()
 	}
 	if nextWS != "" {
 		c.loadWorkspaceUIState(nextWS)
 	} else {
-		c.openTabs = nil
-		c.expandedDirs = make(map[string]bool)
-		c.activeDirRel = ""
-		c.selectedDocID = ""
-		c.expandRev++
-		c.tabRev++
+		c.openTabs.Set(nil)
+		c.expandedDirs.Clear()
+		c.activeDirRel.Set("")
+		c.selectedDocID.Set("")
 	}
-	c.tabScroll = ui.ScrollState{}
-	c.tabMenuOpen = false
+	c.tabMenuOpen.Set(false)
 }
 
 func (c *controller) closeTab(docID string) {
@@ -137,37 +136,35 @@ func (c *controller) closeTab(docID string) {
 	if idx < 0 {
 		return
 	}
-	if c.pinnedTabs[docID] {
+	if c.pinnedTabs.PeekHas(docID) {
 		c.showToast("该标签已固定，右键取消固定后即可关闭")
 		return
 	}
-	c.openTabs = append(c.openTabs[:idx], c.openTabs[idx+1:]...)
-	c.tabRev++
-	c.tabMenuOpen = false
-
-	if c.selectedDocID == docID {
-		if len(c.openTabs) == 0 {
-			c.selectedDocID = ""
-			c.closedAllTabs = true
+	tabs := append([]string(nil), c.openTabs.Peek()...)
+	tabs = append(tabs[:idx], tabs[idx+1:]...)
+	c.tabMenuOpen.Set(false)
+	if c.selectedDocID.Peek() == docID {
+		if len(tabs) == 0 {
+			c.closedAllTabs.Set(true)
+			c.selectedDocID.Set("")
 		} else {
 			nextIdx := idx
-			if nextIdx >= len(c.openTabs) {
-				nextIdx = len(c.openTabs) - 1
+			if nextIdx >= len(tabs) {
+				nextIdx = len(tabs) - 1
 			}
-			c.selectedDocID = c.openTabs[nextIdx]
-			c.inspectedToken = ""
-			c.forceTextPreviewDocID = ""
+			c.selectedDocID.Set(tabs[nextIdx])
+			c.inspectedToken.Set("")
+			c.forceTextPreviewDocID.Set("")
 		}
 	}
+	c.openTabs.Set(tabs)
 	c.persistUIState()
-	c.invalidate()
 }
 
 func (c *controller) closeActiveTab() {
-	if c.selectedDocID == "" {
-		return
+	if id := c.selectedDocID.Peek(); id != "" {
+		c.closeTab(id)
 	}
-	c.closeTab(c.selectedDocID)
 }
 
 func (c *controller) closeOtherTabs(keepID string) {
@@ -176,107 +173,97 @@ func (c *controller) closeOtherTabs(keepID string) {
 	}
 	var kept []string
 	closed := 0
-	for _, id := range c.openTabs {
-		if id == keepID || c.pinnedTabs[id] {
+	for _, id := range c.openTabs.Peek() {
+		if id == keepID || c.pinnedTabs.PeekHas(id) {
 			kept = append(kept, id)
 		} else {
 			closed++
 		}
 	}
-	c.openTabs = kept
-	c.selectedDocID = keepID
-	c.closedAllTabs = len(kept) == 0
-	c.tabMenuOpen = false
-	c.tabRev++
+	c.openTabs.Set(kept)
+	c.selectedDocID.Set(keepID)
+	c.closedAllTabs.Set(len(kept) == 0)
+	c.tabMenuOpen.Set(false)
 	c.persistUIState()
 	if closed > 0 {
 		c.showToast(fmt.Sprintf("已关闭其他 %d 个标签", closed))
-	} else {
-		c.invalidate()
 	}
 }
 
 func (c *controller) closeTabsToRight(anchorID string) {
+	tabs := c.openTabs.Peek()
 	idx := c.findTabIndex(anchorID)
 	if idx < 0 {
 		return
 	}
-	kept := append([]string(nil), c.openTabs[:idx+1]...)
+	kept := append([]string(nil), tabs[:idx+1]...)
 	closed := 0
-	for _, id := range c.openTabs[idx+1:] {
-		if c.pinnedTabs[id] {
+	for _, id := range tabs[idx+1:] {
+		if c.pinnedTabs.PeekHas(id) {
 			kept = append(kept, id)
 		} else {
 			closed++
 		}
 	}
-	c.openTabs = kept
-	if c.findTabIndex(c.selectedDocID) < 0 {
-		c.selectedDocID = anchorID
+	c.openTabs.Set(kept)
+	if c.findTabIndex(c.selectedDocID.Peek()) < 0 {
+		c.selectedDocID.Set(anchorID)
 	}
-	c.tabMenuOpen = false
-	c.tabRev++
+	c.tabMenuOpen.Set(false)
 	c.persistUIState()
 	if closed > 0 {
 		c.showToast(fmt.Sprintf("已关闭右侧 %d 个标签", closed))
-	} else {
-		c.invalidate()
 	}
 }
 
 func (c *controller) closeTabsToLeft(anchorID string) {
+	tabs := c.openTabs.Peek()
 	idx := c.findTabIndex(anchorID)
 	if idx < 0 {
 		return
 	}
 	var kept []string
 	closed := 0
-	for _, id := range c.openTabs[:idx] {
-		if c.pinnedTabs[id] {
+	for _, id := range tabs[:idx] {
+		if c.pinnedTabs.PeekHas(id) {
 			kept = append(kept, id)
 		} else {
 			closed++
 		}
 	}
-	kept = append(kept, c.openTabs[idx:]...)
-	c.openTabs = kept
-	if c.findTabIndex(c.selectedDocID) < 0 {
-		c.selectedDocID = anchorID
+	kept = append(kept, tabs[idx:]...)
+	c.openTabs.Set(kept)
+	if c.findTabIndex(c.selectedDocID.Peek()) < 0 {
+		c.selectedDocID.Set(anchorID)
 	}
-	c.tabMenuOpen = false
-	c.tabRev++
+	c.tabMenuOpen.Set(false)
 	c.persistUIState()
 	if closed > 0 {
 		c.showToast(fmt.Sprintf("已关闭左侧 %d 个标签", closed))
-	} else {
-		c.invalidate()
 	}
 }
 
 func (c *controller) closeAllTabs() {
 	var kept []string
 	closed := 0
-	for _, id := range c.openTabs {
-		if c.pinnedTabs[id] {
+	for _, id := range c.openTabs.Peek() {
+		if c.pinnedTabs.PeekHas(id) {
 			kept = append(kept, id)
 		} else {
 			closed++
 		}
 	}
-	c.openTabs = kept
-	c.tabMenuOpen = false
-	c.tabRev++
+	c.tabMenuOpen.Set(false)
 	if len(kept) == 0 {
-		c.selectedDocID = ""
-		c.closedAllTabs = true
-	} else if c.findTabIndex(c.selectedDocID) < 0 {
-		c.selectedDocID = kept[0]
+		c.closedAllTabs.Set(true)
+		c.selectedDocID.Set("")
+	} else if c.findTabIndex(c.selectedDocID.Peek()) < 0 {
+		c.selectedDocID.Set(kept[0])
 	}
+	c.openTabs.Set(kept)
 	c.persistUIState()
 	if closed > 0 {
 		c.showToast(fmt.Sprintf("已关闭 %d 个标签", closed))
-	} else {
-		c.invalidate()
 	}
 }
 
@@ -284,48 +271,40 @@ func (c *controller) togglePinTab(docID string) {
 	if docID == "" {
 		return
 	}
-	if c.pinnedTabs == nil {
-		c.pinnedTabs = make(map[string]bool)
-	}
-	if c.pinnedTabs[docID] {
-		delete(c.pinnedTabs, docID)
-	} else {
-		c.pinnedTabs[docID] = true
-	}
+	c.pinnedTabs.Toggle(docID)
 	// Keep pinned tabs neatly grouped on the left, preserving relative order.
 	var pinned, unpinned []string
-	for _, id := range c.openTabs {
-		if c.pinnedTabs[id] {
+	for _, id := range c.openTabs.Peek() {
+		if c.pinnedTabs.PeekHas(id) {
 			pinned = append(pinned, id)
 		} else {
 			unpinned = append(unpinned, id)
 		}
 	}
-	c.openTabs = append(pinned, unpinned...)
-	c.tabRev++
+	c.openTabs.Set(append(pinned, unpinned...))
 	c.persistUIState()
-	c.invalidate()
 }
 
 func (c *controller) cycleOpenTab(delta int) {
-	if len(c.openTabs) < 2 {
+	tabs := c.openTabs.Peek()
+	if len(tabs) < 2 {
 		return
 	}
-	idx := c.findTabIndex(c.selectedDocID)
+	idx := c.findTabIndex(c.selectedDocID.Peek())
 	if idx < 0 {
 		idx = 0
 	}
-	next := (idx + delta) % len(c.openTabs)
+	next := (idx + delta) % len(tabs)
 	if next < 0 {
-		next += len(c.openTabs)
+		next += len(tabs)
 	}
-	c.openDocInTab(c.openTabs[next])
+	c.openDocInTab(tabs[next])
 }
 
 func (c *controller) countClosableOther(keepID string) int {
 	n := 0
-	for _, id := range c.openTabs {
-		if id != keepID && !c.pinnedTabs[id] {
+	for _, id := range c.openTabs.Peek() {
+		if id != keepID && !c.pinnedTabs.PeekHas(id) {
 			n++
 		}
 	}
@@ -333,13 +312,14 @@ func (c *controller) countClosableOther(keepID string) int {
 }
 
 func (c *controller) countClosableRight(anchorID string) int {
+	tabs := c.openTabs.Peek()
 	idx := c.findTabIndex(anchorID)
 	if idx < 0 {
 		return 0
 	}
 	n := 0
-	for _, id := range c.openTabs[idx+1:] {
-		if !c.pinnedTabs[id] {
+	for _, id := range tabs[idx+1:] {
+		if !c.pinnedTabs.PeekHas(id) {
 			n++
 		}
 	}
@@ -347,13 +327,14 @@ func (c *controller) countClosableRight(anchorID string) int {
 }
 
 func (c *controller) countClosableLeft(anchorID string) int {
+	tabs := c.openTabs.Peek()
 	idx := c.findTabIndex(anchorID)
 	if idx <= 0 {
 		return 0
 	}
 	n := 0
-	for _, id := range c.openTabs[:idx] {
-		if !c.pinnedTabs[id] {
+	for _, id := range tabs[:idx] {
+		if !c.pinnedTabs.PeekHas(id) {
 			n++
 		}
 	}
@@ -362,359 +343,368 @@ func (c *controller) countClosableLeft(anchorID string) int {
 
 func (c *controller) countClosableAll() int {
 	n := 0
-	for _, id := range c.openTabs {
-		if !c.pinnedTabs[id] {
+	for _, id := range c.openTabs.Peek() {
+		if !c.pinnedTabs.PeekHas(id) {
 			n++
 		}
 	}
 	return n
 }
 
-// ensureSyncedTabs prunes deleted/excluded docs from openTabs, ensures the active
-// selectedDocID is present as a tab, and caches tab document metadata for O(1) rendering.
-func (c *controller) ensureSyncedTabs(rev uint64) []wd.Document {
-	if c.deps.Service == nil {
-		return nil
-	}
-	if !c.closedAllTabs && c.selectedDocID != "" && c.findTabIndex(c.selectedDocID) < 0 {
-		c.openTabs = append(c.openTabs, c.selectedDocID)
-		c.enforceTabLimitLocked(c.selectedDocID)
-		c.tabRev++
-	}
-	if c.tabDocsCacheRev == rev && c.tabDocsCacheTabRev == c.tabRev && c.tabDocsCacheWS == c.activeWorkspaceID {
-		return c.cachedTabDocs
-	}
-
-	var validIDs []string
-	var docs []wd.Document
-	seen := make(map[string]bool, len(c.openTabs))
-	for _, id := range c.openTabs {
-		if seen[id] {
-			continue
-		}
-		if d, ok := c.deps.Service.GetDocument(id); ok && d.WorkspaceID == c.activeWorkspaceID {
-			seen[id] = true
-			validIDs = append(validIDs, id)
-			docs = append(docs, d)
-		}
-	}
-	c.openTabs = validIDs
-	c.cachedTabDocs = docs
-	c.tabDocsCacheRev = rev
-	c.tabDocsCacheTabRev = c.tabRev
-	c.tabDocsCacheWS = c.activeWorkspaceID
-	return docs
-}
-
 func (c *controller) attachTabContextMenu(el ui.Element, d wd.Document) {
 	el.ContextMenu(func(m *ui.Menu) {
-		pinned := c.pinnedTabs[d.ID]
-		if m.Item("关闭当前标签 (Ctrl+W)").Disabled(pinned).Chosen() {
+		pinned := c.pinnedTabs.PeekHas(d.ID)
+		m.Item("关闭当前标签 (Ctrl+W)").Disabled(pinned).OnClick(func() {
 			c.closeTab(d.ID)
-		}
-		if m.Item("关闭其他标签").Disabled(c.countClosableOther(d.ID) == 0).Chosen() {
+		})
+		m.Item("关闭其他标签").Disabled(c.countClosableOther(d.ID) == 0).OnClick(func() {
 			c.closeOtherTabs(d.ID)
-		}
-		if m.Item("关闭右侧标签").Disabled(c.countClosableRight(d.ID) == 0).Chosen() {
+		})
+		m.Item("关闭右侧标签").Disabled(c.countClosableRight(d.ID) == 0).OnClick(func() {
 			c.closeTabsToRight(d.ID)
-		}
-		if m.Item("关闭左侧标签").Disabled(c.countClosableLeft(d.ID) == 0).Chosen() {
+		})
+		m.Item("关闭左侧标签").Disabled(c.countClosableLeft(d.ID) == 0).OnClick(func() {
 			c.closeTabsToLeft(d.ID)
-		}
-		if m.Item("关闭全部标签").Disabled(c.countClosableAll() == 0).Chosen() {
+		})
+		m.Item("关闭全部标签").Disabled(c.countClosableAll() == 0).OnClick(func() {
 			c.closeAllTabs()
-		}
+		})
 		m.Separator()
 		pinLabel := "固定标签"
 		if pinned {
 			pinLabel = "取消固定标签"
 		}
-		if m.Item(pinLabel).Chosen() {
+		m.Item(pinLabel).OnClick(func() {
 			c.togglePinTab(d.ID)
-		}
-		if m.Item("复制本地路径").Chosen() {
+		})
+		m.Item("复制本地路径").OnClick(func() {
 			c.copyText(d.FullPath, "已复制文件路径")
-		}
-		if m.Item("在资源管理器中定位").Chosen() {
+		})
+		m.Item("在资源管理器中定位").OnClick(func() {
 			if c.deps.RevealInExplorer != nil {
 				_ = c.deps.RevealInExplorer(d.FullPath)
 			}
-		}
+		})
 	})
 }
 
-// renderDocTabBar renders the browser-style document tab strip at the top of the
-// right preview pane, complete with horizontal wheel scroll, middle-click close,
-// right-click batch close menu, and a persistent right-edge tab manager dropdown.
-func (c *controller) renderDocTabBar(ctx *ui.Context, rev uint64) {
-	tabs := c.ensureSyncedTabs(rev)
-	if len(tabs) == 0 {
-		return
-	}
+// renderDocTabBar renders the browser-style document tab strip using mygo 1.0's
+// native ui.TabsBase with horizontal wheel scroll, middle-click close, drag-reorder,
+// right-click batch close menu, and a persistent right-edge tab manager popover.
+func (c *controller) renderDocTabBar() {
+	syncedTabsMemo := ui.NewMemoFunc(func() []wd.Document {
+		if c.deps.Service == nil {
+			return nil
+		}
+		_ = c.svcRev.Get()
+		wsID := c.activeWorkspaceID.Get()
+		rawIDs := c.openTabs.Get()
+		selID := c.selectedDocID.Get()
+		closedAll := c.closedAllTabs.Get()
 
-	bar := ui.Row(ctx.Key("wd-doc-tabbar")).
-		Height(34).
-		Padding(4, 8, 0, 8).
-		Gap(4).
-		AlignItems(ui.Stretch).
-		Background(pal.chrome).
-		BorderWidth(0, 0, 1, 0).
-		BorderColor(pal.border).
-		Shrink(0)
+		seen := make(map[string]bool, len(rawIDs)+1)
+		docs := make([]wd.Document, 0, len(rawIDs)+1)
+		for _, id := range rawIDs {
+			if seen[id] {
+				continue
+			}
+			if d, ok := c.deps.Service.GetDocument(id); ok && d.WorkspaceID == wsID {
+				seen[id] = true
+				docs = append(docs, d)
+			}
+		}
+		if !closedAll && selID != "" && !seen[selID] {
+			if d, ok := c.deps.Service.GetDocument(selID); ok && d.WorkspaceID == wsID {
+				docs = append(docs, d)
+			}
+		}
+		return docs
+	}, nil)
 
-	// Mouse wheel over tab bar smoothly scrolls horizontally when tabs overflow.
-	bar.HandleInput(func(ev ui.InputEvent) bool {
-		if ev.Kind != ui.InputScroll || ev.Mods&ui.Ctrl != 0 {
-			return false
+	activeTabIdx := ui.NewSignal(0)
+
+	// Keep activeTabIdx in sync with selectedDocID and tab list.
+	ui.Watch(func() int {
+		tabs := syncedTabsMemo.Get()
+		selID := c.selectedDocID.Get()
+		for i, td := range tabs {
+			if td.ID == selID {
+				return i
+			}
 		}
-		delta := ev.DX
-		if delta == 0 {
-			delta = ev.DY
+		return 0
+	}, func(idx, _ int) {
+		if activeTabIdx.Peek() != idx {
+			activeTabIdx.Set(idx)
 		}
-		if delta == 0 || c.tabScroll.MaxX <= 0 {
-			return false
-		}
-		nextX := c.tabScroll.X + delta
-		if nextX < 0 {
-			nextX = 0
-		}
-		if nextX > c.tabScroll.MaxX {
-			nextX = c.tabScroll.MaxX
-		}
-		c.tabScroll.X = nextX
-		return true
 	})
 
-	bar.Children(func() {
-		strip := ui.ScrollHorizontal(ctx.Key("wd-tab-strip")).
-			Grow(1).
-			MinWidth(0).
-			FillHeight().
-			AlignItems(ui.Stretch).
-			Gap(2).
-			Scrollbars(false).
-			TrackScroll(&c.tabScroll)
+	// When user selects a tab via ui.TabsBase (click or arrow keys), switch active document.
+	ui.Watch(activeTabIdx.Get, func(idx, _ int) {
+		if c.closedAllTabs.Peek() {
+			return
+		}
+		tabs := syncedTabsMemo.Peek()
+		if idx >= 0 && idx < len(tabs) && tabs[idx].ID != c.selectedDocID.Peek() {
+			c.openDocInTab(tabs[idx].ID)
+		}
+	})
 
-		strip.Children(func() {
-			for _, tabDoc := range tabs {
-				tabDoc := tabDoc
-				active := tabDoc.ID == c.selectedDocID
-				pinned := c.pinnedTabs[tabDoc.ID]
-				_, kindFg, _ := kindBadgeStyle(tabDoc.Kind)
+	hasTabs := ui.NewMemo(func() bool { return len(syncedTabsMemo.Get()) > 0 })
+	ui.Show(hasTabs, func() {
+		tabScroll := ui.NewScrollState()
+		bar := ui.Row().Style(
+			s.Height(34), s.Padding(4, 8, 0, 8), s.Gap(4),
+			s.Align(s.Stretch), s.Background(pal.chrome),
+			s.BorderWidth(0, 0, 1, 0), s.BorderColor(pal.border), s.NoShrink(true),
+		)
 
-				tabEl := ui.Row(ctx.Key("dtab-"+tabDoc.ID)).
-					Height(30).
-					Padding(0, 7, 0, 9).
-					Gap(6).
-					Radius(6, 6, 0, 0).
-					AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).
-					Shrink(0)
-				if pinned {
-					tabEl.MinWidth(76).MaxWidth(148)
-				} else {
-					tabEl.MinWidth(104).MaxWidth(206)
-				}
-
-				if active {
-					tabEl.Background(pal.canvas).
-						BorderWidth(1, 1, 0, 1).
-						BorderColor(pal.border)
-				} else if tabEl.Hovered() {
-					tabEl.Background(pal.hover)
-				} else {
-					tabEl.Background(pal.chrome)
-				}
-
-				// Middle-click closes unpinned tabs just like a web browser.
-				tabEl.HandleInput(func(ev ui.InputEvent) bool {
-					if ev.Kind == ui.InputPointerDown && ev.Button == 2 {
-						c.closeTab(tabDoc.ID)
-						return true
-					}
-					return false
-				})
-
-				closeClicked := false
-				pinClicked := false
-				tabEl.Children(func() {
-					if active {
-						ui.Box(ctx).Absolute().Top(0).Left(0).Right(0).Height(2).Background(pal.accent).PassThrough()
-					}
-					ui.Box(ctx).Size(6, 6).Radius(3).Background(kindFg).Shrink(0)
-					fg := pal.inkSecondary
-					fw := 400
-					if active {
-						fg = pal.inkPrimary
-						fw = 600
-					}
-					ui.Text(ctx, tabDoc.Name).
-						FontSize(12).
-						FontWeight(fw).
-						TextColor(fg).
-						Grow(1).
-						MinWidth(0).
-						SingleLine().
-						Ellipsis("…")
-
-					if pinned {
-						pBtn := ui.ButtonBase(ctx.Key("dtab-pin-"+tabDoc.ID)).
-							Size(16, 16).Radius(3).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-						if pBtn.Hovered() {
-							pBtn.Background(pal.selected)
-						}
-						pBtn.Children(func() {
-							ui.Icon(ctx, lucide.Pin()).Size(10, 10).TextColor(pal.accent)
-						})
-						if pBtn.Clicked() {
-							pinClicked = true
-						}
-					} else {
-						xBtn := ui.ButtonBase(ctx.Key("dtab-x-"+tabDoc.ID)).
-							Size(16, 16).Radius(3).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-						if xBtn.Hovered() {
-							xBtn.Background(pal.selected)
-						}
-						xColor := pal.inkMuted
-						if xBtn.Hovered() {
-							xColor = pal.inkPrimary
-						}
-						xBtn.Children(func() {
-							ui.Icon(ctx, lucide.X()).Size(10.5, 10.5).TextColor(xColor)
-						})
-						if xBtn.Clicked() {
-							closeClicked = true
-						}
-					}
-				})
-
-				if pinClicked {
-					c.togglePinTab(tabDoc.ID)
-				} else if closeClicked {
-					c.closeTab(tabDoc.ID)
-				} else if tabEl.Clicked() && !active {
-					c.openDocInTab(tabDoc.ID)
-				}
-				c.attachTabContextMenu(tabEl, tabDoc)
+		bar.OnScroll(func(ev ui.ScrollEvent) bool {
+			if ev.Mods&ui.Ctrl != 0 {
+				return false
 			}
+			delta := ev.DX
+			if delta == 0 {
+				delta = ev.DY
+			}
+			maxX := tabScroll.MaxX()
+			if delta == 0 || maxX <= 0 {
+				return false
+			}
+			nextX := tabScroll.X() + delta
+			if nextX < 0 {
+				nextX = 0
+			}
+			if nextX > maxX {
+				nextX = maxX
+			}
+			tabScroll.ScrollTo(nextX, 0)
+			return true
 		})
 
-		// Right-edge persistent Tab Manager & Batch-Close button
-		ui.Row(ctx).AlignItems(ui.Center).Padding(0, 0, 3, 2).Gap(3).Shrink(0).Children(func() {
-			mgrBtn := ui.Row(ctx.Key("wd-tab-mgr")).
-				Height(24).Padding(0, 7).Gap(4).Radius(5).
-				Background(pal.canvas).Border(1, pal.border).
-				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-			if mgrBtn.Hovered() || c.tabMenuOpen {
-				mgrBtn.Background(pal.subtle)
-			}
-			mgrBtn.Children(func() {
-				ui.Text(ctx, fmt.Sprintf("%d", len(tabs))).Font(mygoui.MonoFont).FontSize(11).FontWeight(600).TextColor(pal.inkPrimary).SingleLine()
-				ui.Icon(ctx, lucide.ChevronDown()).Size(11, 11).TextColor(pal.inkMuted)
+		bar.Children(func() {
+			tabsParts := ui.TabsBase(activeTabIdx)
+			tabsParts.OnClose(func(i int) {
+				tabs := syncedTabsMemo.Peek()
+				if i >= 0 && i < len(tabs) {
+					c.closeTab(tabs[i].ID)
+				}
 			})
-			if mgrBtn.Clicked() {
-				c.tabMenuOpen = !c.tabMenuOpen
-				c.invalidate()
-			}
+			tabsParts.Reorder(func(from, to int) {
+				tabs := syncedTabsMemo.Peek()
+				if from < 0 || from >= len(tabs) || to < 0 || to >= len(tabs) || from == to {
+					return
+				}
+				ids := make([]string, len(tabs))
+				for i, d := range tabs {
+					ids[i] = d.ID
+				}
+				moved := ids[from]
+				ids = append(ids[:from], ids[from+1:]...)
+				ids = append(ids[:to], append([]string{moved}, ids[to:]...)...)
+				c.openTabs.Set(ids)
+				c.persistUIState()
+			})
 
-			ui.PopoverBase(ctx, mgrBtn, &c.tabMenuOpen, func(panel ui.Element) {
-				panel.AttachTo(mgrBtn, ui.AnchorBottomRight, ui.AnchorTopRight).
-					Margin(4, 0, 0, 0).Width(256).Padding(6).Radius(7).
-					Background(pal.canvas).Border(1, pal.border).
-					Shadow(0, 6, 20, 0, ui.RGBA(15, 23, 42, 0.08))
-				panel.Children(func() {
-					ui.Column(ctx).Gap(3).AlignSelf(ui.Stretch).Children(func() {
-						// Batch close actions
-						batchRow := func(key, label string, icon *ui.SVG, disabled bool, danger bool, onClick func()) {
-							r := ui.Row(ctx.Key(key)).Height(28).Padding(0, 8).Gap(7).Radius(4).
-								AlignItems(ui.Center).AlignSelf(ui.Stretch)
-							if !disabled {
-								r.Cursor(ui.CursorPointer)
-								if r.Hovered() {
-									r.Background(pal.subtle)
-								}
+			tabsParts.List.Scrollbars(false).TrackScroll(tabScroll).Style(
+				s.Direction(s.Horizontal), s.Overflow(s.ScrollX),
+				s.Grow(1), s.MinWidth(0), s.Height(s.Fill),
+				s.Align(s.Stretch), s.Gap(2),
+			).Children(func() {
+				ui.For(syncedTabsMemo, func(td wd.Document) string { return td.ID }, func(tabDoc wd.Document) {
+					_, kindFg, _ := kindBadgeStyle(tabDoc.Kind)
+					isActive := func() bool { return c.selectedDocID.Get() == tabDoc.ID }
+					isPinned := func() bool { return c.pinnedTabs.Has(tabDoc.ID) }
+
+					tabEl := tabsParts.Tab().Label(tabDoc.Name).Style(
+						s.Height(30), s.Padding(0, 7, 0, 9), s.Gap(6),
+						s.Radius(6, 6, 0, 0), s.Align(s.Center), s.Cursor(s.CursorPointer), s.NoShrink(true),
+						s.Dynamic(func() s.Attr {
+							var attrs []s.Attr
+							if isPinned() {
+								attrs = append(attrs, s.MinWidth(76), s.MaxWidth(148))
+							} else {
+								attrs = append(attrs, s.MinWidth(104), s.MaxWidth(206))
 							}
-							fg := pal.inkPrimary
-							if danger {
-								fg = pal.crimson
+							if isActive() {
+								attrs = append(attrs, s.Background(pal.canvas), s.BorderWidth(1, 1, 0, 1), s.BorderColor(pal.border))
+							} else {
+								attrs = append(attrs, s.Background(pal.chrome), s.Hover(s.Background(pal.hover)))
 							}
-							if disabled {
-								fg = pal.inkMuted
-							}
-							r.Children(func() {
-								ui.Icon(ctx, icon).Size(12.5, 12.5).TextColor(fg)
-								ui.Text(ctx, label).FontSize(12).TextColor(fg).SingleLine()
-							})
-							if !disabled && r.Clicked() {
-								onClick()
-							}
+							return s.Of(attrs...)
+						}),
+					)
+					// Middle-click closes unpinned tabs just like a web browser.
+					tabEl.OnPointer(func(ev ui.PointerEvent) {
+						if ev.Kind == ui.PointerPress && ev.Button == 2 {
+							c.closeTab(tabDoc.ID)
 						}
+					})
+					c.attachTabContextMenu(tabEl, tabDoc)
 
-						anchor := c.selectedDocID
-						batchRow("tm-close-other", "关闭其他标签", lucide.XCircle(), c.countClosableOther(anchor) == 0, false, func() {
-							c.closeOtherTabs(anchor)
+					tabEl.Children(func() {
+						ui.Show(isActive, func() {
+							ui.Box().PassThrough(true).Style(
+								s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.Height(2), s.Background(pal.accent),
+							)
 						})
-						batchRow("tm-close-right", "关闭右侧标签", lucide.ArrowRightToLine(), c.countClosableRight(anchor) == 0, false, func() {
-							c.closeTabsToRight(anchor)
-						})
-						batchRow("tm-close-left", "关闭左侧标签", lucide.ArrowLeftToLine(), c.countClosableLeft(anchor) == 0, false, func() {
-							c.closeTabsToLeft(anchor)
-						})
-						batchRow("tm-close-all", "关闭全部未固定标签", lucide.Trash2(), c.countClosableAll() == 0, true, func() {
-							c.closeAllTabs()
-						})
-
-						ui.Box(ctx).Height(1).AlignSelf(ui.Stretch).Background(pal.border).Margin(3, 0)
-						ui.Text(ctx, fmt.Sprintf("已打开标签 (%d)", len(tabs))).FontSize(11).FontWeight(600).TextColor(pal.inkMuted).Padding(2, 8)
-
-						ui.Scroll(ctx).MaxHeight(220).AlignSelf(ui.Stretch).Children(func() {
-							ui.Column(ctx).Gap(2).AlignSelf(ui.Stretch).Children(func() {
-								for _, td := range tabs {
-									td := td
-									isAct := td.ID == c.selectedDocID
-									isPin := c.pinnedTabs[td.ID]
-									_, dotCol, _ := kindBadgeStyle(td.Kind)
-									r := ui.Row(ctx.Key("tm-jump-"+td.ID)).
-										Height(27).Padding(0, 7).Gap(6).Radius(4).
-										AlignItems(ui.Center).AlignSelf(ui.Stretch).Cursor(ui.CursorPointer)
-									if isAct {
-										r.Background(pal.selected)
-									} else if r.Hovered() {
-										r.Background(pal.subtle)
-									}
-									rmClicked := false
-									r.Children(func() {
-										ui.Box(ctx).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-										fw := 400
-										if isAct {
-											fw = 600
-										}
-										ui.Text(ctx, td.Name).FontSize(12).FontWeight(fw).TextColor(pal.inkPrimary).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-										if isPin {
-											ui.Icon(ctx, lucide.Pin()).Size(10.5, 10.5).TextColor(pal.accent).Shrink(0)
-										} else {
-											xb := ui.ButtonBase(ctx.Key("tm-rm-"+td.ID)).Size(18, 18).Radius(3).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-											if xb.Hovered() {
-												xb.Background(pal.hover)
-											}
-											xb.Children(func() {
-												ui.Icon(ctx, lucide.X()).Size(10.5, 10.5).TextColor(pal.inkMuted)
-											})
-											if xb.Clicked() {
-												rmClicked = true
-											}
-										}
-									})
-									if rmClicked {
-										c.closeTab(td.ID)
-									} else if r.Clicked() {
-										c.openDocInTab(td.ID)
-									}
+						ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(kindFg), s.NoShrink(true))
+						ui.Text(tabDoc.Name).Style(
+							s.FontSize(12), s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.Ellipsis("…"),
+							s.Dynamic(func() s.Attr {
+								if isActive() {
+									return s.Of(s.FontWeight(s.Semibold), s.TextColor(pal.inkPrimary))
 								}
+								return s.Of(s.FontWeight(s.Regular), s.TextColor(pal.inkSecondary))
+							}),
+						)
+
+						ui.Show(isPinned, func() {
+							ui.ButtonBase().Tooltip("取消固定标签").Style(
+								s.Width(16), s.Height(16), s.Radius(3),
+								s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), s.NoShrink(true),
+								s.Hover(s.Background(pal.selected)),
+							).OnClick(func() {
+								c.togglePinTab(tabDoc.ID)
+							}).Children(func() {
+								ui.Icon(lucide.Pin()).Style(s.Width(10), s.Height(10), s.TextColor(pal.accent))
+							})
+						}, func() {
+							ui.ButtonBase().Tooltip("关闭标签").Style(
+								s.Width(16), s.Height(16), s.Radius(3),
+								s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), s.NoShrink(true),
+								s.TextColor(pal.inkMuted),
+								s.Hover(s.Background(pal.selected), s.TextColor(pal.inkPrimary)),
+							).OnClick(func() {
+								c.closeTab(tabDoc.ID)
+							}).Children(func() {
+								ui.Icon(lucide.X()).Style(s.Width(10.5), s.Height(10.5))
 							})
 						})
 					})
 				})
+			})
+
+			// Right-edge persistent Tab Manager & Batch-Close button
+			ui.Row().Style(s.Align(s.Center), s.Padding(0, 0, 3, 2), s.Gap(3), s.NoShrink(true)).Children(func() {
+				mgrBtn := ui.Row().Tooltip("管理已打开标签页").Style(
+					s.Height(24), s.Padding(0, 7), s.Gap(4), s.Radius(5),
+					s.Background(pal.canvas), s.BorderWidth(1), s.BorderColor(pal.border),
+					s.Align(s.Center), s.Cursor(s.CursorPointer), s.NoShrink(true),
+					s.Dynamic(func() s.Attr {
+						if c.tabMenuOpen.Get() {
+							return s.Background(pal.subtle)
+						}
+						return s.Hover(s.Background(pal.subtle))
+					}),
+				).OnClick(func() {
+					c.tabMenuOpen.Set(!c.tabMenuOpen.Peek())
+				})
+				mgrBtn.Children(func() {
+					ui.Text(func() string {
+						return fmt.Sprintf("%d", len(syncedTabsMemo.Get()))
+					}).Style(s.Font(mygoui.MonoFont), s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(pal.inkPrimary), s.NoWrap(true))
+					ui.Icon(lucide.ChevronDown()).Style(s.Width(11), s.Height(11), s.TextColor(pal.inkMuted))
+				})
+
+				ui.PopoverBase(mgrBtn, c.tabMenuOpen, func(panel ui.Element) {
+					panel.Style(
+						s.Width(256), s.Padding(6), s.Radius(7),
+						s.Background(pal.canvas), s.BorderWidth(1), s.BorderColor(pal.border),
+						s.Shadow(s.BoxShadow{Y: 6, Blur: 20, Color: s.RGBA(15, 23, 42, 0.12)}),
+						mygoui.PopupMotion(true),
+					)
+					panel.Children(func() {
+						ui.Dynamic(func() {
+							tabs := syncedTabsMemo.Get()
+							anchor := c.selectedDocID.Get()
+							ui.Column().Style(s.Gap(3), s.AlignSelf(s.Stretch)).Children(func() {
+								batchRow := func(label string, icon *ui.SVG, disabled bool, danger bool, onClick func()) {
+									fg := pal.inkPrimary
+									if danger {
+										fg = pal.crimson
+									}
+									if disabled {
+										fg = pal.inkMuted
+									}
+									attrs := []s.Attr{
+										s.Height(28), s.Padding(0, 8), s.Gap(7), s.Radius(4),
+										s.Align(s.Center), s.AlignSelf(s.Stretch),
+									}
+									if !disabled {
+										attrs = append(attrs, s.Cursor(s.CursorPointer), s.Hover(s.Background(pal.subtle)))
+									}
+									r := ui.Row().Style(attrs...)
+									if !disabled && onClick != nil {
+										r.OnClick(onClick)
+									}
+									r.Children(func() {
+										ui.Icon(icon).Style(s.Width(12.5), s.Height(12.5), s.TextColor(fg))
+										ui.Text(label).Style(s.FontSize(12), s.TextColor(fg), s.NoWrap(true))
+									})
+								}
+
+								batchRow("关闭其他标签", lucide.XCircle(), c.countClosableOther(anchor) == 0, false, func() {
+									c.closeOtherTabs(anchor)
+								})
+								batchRow("关闭右侧标签", lucide.ArrowRightToLine(), c.countClosableRight(anchor) == 0, false, func() {
+									c.closeTabsToRight(anchor)
+								})
+								batchRow("关闭左侧标签", lucide.ArrowLeftToLine(), c.countClosableLeft(anchor) == 0, false, func() {
+									c.closeTabsToLeft(anchor)
+								})
+								batchRow("关闭全部未固定标签", lucide.Trash2(), c.countClosableAll() == 0, true, func() {
+									c.closeAllTabs()
+								})
+
+								ui.Box().Style(s.Height(1), s.AlignSelf(s.Stretch), s.Background(pal.border), s.Margin(3, 0))
+								ui.Text(fmt.Sprintf("已打开标签 (%d)", len(tabs))).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(pal.inkMuted), s.Padding(2, 8))
+
+								ui.ScrollView().Style(s.MaxHeight(220), s.AlignSelf(s.Stretch)).Children(func() {
+									ui.Column().Style(s.Gap(2), s.AlignSelf(s.Stretch)).Children(func() {
+										for _, td := range tabs {
+											td := td
+											isAct := td.ID == anchor
+											_, dotCol, _ := kindBadgeStyle(td.Kind)
+											rAttrs := []s.Attr{
+												s.Height(27), s.Padding(0, 7), s.Gap(6), s.Radius(4),
+												s.Align(s.Center), s.AlignSelf(s.Stretch), s.Cursor(s.CursorPointer),
+											}
+											if isAct {
+												rAttrs = append(rAttrs, s.Background(pal.selected))
+											} else {
+												rAttrs = append(rAttrs, s.Hover(s.Background(pal.subtle)))
+											}
+											ui.Row().Style(rAttrs...).OnClick(func() {
+												c.openDocInTab(td.ID)
+											}).Children(func() {
+												ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(dotCol), s.NoShrink(true))
+												fw := s.Regular
+												if isAct {
+													fw = s.Semibold
+												}
+												ui.Text(td.Name).Style(s.FontSize(12), s.FontWeight(fw), s.TextColor(pal.inkPrimary), s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.Ellipsis("…"))
+												ui.Show(func() bool { return c.pinnedTabs.Has(td.ID) }, func() {
+													ui.Icon(lucide.Pin()).Style(s.Width(10.5), s.Height(10.5), s.TextColor(pal.accent), s.NoShrink(true))
+												}, func() {
+													ui.ButtonBase().Style(
+														s.Width(18), s.Height(18), s.Radius(3),
+														s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), s.NoShrink(true),
+														s.Hover(s.Background(pal.hover)),
+													).OnClick(func() {
+														c.closeTab(td.ID)
+													}).Children(func() {
+														ui.Icon(lucide.X()).Style(s.Width(10.5), s.Height(10.5), s.TextColor(pal.inkMuted))
+													})
+												})
+											})
+										}
+									})
+								})
+							})
+						})
+					})
+				}, ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: 4, SwallowOutside: true})
 			})
 		})
 	})

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -12,14 +13,13 @@ import (
 	"fancun/internal/contracts"
 	"fancun/internal/filesearch"
 	"fancun/internal/mygoui"
+	"fancun/internal/mygoui/lucide"
 	"fancun/internal/search"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/glass"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 const (
@@ -27,10 +27,15 @@ const (
 	CollapsedHeight = 96
 	ExpandedHeight  = 640
 
-	searchDebounceDelay = 90 * time.Millisecond
-	maxActionSlots      = 4
-	maxMetaSlots        = 5
-	maxExampleSlots     = 3
+	fastSearchDebounceDelay = 12 * time.Millisecond
+	fileSearchDebounceDelay = 80 * time.Millisecond
+	previewDebounceDelay    = 45 * time.Millisecond
+	listRowHeight           = 52
+	pageJumpStep            = 6
+	maxActionSlots          = 4
+	maxMetaSlots            = 5
+	maxExampleSlots         = 3
+	maxIconFailedEntries    = 512
 )
 
 type Deps struct {
@@ -43,26 +48,28 @@ type Deps struct {
 	PlaceWindow   func(win *mygo.Window, expanded bool)
 }
 
+type launcherRowItem struct {
+	Key    string
+	Result contracts.SearchResult
+}
+
 type previewState struct {
-	hasSelected    bool
-	title          string
-	subtitle       string
-	text           string
-	showText       bool
-	headerBmp      *ui.Bitmap
-	headerGlyph    *ui.SVG
-	headerColor    ui.Color
-	hasHeaderColor bool
-	headerType     contracts.SearchResultType
-	imageBmp       *ui.Bitmap
-	showImage      bool
-	imageHint      string
-	showImageHint  bool
-	cmdUsage       string
-	examples       []string
-	metaRows       []contracts.LabelValue
-	actions        []contracts.PreviewAction
-	emptyPreview   string
+	hasSelected   bool
+	result        contracts.SearchResult
+	title         string
+	subtitle      string
+	text          string
+	showText      bool
+	headerBmp     *ui.Bitmap
+	imageBmp      *ui.Bitmap
+	showImage     bool
+	imageHint     string
+	showImageHint bool
+	cmdUsage      string
+	examples      []string
+	metaRows      []contracts.LabelValue
+	actions       []contracts.PreviewAction
+	emptyPreview  string
 }
 
 type Controller struct {
@@ -70,6 +77,9 @@ type Controller struct {
 
 	mu                 sync.Mutex
 	window             *mygo.Window
+	uiCtx              *ui.Context
+	syncSignals        func()
+	syncPending        atomic.Bool
 	query              string
 	queryDirtyFromCode bool
 	hotkey             string
@@ -81,13 +91,13 @@ type Controller struct {
 	confirmTimer       *time.Timer
 	lastActionTimer    *time.Timer
 	debounceTimer      *time.Timer
+	previewTimer       *time.Timer
 	searchCancel       context.CancelFunc
 	searchSeq          uint64
 	previewSeq         uint64
 	expanded           bool
 	isSearching        bool
 	elapsedMs          int64
-	composing          bool
 	wantFocus          bool
 	wantSelectAll      bool
 	wantCaretEnd       bool
@@ -95,9 +105,9 @@ type Controller struct {
 	preview            previewState
 	iconBitmaps        *mygoui.BitmapCache
 	previewBitmaps     *mygoui.BitmapCache
-
-	// UI-thread only buffer bound to TextInputBase.
-	renderQuery string
+	iconInFlight       map[string]struct{}
+	iconFailed         map[string]struct{}
+	iconVersion        uint64
 }
 
 func NewController(deps Deps) *Controller {
@@ -112,8 +122,9 @@ func NewController(deps Deps) *Controller {
 		hotkey:         hotkey,
 		iconBitmaps:    mygoui.NewBitmapCache(128),
 		previewBitmaps: mygoui.NewBitmapCache(32),
+		iconInFlight:   make(map[string]struct{}),
+		iconFailed:     make(map[string]struct{}),
 		preview: previewState{
-			headerGlyph:  lucide.FileText(),
 			emptyPreview: "输入关键词或选择左侧结果查看预览",
 		},
 	}
@@ -154,7 +165,7 @@ func (c *Controller) Window() *mygo.Window {
 
 func (c *Controller) OnShow(reset bool) {
 	if c.deps.ToggleHotkey != nil {
-		if h := strings.TrimSpace(c.deps.ToggleHotkey()); h != "" {
+		if h := strings.TrimSpace(depsHotkey(c.deps.ToggleHotkey)); h != "" {
 			c.mu.Lock()
 			c.hotkey = h
 			c.mu.Unlock()
@@ -171,25 +182,34 @@ func (c *Controller) OnShow(reset bool) {
 	c.wantFocus = true
 	c.wantSelectAll = true
 	c.wantCaretEnd = false
-	win := c.window
 	c.mu.Unlock()
 
 	c.applyWindowSize(expanded)
-	mygoui.Invalidate(win)
+	c.scheduleSync()
+}
+
+func depsHotkey(fn func() string) string {
+	if fn == nil {
+		return ""
+	}
+	return fn()
 }
 
 func (c *Controller) OnHide() {
 	c.ClearTransientState()
 	c.mu.Lock()
+	if c.previewTimer != nil {
+		c.previewTimer.Stop()
+		c.previewTimer = nil
+	}
 	c.previewSeq++
 	c.preview.imageBmp = nil
 	c.preview.showImage = false
-	win := c.window
 	c.mu.Unlock()
 	if c.previewBitmaps != nil {
 		c.previewBitmaps.Clear()
 	}
-	mygoui.Invalidate(win)
+	c.scheduleSync()
 }
 
 func (c *Controller) Reset() {
@@ -197,6 +217,10 @@ func (c *Controller) Reset() {
 	if c.debounceTimer != nil {
 		c.debounceTimer.Stop()
 		c.debounceTimer = nil
+	}
+	if c.previewTimer != nil {
+		c.previewTimer.Stop()
+		c.previewTimer = nil
 	}
 	if c.searchCancel != nil {
 		c.searchCancel()
@@ -231,18 +255,22 @@ func (c *Controller) RefreshQuery() {
 	q := c.query
 	c.mu.Unlock()
 	if strings.TrimSpace(q) != "" {
-		c.runSearch(q)
+		c.runSearch(q, 0)
 	}
 }
 
 func (c *Controller) MoveSelection(delta int) {
+	c.moveSelection(delta, true)
+}
+
+func (c *Controller) moveSelection(delta int, wrap bool) {
 	c.mu.Lock()
 	if len(c.results) == 0 {
 		c.selected = nil
 		c.selectedID = ""
 		c.mu.Unlock()
 		c.syncPreview(contracts.SearchResult{})
-		c.invalidate()
+		c.scheduleSync()
 		return
 	}
 	idx := 0
@@ -253,7 +281,18 @@ func (c *Controller) MoveSelection(delta int) {
 		}
 	}
 	n := len(c.results)
-	nextIdx := ((idx+delta)%n + n) % n
+	var nextIdx int
+	if wrap {
+		nextIdx = ((idx+delta)%n + n) % n
+	} else {
+		nextIdx = idx + delta
+		if nextIdx < 0 {
+			nextIdx = 0
+		}
+		if nextIdx >= n {
+			nextIdx = n - 1
+		}
+	}
 	next := c.results[nextIdx]
 	copied := next
 	c.selected = &copied
@@ -265,58 +304,123 @@ func (c *Controller) MoveSelection(delta int) {
 	c.updateExpandedAndFooter()
 }
 
-func (c *Controller) isComposing() bool {
+func (c *Controller) handleEscape() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.composing
+	hasConfirm := c.pendingConfirmKey != ""
+	hasQuery := strings.TrimSpace(c.query) != ""
+	c.mu.Unlock()
+
+	if hasConfirm {
+		c.ClearTransientState()
+		return
+	}
+	if hasQuery {
+		c.Reset()
+		c.mu.Lock()
+		c.wantFocus = true
+		c.mu.Unlock()
+		c.scheduleSync()
+		return
+	}
+	c.ClearTransientState()
+	c.requestHide()
 }
 
-func (c *Controller) invalidate() {
+func (c *Controller) completeSelectedTrigger() bool {
 	c.mu.Lock()
+	sel := c.selected
+	c.mu.Unlock()
+	if sel == nil {
+		return false
+	}
+	if sel.Type == contracts.ResultPluginTrigger {
+		if kw := extractTriggerKeyword(sel); kw != "" {
+			c.applyCommandSuggestion(kw + " ")
+			return true
+		}
+	}
+	for _, act := range sel.Actions {
+		if act.ID == "prepare_command" {
+			if cmd := strings.TrimSpace(payloadString(act.Payload, "command")); cmd != "" {
+				c.applyCommandSuggestion(cmd + " ")
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *Controller) scheduleSync() {
+	c.mu.Lock()
+	ctx := c.uiCtx
+	syncFn := c.syncSignals
 	win := c.window
 	c.mu.Unlock()
+
+	if ctx != nil && syncFn != nil {
+		if c.syncPending.CompareAndSwap(false, true) {
+			ctx.Post(func() {
+				c.syncPending.Store(false)
+				syncFn()
+			})
+		}
+		return
+	}
 	mygoui.Invalidate(win)
 }
 
 type renderSnapshot struct {
-	query            string
-	hotkey           string
-	results          []contracts.SearchResult
-	selectedID       string
-	selected         *contracts.SearchResult
-	lastAction       *contracts.ActionResult
-	expanded         bool
-	isSearching      bool
-	elapsedMs        int64
-	preview          previewState
-	wantFocus        bool
-	wantSelectAll    bool
-	wantCaretEnd     bool
-	scrollToSelected bool
+	query              string
+	queryDirtyFromCode bool
+	hotkey             string
+	results            []contracts.SearchResult
+	selectedID         string
+	selectedIdx        int
+	selected           *contracts.SearchResult
+	lastAction         *contracts.ActionResult
+	pendingConfirmKey  string
+	expanded           bool
+	isSearching        bool
+	elapsedMs          int64
+	preview            previewState
+	wantFocus          bool
+	wantSelectAll      bool
+	wantCaretEnd       bool
+	scrollToSelected   bool
+	iconVersion        uint64
 }
 
 func (c *Controller) snapshotForRender() renderSnapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.queryDirtyFromCode {
-		c.renderQuery = c.query
-		c.queryDirtyFromCode = false
+	selectedIdx := -1
+	if c.selectedID != "" {
+		for i, r := range c.results {
+			if r.ID == c.selectedID {
+				selectedIdx = i
+				break
+			}
+		}
 	}
 
 	snap := renderSnapshot{
-		query:            c.query,
-		hotkey:           c.hotkey,
-		results:          append([]contracts.SearchResult(nil), c.results...),
-		selectedID:       c.selectedID,
-		expanded:         c.expanded,
-		isSearching:      c.isSearching,
-		elapsedMs:        c.elapsedMs,
-		preview:          c.preview,
-		wantFocus:        c.wantFocus,
-		wantSelectAll:    c.wantSelectAll,
-		wantCaretEnd:     c.wantCaretEnd,
-		scrollToSelected: c.scrollToSelected,
+		query:              c.query,
+		queryDirtyFromCode: c.queryDirtyFromCode,
+		hotkey:             c.hotkey,
+		results:            append([]contracts.SearchResult(nil), c.results...),
+		selectedID:         c.selectedID,
+		selectedIdx:        selectedIdx,
+		pendingConfirmKey:  c.pendingConfirmKey,
+		expanded:           c.expanded,
+		isSearching:        c.isSearching,
+		elapsedMs:          c.elapsedMs,
+		preview:            c.preview,
+		wantFocus:          c.wantFocus,
+		wantSelectAll:      c.wantSelectAll,
+		wantCaretEnd:       c.wantCaretEnd,
+		scrollToSelected:   c.scrollToSelected,
+		iconVersion:        c.iconVersion,
 	}
 	if c.selected != nil {
 		selCopy := *c.selected
@@ -326,6 +430,7 @@ func (c *Controller) snapshotForRender() renderSnapshot {
 		actCopy := *c.lastAction
 		snap.lastAction = &actCopy
 	}
+	c.queryDirtyFromCode = false
 	c.wantFocus = false
 	c.wantSelectAll = false
 	c.wantCaretEnd = false
@@ -333,466 +438,794 @@ func (c *Controller) snapshotForRender() renderSnapshot {
 	return snap
 }
 
-func (c *Controller) render(ctx *ui.Context) {
-	mygoui.Apply(ctx)
-	tk := mygoui.Tokens(ctx)
-	snap := c.snapshotForRender()
+func makeLauncherRowItems(results []contracts.SearchResult) []launcherRowItem {
+	if len(results) == 0 {
+		return nil
+	}
+	items := make([]launcherRowItem, 0, len(results))
+	seen := make(map[string]int, len(results))
+	for i, r := range results {
+		key := r.ID
+		if key == "" {
+			key = fmt.Sprintf("row-%d", i)
+		}
+		if cnt := seen[key]; cnt > 0 {
+			seen[key] = cnt + 1
+			key = fmt.Sprintf("%s#%d", key, cnt)
+		} else {
+			seen[key] = 1
+		}
+		items = append(items, launcherRowItem{
+			Key:    key,
+			Result: r,
+		})
+	}
+	return items
+}
 
-	// Window-level shortcuts for navigation and closing when focus is outside input
-	// or for keys not consumed by TextInputBase. MyGo suppresses plain-key shortcuts
-	// while an IME is composing; we also guard with !c.isComposing().
-	ctx.OnWindowShortcut(0, ui.KeyEscape, func() {
-		if c.isComposing() {
+func launcherRowItemsEqual(a, b []launcherRowItem) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Key != b[i].Key ||
+			a[i].Result.Title != b[i].Result.Title ||
+			a[i].Result.Subtitle != b[i].Result.Subtitle ||
+			a[i].Result.Type != b[i].Result.Type ||
+			a[i].Result.Icon != b[i].Result.Icon {
+			return false
+		}
+		aKey, bKey := "", ""
+		if a[i].Result.IconAsset != nil {
+			aKey = a[i].Result.IconAsset.CacheKey
+		}
+		if b[i].Result.IconAsset != nil {
+			bKey = b[i].Result.IconAsset.CacheKey
+		}
+		if aKey != bKey {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Controller) render() {
+	ctx := ui.Current()
+	mygoui.Apply()
+
+	initSnap := c.snapshotForRender()
+
+	querySig := ui.NewSignal(initSnap.query)
+	hotkeySig := ui.NewSignal(initSnap.hotkey)
+	resultsSig := ui.NewSignalFunc(makeLauncherRowItems(initSnap.results), launcherRowItemsEqual)
+	selectedIDSig := ui.NewSignal(initSnap.selectedID)
+	selectedSig := ui.NewSignalFunc(initSnap.selected, nil)
+	previewSig := ui.NewSignalFunc(initSnap.preview, nil)
+	lastActionSig := ui.NewSignalFunc(initSnap.lastAction, nil)
+	confirmSig := ui.NewSignal(initSnap.pendingConfirmKey)
+	expandedSig := ui.NewSignal(initSnap.expanded)
+	isSearchingSig := ui.NewSignal(initSnap.isSearching)
+	elapsedMsSig := ui.NewSignal(initSnap.elapsedMs)
+	iconVersionSig := ui.NewSignal(initSnap.iconVersion)
+
+	var inputEl *ui.TextInputElement
+	var listEl *ui.ListElement[launcherRowItem, string]
+
+	applyInputSelection := func(q string, wantFocus, selectAll, caretEnd bool) {
+		if inputEl == nil {
 			return
 		}
-		c.ClearTransientState()
-		c.requestHide()
+		if wantFocus {
+			inputEl.Focus()
+		}
+		if selectAll {
+			if n := utf8.RuneCountInString(q); n > 0 {
+				inputEl.SetTextSelection(0, n)
+			}
+		} else if caretEnd {
+			n := utf8.RuneCountInString(q)
+			inputEl.SetTextSelection(n, n)
+		}
+	}
+
+	syncSignalsOnUI := func() {
+		snap := c.snapshotForRender()
+		if snap.queryDirtyFromCode {
+			querySig.Set(snap.query)
+		}
+		hotkeySig.Set(snap.hotkey)
+		resultsSig.Set(makeLauncherRowItems(snap.results))
+		selectedIDSig.Set(snap.selectedID)
+		selectedSig.Set(snap.selected)
+		previewSig.Set(snap.preview)
+		lastActionSig.Set(snap.lastAction)
+		confirmSig.Set(snap.pendingConfirmKey)
+		expandedSig.Set(snap.expanded)
+		isSearchingSig.Set(snap.isSearching)
+		elapsedMsSig.Set(snap.elapsedMs)
+		iconVersionSig.Set(snap.iconVersion)
+
+		applyInputSelection(snap.query, snap.wantFocus, snap.wantSelectAll, snap.wantCaretEnd)
+
+		if snap.scrollToSelected && listEl != nil && snap.selectedIdx >= 0 {
+			first, last := listEl.Visible()
+			if snap.selectedIdx == 0 {
+				listEl.ScrollTo(0, s.Start)
+			} else if last < first || snap.selectedIdx < first || snap.selectedIdx > last {
+				listEl.ScrollTo(snap.selectedIdx, s.Center)
+			}
+		}
+	}
+
+	c.mu.Lock()
+	c.uiCtx = ctx
+	c.syncSignals = syncSignalsOnUI
+	c.mu.Unlock()
+	c.syncPending.Store(false)
+
+	ui.OnCleanup(func() {
+		c.mu.Lock()
+		if c.uiCtx == ctx {
+			c.uiCtx = nil
+			c.syncSignals = nil
+		}
+		c.mu.Unlock()
 	})
-	ctx.OnWindowShortcut(0, ui.KeyDown, func() {
-		if c.isComposing() {
+
+	isComposing := func() bool {
+		return inputEl != nil && inputEl.Composing()
+	}
+
+	// Window-level shortcuts for navigation and closing when focus is outside input
+	// or for keys not consumed by TextInputBase.
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if isComposing() {
+			return
+		}
+		c.handleEscape()
+		syncSignalsOnUI()
+	})
+	ui.Shortcut(0, ui.KeyDown, func() {
+		if isComposing() {
 			return
 		}
 		c.MoveSelection(1)
+		syncSignalsOnUI()
 	})
-	ctx.OnWindowShortcut(0, ui.KeyUp, func() {
-		if c.isComposing() {
+	ui.Shortcut(0, ui.KeyUp, func() {
+		if isComposing() {
 			return
 		}
 		c.MoveSelection(-1)
+		syncSignalsOnUI()
 	})
-	ctx.OnWindowShortcut(0, ui.KeyEnter, func() {
-		if c.isComposing() {
+	ui.Shortcut(0, ui.KeyPageDown, func() {
+		if isComposing() {
+			return
+		}
+		c.moveSelection(pageJumpStep, false)
+		syncSignalsOnUI()
+	})
+	ui.Shortcut(0, ui.KeyPageUp, func() {
+		if isComposing() {
+			return
+		}
+		c.moveSelection(-pageJumpStep, false)
+		syncSignalsOnUI()
+	})
+	ui.Shortcut(0, ui.KeyTab, func() {
+		if isComposing() {
+			return
+		}
+		if c.completeSelectedTrigger() {
+			syncSignalsOnUI()
+		}
+	})
+	ui.Shortcut(0, ui.KeyEnter, func() {
+		if isComposing() {
 			return
 		}
 		c.runSelectedPrimary()
+		syncSignalsOnUI()
 	})
-	ctx.OnWindowShortcut(ui.Cmd, ui.KeyEnter, func() {
-		if c.isComposing() {
+	ui.Shortcut(ui.Cmd, ui.KeyEnter, func() {
+		if isComposing() {
 			return
 		}
 		c.runSelectedOpenParent()
 	})
-	ctx.OnWindowShortcut(ui.Cmd|ui.Shift, ui.KeyC, func() {
-		if c.isComposing() {
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyC, func() {
+		if isComposing() {
 			return
 		}
 		c.runSelectedCopyPath()
 	})
 
-	ui.Column(ctx).Fill().Padding(6).Children(func() {
-		ui.Column(ctx).
-			Fill().
-			Radius(14).
-			Background(tk.BgContainer).
-			Border(1, tk.Border).
-			Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, 0.14)).
-			Clip().
-			Children(func() {
-				c.renderSearchBar(ctx, tk, snap)
-				if snap.expanded {
-					mygoui.ShimmerBar(ctx, "launcher-search", snap.isSearching, tk.Primary)
-					c.renderBody(ctx, tk, snap)
-					mygoui.DividerH(ctx)
-					c.renderFooter(ctx, tk, snap)
-				} else if snap.isSearching {
-					mygoui.ShimmerBar(ctx, "launcher-search-collapsed", true, tk.Primary)
-				}
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(6)).Children(func() {
+		card := ui.Column().Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Radius(14),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border),
+			s.Shadow(s.BoxShadow{
+				Y:     8,
+				Blur:  24,
+				Color: s.LightDark(s.RGBA(0, 0, 0, 0.14), s.RGBA(0, 0, 0, 0.42)),
+			}),
+			s.Overflow(s.Clip),
+		)
+		if ctx.NativeGlassSupported() {
+			card.Material(glass.Glass{
+				Clarity: 0.42,
+				Tint:    s.LightDark(s.RGBA(255, 255, 255, 0.72), s.RGBA(24, 26, 32, 0.76)),
+				Native:  true,
 			})
-	})
-}
-
-func (c *Controller) renderSearchBar(ctx *ui.Context, tk *theme.Tokens, snap renderSnapshot) {
-	ui.Row(ctx).
-		Height(70).
-		Padding(12, 18).
-		Gap(12).
-		AlignItems(ui.Center).
-		Background(tk.BgContainer).
-		Shrink(0).
-		Children(func() {
-			searchIconColor := tk.TextTertiary
-			if snap.isSearching {
-				searchIconColor = tk.Primary
-			}
-			ui.Icon(ctx, lucide.Search()).Size(19, 19).TextColor(searchIconColor).Shrink(0)
-
-			input := ui.TextInputBase(ctx.Key("launcher-search-input"), &c.renderQuery).
-				Placeholder("搜索，或输入命令：jsondiff / hosts / clip token / wf ...").
-				PlaceholderColor(tk.TextPlaceholder).
-				FontSize(16).
-				TextColor(tk.Text).
-				FocusRing(false).
-				Grow(1).
-				MinWidth(0)
-
-			composing := input.Composing()
-			c.mu.Lock()
-			c.composing = composing
-			c.mu.Unlock()
-
-			input.OnTextKey(func(k ui.TextKey) bool {
-				if c.isComposing() {
-					return false
-				}
-				if k.Mods == ui.Cmd && k.Key == ui.KeyEnter {
-					return c.runSelectedOpenParent()
-				}
-				if k.Mods == (ui.Cmd|ui.Shift) && k.Key == ui.KeyC {
-					return c.runSelectedCopyPath()
-				}
-				if k.Mods != 0 {
-					return false
-				}
-				switch k.Key {
-				case ui.KeyDown:
-					c.MoveSelection(1)
-					return true
-				case ui.KeyUp:
-					c.MoveSelection(-1)
-					return true
-				case ui.KeyEnter:
-					c.runSelectedPrimary()
-					return true
-				case ui.KeyEscape:
-					c.ClearTransientState()
-					c.requestHide()
-					return true
-				}
-				return false
-			})
-
-			if snap.wantFocus {
-				input.Focus()
-			}
-			if snap.wantSelectAll {
-				if n := utf8.RuneCountInString(c.renderQuery); n > 0 {
-					input.SetTextSelection(0, n)
-				}
-			} else if snap.wantCaretEnd {
-				n := utf8.RuneCountInString(c.renderQuery)
-				input.SetTextSelection(n, n)
-			}
-
-			if input.Changed() {
-				next := c.renderQuery
-				c.handleQueryChanged(next)
-			}
-
-			display.Hotkey(ctx, snap.hotkey, display.HotkeyProps{
-				Variant: display.HotkeyFilled,
-				Compact: true,
-			})
-		})
-}
-
-func (c *Controller) renderBody(ctx *ui.Context, tk *theme.Tokens, snap renderSnapshot) {
-	ui.Row(ctx).Grow(1).MinHeight(0).AlignItems(ui.Stretch).Clip().Children(func() {
-		c.renderLeftPane(ctx, tk, snap)
-		mygoui.DividerV(ctx)
-		c.renderRightPane(ctx, tk, snap)
-	})
-}
-
-func (c *Controller) renderLeftPane(ctx *ui.Context, tk *theme.Tokens, snap renderSnapshot) {
-	countLabel := fmt.Sprintf("%d", len(snap.results))
-	emptyMsg := "没有找到匹配线索"
-	if snap.isSearching && len(snap.results) == 0 {
-		countLabel = "搜索中..."
-		emptyMsg = "正在搜索线索..."
-	}
-
-	ui.Column(ctx).
-		WidthPercent(52).
-		AlignSelf(ui.Stretch).
-		MinHeight(0).
-		Padding(14, 14, 14, 18).
-		Gap(4).
-		Background(tk.BgLayout).
-		Clip().
-		Children(func() {
-			ui.Row(ctx).
-				AlignItems(ui.Center).
-				Padding(2, 6, 8, 6).
-				Shrink(0).
-				Children(func() {
-					ui.Text(ctx, "搜索结果").FontSize(12).FontWeight(600).TextColor(tk.Text).Grow(1).SingleLine()
-					display.Tag(ctx, countLabel, display.TagProps{
-						Variant: display.TagFilled,
-						Size:    theme.Small,
-					})
-				})
-
-			if len(snap.results) == 0 {
-				ui.Column(ctx).
-					Grow(1).
-					AlignItems(ui.Center).
-					Justify(ui.Center).
-					Gap(8).
-					Children(func() {
-						ui.Icon(ctx, lucide.Search()).Size(22, 22).TextColor(tk.TextTertiary)
-						ui.Text(ctx, emptyMsg).FontSize(13).TextColor(tk.TextSecondary).SingleLine()
-					})
-				return
-			}
-
-			ui.Scroll(ctx).Grow(1).MinHeight(0).Children(func() {
-				ui.Column(ctx).Gap(2).AlignSelf(ui.Stretch).Children(func() {
-					for i := range snap.results {
-						r := snap.results[i]
-						isSelected := r.ID == snap.selectedID
-						rowKey := r.ID
-						if rowKey == "" {
-							rowKey = fmt.Sprintf("row-%d", i)
-						}
-						row := c.renderResultRow(ctx, tk, rowKey, snap.query, r, isSelected)
-						if isSelected && snap.scrollToSelected {
-							row.ScrollIntoView()
-						}
-					}
-				})
-			})
-		})
-}
-
-func (c *Controller) renderResultRow(ctx *ui.Context, tk *theme.Tokens, rowKey string, query string, r contracts.SearchResult, selected bool) ui.Element {
-	row := ui.Row(ctx.Key(rowKey)).
-		Padding(7, 10, 7, 8).
-		Gap(9).
-		AlignItems(ui.Center).
-		AlignSelf(ui.Stretch).
-		Radius(8).
-		Cursor(ui.CursorPointer)
-
-	bg := ui.Transparent
-	if selected {
-		bg = tk.PrimaryBg
-	} else if row.Hovered() {
-		bg = tk.FillQuaternary
-	}
-	row.Background(bg)
-	if selected {
-		row.Border(1, tk.PrimaryBorder)
-	} else {
-		row.Border(1, ui.Transparent)
-	}
-
-	title := mygoui.SingleLineText(r.Title)
-	subtitle := mygoui.SingleLineText(r.Subtitle)
-
-	row.Children(func() {
-		if selected {
-			mygoui.AccentPill(ctx, tk.Primary, 20)
-		} else {
-			ui.Box(ctx).Width(3).Height(20).Shrink(0)
 		}
 
-		ui.Row(ctx).
-			Size(32, 32).
-			AlignItems(ui.Center).
-			Justify(ui.Center).
-			Radius(8).
-			Background(tk.BgContainer).
-			Border(1, tk.BorderSecondary).
-			Shrink(0).
-			Children(func() {
-				if bmp := c.resolveIconBitmap(r); bmp != nil {
-					ui.Image(ctx, bmp).Fit(ui.Contain).Size(22, 22)
-				} else {
-					vis := resultIconVisual(r, tk)
-					ui.Icon(ctx, vis.glyph).Size(18, 18).TextColor(vis.color)
+		card.Children(func() {
+			// Search Bar
+			ui.Row().Style(
+				s.Height(70),
+				s.Padding(12, 18),
+				s.Gap(12),
+				s.Align(s.Center),
+				s.Background(s.Palette.Surface),
+				s.NoShrink(true),
+			).Children(func() {
+				ui.Icon(lucide.Search()).Style(
+					s.Width(19),
+					s.Height(19),
+					s.NoShrink(true),
+					s.TextColor(func() s.Color {
+						if isSearchingSig.Get() {
+							return s.Palette.Accent
+						}
+						return s.Palette.TextMuted
+					}),
+				)
+
+				inputEl = ui.TextInputBase(querySig).
+					Placeholder("搜索，或输入命令：jsondiff / hosts / clip token / wf ...").
+					OnTextKey(func(k ui.TextKey) bool {
+						if isComposing() {
+							return false
+						}
+						if k.Mods == ui.Cmd && k.Key == ui.KeyEnter {
+							return c.runSelectedOpenParent()
+						}
+						if k.Mods == (ui.Cmd|ui.Shift) && k.Key == ui.KeyC {
+							return c.runSelectedCopyPath()
+						}
+						if k.Mods != 0 {
+							return false
+						}
+						switch k.Key {
+						case ui.KeyDown:
+							c.MoveSelection(1)
+							syncSignalsOnUI()
+							return true
+						case ui.KeyUp:
+							c.MoveSelection(-1)
+							syncSignalsOnUI()
+							return true
+						case ui.KeyPageDown:
+							c.moveSelection(pageJumpStep, false)
+							syncSignalsOnUI()
+							return true
+						case ui.KeyPageUp:
+							c.moveSelection(-pageJumpStep, false)
+							syncSignalsOnUI()
+							return true
+						case ui.KeyTab:
+							if c.completeSelectedTrigger() {
+								syncSignalsOnUI()
+								return true
+							}
+							return false
+						case ui.KeyEnter:
+							c.runSelectedPrimary()
+							syncSignalsOnUI()
+							return true
+						case ui.KeyEscape:
+							c.handleEscape()
+							syncSignalsOnUI()
+							return true
+						}
+						return false
+					}).
+					OnChange(func() {
+						c.handleQueryChanged(querySig.Peek())
+						syncSignalsOnUI()
+					})
+
+				inputElem := inputEl.FocusRing(false).Style(
+					s.FontSize(16),
+					s.TextColor(s.Palette.Text),
+					s.PlaceholderColor(s.Palette.TextMuted),
+					s.Background(s.Transparent),
+					s.BorderWidth(0),
+					s.Grow(1),
+					s.MinWidth(0),
+				)
+				if initSnap.wantFocus {
+					inputElem.AutoFocus()
 				}
+
+				ui.Row().Style(
+					s.Padding(3, 8),
+					s.Radius(6),
+					s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.045), s.RGBA(255, 255, 255, 0.08))),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Border),
+					s.Align(s.Center),
+					s.NoShrink(true),
+				).Children(func() {
+					ui.Text(hotkeySig).Style(
+						s.Font(mygoui.MonoFont),
+						s.FontSize(11),
+						s.FontWeight(s.Semibold),
+						s.TextColor(s.Palette.TextMuted),
+						s.NoWrap(true),
+					)
+				})
 			})
 
-		ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-			if spans := highlightTitleSpans(title, query, tk); len(spans) > 0 {
-				ui.RichText(ctx, spans...).FontSize(13.5).SingleLine().Ellipsis("…")
-			} else {
-				ui.Text(ctx, title).FontSize(13.5).FontWeight(600).TextColor(tk.Text).SingleLine().Ellipsis("…")
-			}
-			if subtitle != "" {
-				ui.Text(ctx, subtitle).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
-			}
+			// Expanded body or collapsed shimmer bar
+			ui.Show(expandedSig, func() {
+				mygoui.ShimmerBar(isSearchingSig, s.Palette.Accent)
+
+				// Body: Left virtualized list + Right preview pane
+				ui.Row().Style(
+					s.Grow(1),
+					s.MinHeight(0),
+					s.Align(s.Stretch),
+					s.Overflow(s.Clip),
+				).Children(func() {
+					c.renderLeftPane(querySig, resultsSig, selectedIDSig, isSearchingSig, iconVersionSig, &listEl, syncSignalsOnUI)
+					mygoui.DividerV()
+					c.renderRightPane(ctx, previewSig, iconVersionSig, syncSignalsOnUI)
+				})
+
+				mygoui.DividerH()
+				c.renderFooter(selectedSig, previewSig, lastActionSig, confirmSig, elapsedMsSig)
+			}, func() {
+				ui.Show(isSearchingSig, func() {
+					mygoui.ShimmerBar(isSearchingSig, s.Palette.Accent)
+				})
+			})
 		})
 	})
 
-	if row.DoubleClicked() {
-		copied := r
-		c.selectResult(copied)
-		c.runPrimaryOrCommand(&copied)
-	} else if row.Clicked() {
-		copied := r
-		c.selectResult(copied)
+	if initSnap.wantSelectAll || initSnap.wantCaretEnd {
+		q := initSnap.query
+		selAll := initSnap.wantSelectAll
+		caretEnd := initSnap.wantCaretEnd
+		ctx.Post(func() {
+			applyInputSelection(q, false, selAll, caretEnd)
+		})
 	}
-	return row
 }
 
-func (c *Controller) renderRightPane(ctx *ui.Context, tk *theme.Tokens, snap renderSnapshot) {
-	pv := snap.preview
-	ui.Column(ctx).
-		Grow(1).
-		MinWidth(0).
-		AlignSelf(ui.Stretch).
-		MinHeight(0).
-		Padding(16, 18).
-		Background(tk.BgContainer).
-		Clip().
-		Children(func() {
+func (c *Controller) renderLeftPane(
+	querySig *ui.Signal[string],
+	resultsSig *ui.Signal[[]launcherRowItem],
+	selectedIDSig *ui.Signal[string],
+	isSearchingSig *ui.Signal[bool],
+	iconVersionSig *ui.Signal[uint64],
+	activeListOut **ui.ListElement[launcherRowItem, string],
+	syncSignalsOnUI func(),
+) {
+	countLabel := ui.NewMemoFunc(func() string {
+		n := len(resultsSig.Get())
+		if n == 0 && isSearchingSig.Get() {
+			return "搜索中..."
+		}
+		return fmt.Sprintf("%d", n)
+	}, nil)
+
+	emptyMsg := ui.NewMemoFunc(func() string {
+		if isSearchingSig.Get() {
+			return "正在搜索线索..."
+		}
+		return "没有找到匹配线索"
+	}, nil)
+
+	hasResults := ui.NewMemo(func() bool {
+		return len(resultsSig.Get()) > 0
+	})
+
+	ui.Column().Style(
+		s.Width(s.Percent(52)),
+		s.AlignSelf(s.Stretch),
+		s.MinHeight(0),
+		s.Padding(14, 14, 14, 18),
+		s.Gap(4),
+		s.Background(s.Palette.Background),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		ui.Row().Style(
+			s.Align(s.Center),
+			s.Padding(2, 6, 8, 6),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.Text("搜索结果").Style(
+				s.FontSize(12),
+				s.FontWeight(s.Semibold),
+				s.TextColor(s.Palette.Text),
+				s.Grow(1),
+				s.NoWrap(true),
+			)
+			ui.Row().Style(
+				s.Padding(2, 7),
+				s.Radius(5),
+				s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.05), s.RGBA(255, 255, 255, 0.08))),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.Border),
+				s.Align(s.Center),
+				s.NoShrink(true),
+			).Children(func() {
+				ui.Text(countLabel).Style(
+					s.FontSize(11),
+					s.FontWeight(s.Medium),
+					s.TextColor(s.Palette.TextMuted),
+					s.NoWrap(true),
+				)
+			})
+		})
+
+		ui.Show(hasResults, func() {
+			list := ui.List(resultsSig, func(item launcherRowItem) string {
+				return item.Key
+			}, func(item launcherRowItem, r ui.ListRow) {
+				c.renderResultRow(item, r, querySig, iconVersionSig)
+			}).
+				RowHeight(listRowHeight).
+				Select(selectedIDSig).
+				RowLabel(func(item launcherRowItem) string {
+					return mygoui.SingleLineText(item.Result.Title)
+				}).
+				KeepAccent().
+				SelectionColor(s.Palette.Accent.Alpha(0.11)).
+				SelectionTextColor(s.Palette.Text).
+				RowStyle(s.Of(
+					s.Radius(8),
+					s.Cursor(s.CursorPointer),
+				)).
+				OnActivate(func(item launcherRowItem) {
+					copied := item.Result
+					c.selectResult(copied)
+					c.runPrimaryOrCommand(&copied)
+					syncSignalsOnUI()
+				})
+
+			list.OnChange(func() {
+				if c.selectByID(selectedIDSig.Peek()) {
+					syncSignalsOnUI()
+				}
+			})
+			list.Style(
+				s.Grow(1),
+				s.MinHeight(0),
+				s.AlignSelf(s.Stretch),
+			)
+
+			*activeListOut = list
+			ui.OnCleanup(func() {
+				if *activeListOut == list {
+					*activeListOut = nil
+				}
+			})
+		}, func() {
+			ui.Column().Style(
+				s.Grow(1),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.Gap(8),
+			).Children(func() {
+				ui.Icon(lucide.Search()).Style(s.Width(22), s.Height(22), s.TextColor(s.Palette.TextMuted))
+				ui.Text(emptyMsg).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+			})
+		})
+	})
+}
+
+func (c *Controller) renderResultRow(
+	item launcherRowItem,
+	r ui.ListRow,
+	querySig *ui.Signal[string],
+	iconVersionSig *ui.Signal[uint64],
+) {
+	res := item.Result
+	title := mygoui.SingleLineText(res.Title)
+	subtitle := mygoui.SingleLineText(res.Subtitle)
+
+	titleSpans := ui.NewMemoFunc(func() []ui.Span {
+		q := querySig.Get()
+		if spans := highlightTitleSpans(title, q, nil); len(spans) > 0 {
+			return spans
+		}
+		return []ui.Span{{
+			Text:  title,
+			Style: s.Of(s.TextColor(s.Palette.Text), s.FontWeight(s.Semibold)),
+		}}
+	}, nil)
+
+	ui.Row().Style(
+		s.Width(s.Fill),
+		s.Height(listRowHeight),
+		s.Padding(6, 10, 6, 8),
+		s.Gap(9),
+		s.Align(s.Center),
+		s.Radius(8),
+		s.BorderWidth(1),
+		s.BorderColor(func() s.Color {
+			if r.Selected() {
+				return s.Palette.Accent.Alpha(0.35)
+			}
+			return s.Transparent
+		}),
+		s.Hover(s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.03), s.RGBA(255, 255, 255, 0.04)))),
+	).Children(func() {
+		ui.Show(r.Selected, func() {
+			mygoui.AccentPill(s.Palette.Accent, 20)
+		}, func() {
+			ui.Box().Style(s.Width(3), s.Height(20), s.NoShrink(true))
+		})
+
+		ui.Row().Style(
+			s.Width(32),
+			s.Height(32),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Radius(8),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border.Alpha(0.7)),
+			s.NoShrink(true),
+		).Children(func() {
+			if hasShellIconAsset(res) {
+				ui.Dynamic(func() {
+					_ = iconVersionSig.Get()
+					if bmp := c.cachedIconBitmap(res); bmp != nil {
+						ui.Image(bmp).Fit(ui.Contain).Style(s.Width(22), s.Height(22))
+					} else {
+						vis := resultIconVisual(res, nil)
+						ui.Icon(vis.glyph).Style(s.Width(18), s.Height(18), s.TextColor(vis.color))
+					}
+				})
+			} else {
+				vis := resultIconVisual(res, nil)
+				ui.Icon(vis.glyph).Style(s.Width(18), s.Height(18), s.TextColor(vis.color))
+			}
+		})
+
+		ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+			ui.Spans(titleSpans).Style(
+				s.FontSize(13.5),
+				s.SingleLine(true),
+				s.Ellipsis("…"),
+			)
+			if subtitle != "" {
+				ui.Text(subtitle).Style(
+					s.FontSize(11.5),
+					s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true),
+					s.Ellipsis("…"),
+				)
+			}
+		})
+	})
+}
+
+func (c *Controller) renderRightPane(
+	ctx *ui.Context,
+	previewSig *ui.Signal[previewState],
+	iconVersionSig *ui.Signal[uint64],
+	syncSignalsOnUI func(),
+) {
+	ui.Column().Style(
+		s.Grow(1),
+		s.MinWidth(0),
+		s.AlignSelf(s.Stretch),
+		s.MinHeight(0),
+		s.Padding(16, 18),
+		s.Background(s.Palette.Surface),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		ui.Dynamic(func() {
+			pv := previewSig.Get()
 			if !pv.hasSelected {
 				emptyMsg := pv.emptyPreview
 				if emptyMsg == "" {
 					emptyMsg = "输入关键词或选择左侧结果查看预览"
 				}
-				ui.Column(ctx).
-					Grow(1).
-					AlignItems(ui.Center).
-					Justify(ui.Center).
-					Gap(8).
-					Children(func() {
-						ui.Icon(ctx, lucide.Search()).Size(24, 24).TextColor(tk.TextTertiary)
-						ui.Text(ctx, emptyMsg).FontSize(13).FontWeight(500).TextColor(tk.Text).SingleLine()
-						ui.Text(ctx, "支持文件、应用、剪贴板、截图、工作流与内置命令").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
-					})
+				ui.Column().Style(
+					s.Grow(1),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Gap(8),
+				).Children(func() {
+					ui.Icon(lucide.Search()).Style(s.Width(24), s.Height(24), s.TextColor(s.Palette.TextMuted))
+					ui.Text(emptyMsg).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.NoWrap(true))
+					ui.Text("支持文件、应用、剪贴板、截图、工作流与内置命令").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+				})
 				return
 			}
 
-			ui.Column(ctx).Gap(12).Grow(1).MinHeight(0).Children(func() {
+			ui.Column().Style(s.Gap(12), s.Grow(1), s.MinHeight(0), s.AlignSelf(s.Stretch)).Children(func() {
 				// Preview Header
-				ui.Row(ctx).Gap(12).AlignItems(ui.Center).Shrink(0).Children(func() {
-					ui.Row(ctx).
-						Size(42, 42).
-						AlignItems(ui.Center).
-						Justify(ui.Center).
-						Radius(10).
-						Background(tk.FillQuaternary).
-						Border(1, tk.BorderSecondary).
-						Shrink(0).
-						Children(func() {
-							if pv.headerBmp != nil {
-								ui.Image(ctx, pv.headerBmp).Fit(ui.Contain).Size(28, 28)
-							} else {
-								glyph := pv.headerGlyph
-								if glyph == nil {
-									glyph = lucide.FileText()
-								}
-								color := tk.Primary
-								if pv.hasHeaderColor {
-									color = pv.headerColor
-								}
-								ui.Icon(ctx, glyph).Size(22, 22).TextColor(color)
+				ui.Row().Style(s.Gap(12), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+					ui.Row().Style(
+						s.Width(42),
+						s.Height(42),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Radius(10),
+						s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.035), s.RGBA(255, 255, 255, 0.06))),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Border.Alpha(0.75)),
+						s.NoShrink(true),
+					).Children(func() {
+						ui.Dynamic(func() {
+							_ = iconVersionSig.Get()
+							bmp := pv.headerBmp
+							if bmp == nil {
+								bmp = c.cachedIconBitmap(pv.result)
 							}
+							if bmp != nil {
+								ui.Image(bmp).Fit(ui.Contain).Style(s.Width(28), s.Height(28))
+								return
+							}
+							tk := mygoui.TokensFrom(ctx.Theme())
+							vis := resultIconVisual(pv.result, tk)
+							glyph := vis.glyph
+							if glyph == nil {
+								glyph = lucide.FileText()
+							}
+							col := vis.color
+							if !col.IsSet() {
+								col = s.Palette.Accent
+							}
+							ui.Icon(glyph).Style(s.Width(22), s.Height(22), s.TextColor(col))
 						})
+					})
 
-					ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-						ui.Text(ctx, pv.title).FontSize(15).FontWeight(600).TextColor(tk.Text).SingleLine().Ellipsis("…")
+					ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+						ui.Text(pv.title).Style(
+							s.FontSize(15),
+							s.FontWeight(s.Semibold),
+							s.TextColor(s.Palette.Text),
+							s.SingleLine(true),
+							s.Ellipsis("…"),
+						)
 						if pv.subtitle != "" {
-							ui.Text(ctx, pv.subtitle).FontSize(12).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
+							ui.Text(pv.subtitle).Style(
+								s.FontSize(12),
+								s.TextColor(s.Palette.TextMuted),
+								s.SingleLine(true),
+								s.Ellipsis("…"),
+							)
 						}
 					})
 				})
 
-				mygoui.DividerH(ctx)
+				mygoui.DividerH()
 
 				// Scrollable preview body
-				ui.Scroll(ctx).Grow(1).MinHeight(0).Children(func() {
-					ui.Column(ctx).Gap(10).Padding(0, 2, 4, 0).AlignSelf(ui.Stretch).Children(func() {
+				ui.ScrollView().Style(s.Grow(1), s.MinHeight(0), s.AlignSelf(s.Stretch)).Children(func() {
+					ui.Column().Style(
+						s.Gap(10),
+						s.Padding(0, 2, 4, 0),
+						s.AlignSelf(s.Stretch),
+					).Children(func() {
 						if pv.showImage && pv.imageBmp != nil {
-							ui.Column(ctx).
-								Padding(8).
-								Radius(tk.BorderRadius).
-								Background(tk.BgLayout).
-								Border(1, tk.BorderSecondary).
-								AlignSelf(ui.Stretch).
-								Shrink(0).
-								Children(func() {
-									ui.Image(ctx, pv.imageBmp).
-										Fit(ui.Contain).
-										Height(124).
-										WidthPercent(100).
-										Radius(8)
-								})
+							ui.Column().Style(
+								s.Padding(8),
+								s.Radius(8),
+								s.Background(s.Palette.Background),
+								s.BorderWidth(1),
+								s.BorderColor(s.Palette.Border.Alpha(0.75)),
+								s.AlignSelf(s.Stretch),
+								s.NoShrink(true),
+							).Children(func() {
+								ui.Image(pv.imageBmp).Fit(ui.Contain).Style(
+									s.Height(124),
+									s.Width(s.Percent(100)),
+									s.Radius(8),
+								)
+							})
 						} else if pv.showImageHint {
-							ui.Row(ctx).
-								Padding(12).
-								Gap(8).
-								AlignItems(ui.Center).
-								Justify(ui.Center).
-								Radius(tk.BorderRadius).
-								Background(tk.BgLayout).
-								Border(1, tk.BorderSecondary).
-								AlignSelf(ui.Stretch).
-								Shrink(0).
-								Children(func() {
-									ui.Icon(ctx, lucide.Image()).Size(16, 16).TextColor(tk.TextTertiary).Shrink(0)
-									ui.Text(ctx, mygoui.SingleLineText(pv.imageHint)).FontSize(12).TextColor(tk.TextSecondary).SingleLine()
-								})
+							ui.Row().Style(
+								s.Padding(12),
+								s.Gap(8),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.Radius(8),
+								s.Background(s.Palette.Background),
+								s.BorderWidth(1),
+								s.BorderColor(s.Palette.Border.Alpha(0.75)),
+								s.AlignSelf(s.Stretch),
+								s.NoShrink(true),
+							).Children(func() {
+								ui.Icon(lucide.Image()).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+								ui.Text(mygoui.SingleLineText(pv.imageHint)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+							})
 						}
 
 						if pv.showText {
 							if mygoui.LooksLikeJSON(pv.text) {
-								mygoui.JSONBlock(ctx.Key("preview-json"), pv.text, 12.5)
+								textCopy := pv.text
+								mygoui.JSONBlock(func() string { return textCopy }, 12.5)
 							} else {
-								ui.Column(ctx).
-									Padding(12).
-									Radius(tk.BorderRadius).
-									Background(tk.BgLayout).
-									Border(1, tk.BorderSecondary).
-									AlignSelf(ui.Stretch).
-									Shrink(0).
-									Children(func() {
-										ui.Text(ctx, pv.text).
-											Font("monospace").
-											FontSize(12.5).
-											TextColor(tk.Text).
-											AlignSelf(ui.Stretch)
-									})
+								ui.Column().Style(
+									s.Padding(12),
+									s.Radius(8),
+									s.Background(s.Palette.Background),
+									s.BorderWidth(1),
+									s.BorderColor(s.Palette.Border.Alpha(0.75)),
+									s.AlignSelf(s.Stretch),
+									s.NoShrink(true),
+								).Children(func() {
+									ui.Text(pv.text).Style(
+										s.Font(mygoui.MonoFont),
+										s.FontSize(12.5),
+										s.TextColor(s.Palette.Text),
+										s.AlignSelf(s.Stretch),
+									)
+								})
 							}
 						}
 
 						if pv.cmdUsage != "" {
-							ui.Column(ctx).
-								Padding(10, 12).
-								Gap(8).
-								Radius(tk.BorderRadius).
-								Background(tk.PrimaryBg).
-								Border(1, tk.PrimaryBorder).
-								AlignSelf(ui.Stretch).
-								Shrink(0).
-								Children(func() {
-									ui.Row(ctx).Gap(6).AlignItems(ui.Center).Children(func() {
-										ui.Icon(ctx, lucide.Terminal()).Size(14, 14).TextColor(tk.Primary).Shrink(0)
-										ui.Text(ctx, mygoui.SingleLineText(pv.cmdUsage)).
-											Font("monospace").
-											FontSize(12).
-											FontWeight(600).
-											TextColor(tk.Text).
-											Grow(1).
-											MinWidth(0).
-											SingleLine()
-									})
-									if len(pv.examples) > 0 {
-										ui.Row(ctx).Gap(6).Wrap().Children(func() {
-											for i, ex := range pv.examples {
-												example := ex
-												btn := action.Button(ctx.Key(i), example, action.ButtonProps{
-													Variant: action.Default,
-													Size:    theme.Small,
-												})
-												if btn.Clicked() {
-													c.applyCommandSuggestion(example)
-												}
-											}
-										})
-									}
+							ui.Column().Style(
+								s.Padding(10, 12),
+								s.Gap(8),
+								s.Radius(8),
+								s.Background(s.Palette.Accent.Alpha(0.08)),
+								s.BorderWidth(1),
+								s.BorderColor(s.Palette.Accent.Alpha(0.28)),
+								s.AlignSelf(s.Stretch),
+								s.NoShrink(true),
+							).Children(func() {
+								ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+									ui.Icon(lucide.Terminal()).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+									ui.Text(mygoui.SingleLineText(pv.cmdUsage)).Style(
+										s.Font(mygoui.MonoFont),
+										s.FontSize(12),
+										s.FontWeight(s.Semibold),
+										s.TextColor(s.Palette.Text),
+										s.Grow(1),
+										s.MinWidth(0),
+										s.NoWrap(true),
+									)
 								})
+								if len(pv.examples) > 0 {
+									ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
+										for _, ex := range pv.examples {
+											example := ex
+											mygoui.Button(example, mygoui.ButtonProps{
+												Variant: mygoui.BtnDefault,
+												Size:    mygoui.SizeSmall,
+												OnClick: func() {
+													c.applyCommandSuggestion(example)
+													syncSignalsOnUI()
+												},
+											})
+										}
+									})
+								}
+							})
 						}
 
 						if len(pv.metaRows) > 0 {
-							ui.Column(ctx).Gap(6).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
+							ui.Column().Style(s.Gap(6), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
 								for i, row := range pv.metaRows {
 									if i >= maxMetaSlots {
 										break
 									}
-									mygoui.MetaRow(ctx, row.Label, row.Value)
+									mygoui.MetaRow(row.Label, row.Value)
 								}
 							})
 						}
@@ -800,89 +1233,183 @@ func (c *Controller) renderRightPane(ctx *ui.Context, tk *theme.Tokens, snap ren
 				})
 			})
 		})
+	})
 }
 
-func (c *Controller) renderFooter(ctx *ui.Context, tk *theme.Tokens, snap renderSnapshot) {
-	statusText := fmt.Sprintf("搜索耗时 %d 毫秒", snap.elapsedMs)
-	statusColor := tk.TextSecondary
-	if snap.lastAction != nil {
-		statusText = mygoui.SingleLineText(snap.lastAction.Message)
-		switch {
-		case snap.lastAction.RequiresConfirmation:
-			statusColor = tk.WarningText
-		case !snap.lastAction.OK:
-			statusColor = tk.ErrorText
-		default:
-			statusColor = tk.PrimaryText
+func (c *Controller) renderFooter(
+	selectedSig *ui.Signal[*contracts.SearchResult],
+	previewSig *ui.Signal[previewState],
+	lastActionSig *ui.Signal[*contracts.ActionResult],
+	confirmSig *ui.Signal[string],
+	elapsedMsSig *ui.Signal[int64],
+) {
+	statusText := ui.NewMemoFunc(func() string {
+		if la := lastActionSig.Get(); la != nil {
+			return mygoui.SingleLineText(la.Message)
 		}
-	} else if snap.selected != nil && len(snap.selected.Actions) > 0 {
-		statusText += "  ·  按 Enter " + mygoui.SingleLineText(snap.selected.Actions[0].Label)
+		text := fmt.Sprintf("搜索耗时 %d 毫秒", elapsedMsSig.Get())
+		if sel := selectedSig.Get(); sel != nil && len(sel.Actions) > 0 {
+			text += "  ·  按 Enter " + mygoui.SingleLineText(sel.Actions[0].Label)
+		}
+		return text
+	}, nil)
+
+	statusColor := func() s.Color {
+		if la := lastActionSig.Get(); la != nil {
+			switch {
+			case la.RequiresConfirmation:
+				return s.Palette.Warning
+			case !la.OK:
+				return s.Palette.Danger
+			default:
+				return s.Palette.Accent
+			}
+		}
+		if confirmSig.Get() != "" {
+			return s.Palette.Warning
+		}
+		return s.Palette.TextMuted
 	}
 
-	ui.Row(ctx).
-		Height(46).
-		Padding(0, 18).
-		Gap(12).
-		AlignItems(ui.Center).
-		Background(tk.BgLayout).
-		Shrink(0).
-		Children(func() {
-			ui.Text(ctx, statusText).
-				FontSize(12).
-				TextColor(statusColor).
-				Grow(1).
-				MinWidth(0).
-				SingleLine()
+	ui.Row().Style(
+		s.Height(46),
+		s.Padding(0, 18),
+		s.Gap(12),
+		s.Align(s.Center),
+		s.Background(s.Palette.Background),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Text(statusText).Style(
+			s.FontSize(12),
+			s.TextColor(statusColor),
+			s.Grow(1),
+			s.MinWidth(0),
+			s.SingleLine(true),
+			s.Ellipsis("…"),
+		)
 
-			if len(snap.preview.actions) > 0 {
-				ui.Row(ctx).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-					limit := min(len(snap.preview.actions), maxActionSlots)
-					for i := limit - 1; i >= 0; i-- {
-						idx := i
-						act := snap.preview.actions[idx]
-						isPrimary := idx == 0
-						variant := action.Default
-						if isPrimary {
-							variant = action.Primary
-						}
-						btnCtx := ctx.Key(idx)
-						btn := action.StyleButton(btnCtx, ui.ButtonBase(btnCtx), "", action.ButtonProps{
-							Variant: variant,
-							Size:    theme.Small,
-						}).Label(act.Label)
-						shortcutHint := actionShortcutHint(act, isPrimary)
-						btn.Children(func() {
-							ui.Text(btnCtx, act.Label).SingleLine()
-							if shortcutHint != "" {
-								mygoui.KbdChip(btnCtx, shortcutHint, isPrimary)
-							}
-						})
-						if btn.Clicked() {
-							go c.triggerAction(act)
-						}
-					}
-				})
+		ui.Dynamic(func() {
+			pv := previewSig.Get()
+			if len(pv.actions) == 0 {
+				return
 			}
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				limit := min(len(pv.actions), maxActionSlots)
+				for i := limit - 1; i >= 0; i-- {
+					idx := i
+					act := pv.actions[idx]
+					isPrimary := idx == 0
+					shortcutHint := actionShortcutHint(act, isPrimary)
+
+					var btnStyle s.Attr
+					if isPrimary {
+						btnStyle = s.Of(
+							s.Background(s.Palette.Accent),
+							s.TextColor(s.Palette.AccentText),
+							s.Hover(s.Background(s.Palette.AccentHover)),
+							s.Pressed(s.Background(s.Palette.AccentPressed)),
+						)
+					} else {
+						btnStyle = s.Of(
+							s.Background(s.Palette.Surface),
+							s.BorderWidth(1),
+							s.BorderColor(s.Palette.Border),
+							s.TextColor(s.Palette.Text),
+							s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)),
+							s.Pressed(s.Background(s.Palette.SurfacePressed)),
+						)
+					}
+
+					btn := ui.ButtonBase().
+						Label(act.Label).
+						OnClick(func() {
+							copied := act
+							go c.triggerAction(copied)
+						}).
+						Style(
+							s.Padding(4, 9),
+							s.Gap(6),
+							s.Radius(6),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.FontSize(12),
+							s.FontWeight(s.Medium),
+							s.NoShrink(true),
+							s.Cursor(s.CursorPointer),
+							btnStyle,
+						)
+					btn.Children(func() {
+						ui.Text(act.Label).Style(s.NoWrap(true))
+						if shortcutHint != "" {
+							mygoui.KbdChip(shortcutHint, isPrimary)
+						}
+					})
+				}
+			})
 		})
+	})
 }
 
-func (c *Controller) resolveIconBitmap(r contracts.SearchResult) *ui.Bitmap {
-	if r.IconAsset == nil || r.IconAsset.Kind != "windows-shell" || r.IconAsset.CacheKey == "" || c.deps.FileSearch == nil {
+func hasShellIconAsset(r contracts.SearchResult) bool {
+	return r.IconAsset != nil && r.IconAsset.Kind == "windows-shell" && r.IconAsset.CacheKey != ""
+}
+
+// cachedIconBitmap returns a cached bitmap immediately if decoded, otherwise
+// schedules an asynchronous off-UI-thread decode without blocking rendering.
+func (c *Controller) cachedIconBitmap(r contracts.SearchResult) *ui.Bitmap {
+	if !hasShellIconAsset(r) || c.deps.FileSearch == nil {
 		return nil
 	}
-	if bmp, ok := c.iconBitmaps.Get(r.IconAsset.CacheKey); ok {
+	cacheKey := r.IconAsset.CacheKey
+	if bmp, ok := c.iconBitmaps.Get(cacheKey); ok {
 		return bmp
 	}
-	pngBytes, ok := c.deps.FileSearch.ResolveFileIconPNG(r.IconAsset.CacheKey)
-	if !ok || len(pngBytes) == 0 {
-		return nil
+	c.requestIconBitmapAsync(cacheKey)
+	return nil
+}
+
+func (c *Controller) requestIconBitmapAsync(cacheKey string) {
+	if cacheKey == "" || c.deps.FileSearch == nil {
+		return
 	}
-	bmp := mygoui.DecodeImageBytes(pngBytes)
-	if bmp == nil {
-		return nil
+	c.mu.Lock()
+	if _, pending := c.iconInFlight[cacheKey]; pending {
+		c.mu.Unlock()
+		return
 	}
-	c.iconBitmaps.Set(r.IconAsset.CacheKey, bmp)
-	return bmp
+	if _, failed := c.iconFailed[cacheKey]; failed {
+		c.mu.Unlock()
+		return
+	}
+	c.iconInFlight[cacheKey] = struct{}{}
+	fs := c.deps.FileSearch
+	c.mu.Unlock()
+
+	go func() {
+		pngBytes, ok := fs.ResolveFileIconPNG(cacheKey)
+		var bmp *ui.Bitmap
+		if ok && len(pngBytes) > 0 {
+			bmp = mygoui.DecodeImageBytes(pngBytes)
+		}
+
+		c.mu.Lock()
+		delete(c.iconInFlight, cacheKey)
+		if bmp != nil {
+			c.iconBitmaps.Set(cacheKey, bmp)
+			c.iconVersion++
+			if c.selected != nil && hasShellIconAsset(*c.selected) && c.selected.IconAsset.CacheKey == cacheKey {
+				c.preview.headerBmp = bmp
+			}
+			c.mu.Unlock()
+			c.scheduleSync()
+			return
+		}
+		if len(c.iconFailed) >= maxIconFailedEntries {
+			c.iconFailed = make(map[string]struct{})
+		}
+		c.iconFailed[cacheKey] = struct{}{}
+		c.mu.Unlock()
+	}()
 }
 
 func (c *Controller) selectResult(sel contracts.SearchResult) {
@@ -899,6 +1426,36 @@ func (c *Controller) selectResult(sel contracts.SearchResult) {
 
 	c.syncPreview(sel)
 	c.updateExpandedAndFooter()
+}
+
+func (c *Controller) selectByID(id string) bool {
+	if id == "" {
+		return false
+	}
+	c.mu.Lock()
+	if id == c.selectedID {
+		c.mu.Unlock()
+		return false
+	}
+	var found *contracts.SearchResult
+	for i := range c.results {
+		if c.results[i].ID == id {
+			copied := c.results[i]
+			found = &copied
+			break
+		}
+	}
+	if found == nil {
+		c.mu.Unlock()
+		return false
+	}
+	c.selected = found
+	c.selectedID = found.ID
+	c.mu.Unlock()
+
+	c.syncPreview(*found)
+	c.updateExpandedAndFooter()
+	return true
 }
 
 func (c *Controller) runSelectedPrimary() {
@@ -945,14 +1502,15 @@ func isCopyPathAction(act contracts.PreviewAction) bool {
 }
 
 func actionShortcutHint(act contracts.PreviewAction, isPrimary bool) string {
-	if sc := strings.TrimSpace(act.Shortcut); sc != "" {
+	sc := strings.TrimSpace(act.Shortcut)
+	if isOpenParentAction(act) && (sc == "" || strings.EqualFold(sc, "ctrl+enter")) {
+		return (ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyEnter}).String()
+	}
+	if isCopyPathAction(act) && (sc == "" || strings.EqualFold(sc, "ctrl+shift+c")) {
+		return (ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyC}).String()
+	}
+	if sc != "" {
 		return sc
-	}
-	if isOpenParentAction(act) {
-		return "Ctrl+Enter"
-	}
-	if isCopyPathAction(act) {
-		return "Ctrl+Shift+C"
 	}
 	if isPrimary {
 		return "Enter"
@@ -988,7 +1546,12 @@ func (c *Controller) handleQueryChanged(query string) {
 			c.searchCancel()
 			c.searchCancel = nil
 		}
+		if c.previewTimer != nil {
+			c.previewTimer.Stop()
+			c.previewTimer = nil
+		}
 		c.searchSeq++
+		c.previewSeq++
 		c.results = nil
 		c.selected = nil
 		c.selectedID = ""
@@ -1004,15 +1567,15 @@ func (c *Controller) handleQueryChanged(query string) {
 
 	c.isSearching = true
 	c.preview.emptyPreview = "正在检索结果..."
-	c.debounceTimer = time.AfterFunc(searchDebounceDelay, func() {
-		c.runSearch(query)
+	c.debounceTimer = time.AfterFunc(fastSearchDebounceDelay, func() {
+		c.runSearch(query, fileSearchDebounceDelay)
 	})
 	c.mu.Unlock()
 
 	c.updateExpandedAndFooter()
 }
 
-func (c *Controller) runSearch(query string) {
+func (c *Controller) runSearch(query string, fileDelay time.Duration) {
 	c.mu.Lock()
 	if c.searchCancel != nil {
 		c.searchCancel()
@@ -1036,7 +1599,7 @@ func (c *Controller) runSearch(query string) {
 
 	go func() {
 		defer cancel()
-		finalResp := svc.SearchWithProgress(ctx, query, func(partial contracts.SearchResponse) {
+		finalResp := svc.SearchWithFileDelay(ctx, query, fileDelay, func(partial contracts.SearchResponse) {
 			c.applySearchResponse(seq, query, partial, false)
 		})
 		if ctx.Err() != nil {
@@ -1099,13 +1662,16 @@ func (c *Controller) applySearchResponse(seq uint64, query string, resp contract
 func (c *Controller) syncPreview(sel contracts.SearchResult) {
 	if sel.ID == "" {
 		c.mu.Lock()
+		if c.previewTimer != nil {
+			c.previewTimer.Stop()
+			c.previewTimer = nil
+		}
 		c.previewSeq++
 		emptyMsg := c.preview.emptyPreview
 		if emptyMsg == "" {
 			emptyMsg = "输入关键词或选择左侧结果查看预览"
 		}
 		c.preview = previewState{
-			headerGlyph:  lucide.FileText(),
 			emptyPreview: emptyMsg,
 		}
 		c.mu.Unlock()
@@ -1128,10 +1694,7 @@ func (c *Controller) syncPreview(sel contracts.SearchResult) {
 	}
 	sub = mygoui.SingleLineText(sub)
 
-	headerBmp := c.resolveIconBitmap(sel)
-	vis := resultIconVisual(sel, nil)
-	headerGlyph := vis.glyph
-	headerColor := vis.color
+	headerBmp := c.cachedIconBitmap(sel)
 
 	showTxt := sel.Type != contracts.ResultFile && sel.Preview.Kind != contracts.PreviewImage && strings.TrimSpace(sel.Preview.Text) != ""
 	txt := ""
@@ -1171,21 +1734,18 @@ func (c *Controller) syncPreview(sel contracts.SearchResult) {
 
 	c.mu.Lock()
 	c.preview = previewState{
-		hasSelected:    true,
-		title:          title,
-		subtitle:       sub,
-		text:           txt,
-		showText:       showTxt,
-		headerBmp:      headerBmp,
-		headerGlyph:    headerGlyph,
-		headerColor:    headerColor,
-		hasHeaderColor: true,
-		headerType:     sel.Type,
-		cmdUsage:       usage,
-		examples:       examples,
-		metaRows:       metaRows,
-		actions:        actions,
-		emptyPreview:   c.preview.emptyPreview,
+		hasSelected:  true,
+		result:       sel,
+		title:        title,
+		subtitle:     sub,
+		text:         txt,
+		showText:     showTxt,
+		headerBmp:    headerBmp,
+		cmdUsage:     usage,
+		examples:     examples,
+		metaRows:     metaRows,
+		actions:      actions,
+		emptyPreview: c.preview.emptyPreview,
 	}
 	c.mu.Unlock()
 
@@ -1194,21 +1754,32 @@ func (c *Controller) syncPreview(sel contracts.SearchResult) {
 
 func (c *Controller) loadPreviewAsync(sel contracts.SearchResult) {
 	c.mu.Lock()
+	if c.previewTimer != nil {
+		c.previewTimer.Stop()
+		c.previewTimer = nil
+	}
 	c.previewSeq++
 	seq := c.previewSeq
+
 	if sel.Type == contracts.ResultFile {
 		c.preview.imageBmp = nil
 		c.preview.showImage = false
 		c.preview.showImageHint = false
 		c.preview.imageHint = ""
-		c.mu.Unlock()
 		fullPath := strings.TrimSpace(payloadString(sel.Payload, "path"))
 		if fullPath == "" {
 			fullPath = strings.TrimSpace(sel.Detail)
 		}
 		isDir, _ := sel.Payload["isDirectory"].(bool)
 		if fullPath != "" {
-			go func() {
+			c.previewTimer = time.AfterFunc(previewDebounceDelay, func() {
+				c.mu.Lock()
+				if c.previewSeq != seq {
+					c.mu.Unlock()
+					return
+				}
+				c.mu.Unlock()
+
 				meta := filesearch.InspectPreviewMeta(fullPath, isDir)
 				if len(meta) == 0 {
 					return
@@ -1230,11 +1801,13 @@ func (c *Controller) loadPreviewAsync(sel contracts.SearchResult) {
 				}
 				c.preview.metaRows = rows
 				c.mu.Unlock()
-				c.invalidate()
-			}()
+				c.scheduleSync()
+			})
 		}
+		c.mu.Unlock()
 		return
 	}
+
 	if sel.Preview.Kind != contracts.PreviewImage {
 		c.preview.imageBmp = nil
 		c.preview.showImage = false
@@ -1243,15 +1816,6 @@ func (c *Controller) loadPreviewAsync(sel contracts.SearchResult) {
 		c.mu.Unlock()
 		return
 	}
-	hint := sel.Preview.ImageHint
-	if hint == "" {
-		hint = "正在加载预览图..."
-	}
-	c.preview.imageBmp = nil
-	c.preview.showImage = false
-	c.preview.imageHint = hint
-	c.preview.showImageHint = true
-	c.mu.Unlock()
 
 	qrText := payloadString(sel.Payload, "qrText")
 	captureID := payloadString(sel.Payload, "captureId")
@@ -1263,7 +1827,35 @@ func (c *Controller) loadPreviewAsync(sel contracts.SearchResult) {
 		clipboardID = payloadString(sel.Payload, "sourceId")
 	}
 
-	go func() {
+	// Fast path: already cached bitmap shows immediately without debounce delay.
+	if cacheKey := previewImageCacheKey(qrText, captureID, clipboardID); cacheKey != "" {
+		if cached, ok := c.previewBitmaps.Get(cacheKey); ok && cached != nil {
+			c.preview.imageBmp = cached
+			c.preview.showImage = true
+			c.preview.showImageHint = false
+			c.preview.imageHint = ""
+			c.mu.Unlock()
+			return
+		}
+	}
+
+	hint := sel.Preview.ImageHint
+	if hint == "" {
+		hint = "正在加载预览图..."
+	}
+	c.preview.imageBmp = nil
+	c.preview.showImage = false
+	c.preview.imageHint = hint
+	c.preview.showImageHint = true
+
+	c.previewTimer = time.AfterFunc(previewDebounceDelay, func() {
+		c.mu.Lock()
+		if seq != c.previewSeq {
+			c.mu.Unlock()
+			return
+		}
+		c.mu.Unlock()
+
 		var bmp *ui.Bitmap
 		switch {
 		case qrText != "":
@@ -1311,11 +1903,24 @@ func (c *Controller) loadPreviewAsync(sel contracts.SearchResult) {
 			c.preview.imageHint = fallback
 			c.preview.showImageHint = true
 		}
-		win := c.window
 		c.mu.Unlock()
 
-		mygoui.Invalidate(win)
-	}()
+		c.scheduleSync()
+	})
+	c.mu.Unlock()
+}
+
+func previewImageCacheKey(qrText, captureID, clipboardID string) string {
+	switch {
+	case qrText != "":
+		return "qr:" + qrText
+	case captureID != "":
+		return "cap:" + captureID
+	case clipboardID != "":
+		return "clip:" + clipboardID
+	default:
+		return ""
+	}
 }
 
 func (c *Controller) updateExpandedAndFooter() {
@@ -1324,13 +1929,12 @@ func (c *Controller) updateExpandedAndFooter() {
 	nextExpanded := qTrim != "" || len(c.results) > 0 || c.lastAction != nil
 	changedExpanded := nextExpanded != c.expanded
 	c.expanded = nextExpanded
-	win := c.window
 	c.mu.Unlock()
 
 	if changedExpanded {
 		c.applyWindowSize(nextExpanded)
 	}
-	mygoui.Invalidate(win)
+	c.scheduleSync()
 }
 
 func (c *Controller) applyWindowSize(expanded bool) {
@@ -1370,7 +1974,7 @@ func (c *Controller) applyCommandSuggestion(value string) {
 	c.wantCaretEnd = true
 	c.mu.Unlock()
 
-	c.runSearch(value)
+	c.runSearch(value, fileSearchDebounceDelay)
 	c.updateExpandedAndFooter()
 }
 
@@ -1428,8 +2032,10 @@ func (c *Controller) setPendingConfirmation(key string, timeout time.Duration) {
 			c.confirmTimer = nil
 		}
 		c.mu.Unlock()
+		c.scheduleSync()
 	})
 	c.mu.Unlock()
+	c.scheduleSync()
 }
 
 func (c *Controller) clearPendingConfirmation() {
@@ -1500,8 +2106,8 @@ func extractCommandExamples(result contracts.SearchResult) (string, []string) {
 			}
 		case []interface{}:
 			for _, item := range list {
-				if s, ok := item.(string); ok {
-					if t := strings.TrimSpace(s); t != "" {
+				if str, ok := item.(string); ok {
+					if t := strings.TrimSpace(str); t != "" {
 						examples = append(examples, t)
 					}
 				}

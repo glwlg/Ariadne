@@ -35,6 +35,12 @@ var (
 	diskRadarDLLInst *rustDiskRadarDLL
 	diskRadarDLLErr  error
 
+	// nativeScanMu serializes all native DLL invocations because fancun_diskradar.dll
+	// uses a single global CANCEL_FLAG and Go binds single global progress/snapshot callbacks.
+	// A newly started scan waits for any canceled prior scan to exit before overwriting
+	// callbacks or letting the DLL reset CANCEL_FLAG.
+	nativeScanMu sync.Mutex
+
 	activeProgressMu sync.Mutex
 	activeProgressCb func(files, dirs, bytes uint64)
 	rustProgressOnce sync.Once
@@ -157,19 +163,46 @@ func scanPathBackend(
 	onProgress func(files, dirs, bytes uint64),
 	onSnapshot func(*ScanResult),
 ) (*ScanResult, error) {
+	trimmed := strings.TrimSpace(root)
+	if trimmed == "" {
+		return nil, errors.New("扫描路径为空")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ErrScanCancelled
+	}
+
 	dll, err := loadRustDiskRadarDLL()
 	if err != nil {
-		return scanGoFallback(ctx, root, maxDepth, onProgress, onSnapshot)
+		return scanGoFallback(ctx, trimmed, maxDepth, onProgress, onSnapshot)
 	}
 
 	if maxDepth <= 0 {
 		maxDepth = 8
 	}
 
-	rootBytes := []byte(strings.TrimSpace(root))
-	if len(rootBytes) == 0 {
-		return nil, errors.New("扫描路径为空")
+	res, fallback, err := runNativeDLLScan(ctx, dll, trimmed, maxDepth, onProgress, onSnapshot)
+	if fallback {
+		return scanGoFallback(ctx, trimmed, maxDepth, onProgress, onSnapshot)
 	}
+	return res, err
+}
+
+func runNativeDLLScan(
+	ctx context.Context,
+	dll *rustDiskRadarDLL,
+	trimmed string,
+	maxDepth int,
+	onProgress func(files, dirs, bytes uint64),
+	onSnapshot func(*ScanResult),
+) (*ScanResult, bool, error) {
+	nativeScanMu.Lock()
+	defer nativeScanMu.Unlock()
+
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false, ErrScanCancelled
+	}
+
+	rootBytes := []byte(trimmed)
 
 	activeProgressMu.Lock()
 	activeProgressCb = onProgress
@@ -187,16 +220,23 @@ func scanPathBackend(
 	}()
 
 	stopCancel := make(chan struct{})
+	cancelDone := make(chan struct{})
 	if ctx != nil {
 		go func() {
+			defer close(cancelDone)
 			select {
 			case <-ctx.Done():
 				_, _, _ = dll.cancelFn.Call()
 			case <-stopCancel:
 			}
 		}()
+	} else {
+		close(cancelDone)
 	}
-	defer close(stopCancel)
+	defer func() {
+		close(stopCancel)
+		<-cancelDone
+	}()
 
 	var outPtr uintptr
 	var outLen uintptr
@@ -230,22 +270,40 @@ func scanPathBackend(
 		defer dll.freeFn.Call(outPtr, outLen)
 	}
 
-	if code == 1 {
-		return nil, ErrScanCancelled
-	}
-	if code != 0 || outPtr == 0 || outLen == 0 {
-		if ctx != nil && ctx.Err() != nil {
-			return nil, ErrScanCancelled
+	switch code {
+	case 0:
+		if outPtr == 0 || outLen == 0 {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, false, ErrScanCancelled
+			}
+			return nil, true, nil
 		}
-		return scanGoFallback(ctx, root, maxDepth, onProgress, onSnapshot)
+		raw := unsafe.Slice((*byte)(unsafe.Pointer(outPtr)), int(outLen))
+		var result ScanResult
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return nil, false, fmt.Errorf("解析扫描结果失败: %w", err)
+		}
+		return &result, false, nil
+	case 1:
+		return nil, false, ErrScanCancelled
+	case -1:
+		return nil, false, fmt.Errorf("扫描参数无效: %s", trimmed)
+	case -2:
+		if ctx != nil && ctx.Err() != nil {
+			return nil, false, ErrScanCancelled
+		}
+		if info, statErr := os.Lstat(trimmed); statErr != nil {
+			return nil, false, statErr
+		} else if !info.IsDir() {
+			return nil, false, fmt.Errorf("扫描路径不是目录: %s", trimmed)
+		}
+		return nil, false, fmt.Errorf("无法扫描路径: %s", trimmed)
+	default:
+		if ctx != nil && ctx.Err() != nil {
+			return nil, false, ErrScanCancelled
+		}
+		return nil, true, nil
 	}
-
-	raw := unsafe.Slice((*byte)(unsafe.Pointer(outPtr)), int(outLen))
-	var result ScanResult
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return nil, fmt.Errorf("解析扫描结果失败: %w", err)
-	}
-	return &result, nil
 }
 
 func inspectFallbackFile(path string, fi os.FileInfo, logical uint64) (physical uint64, cloudOnly bool, sparse bool) {

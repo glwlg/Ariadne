@@ -44,7 +44,7 @@ func newMappingCipher(storageDir string) (*mappingCipher, error) {
 }
 
 func (c *mappingCipher) Encrypt(plaintext string) string {
-	if c == nil || c.aead == nil || plaintext == "" {
+	if c == nil || c.aead == nil || plaintext == "" || strings.HasPrefix(plaintext, encryptedValuePrefix) {
 		return plaintext
 	}
 	nonce := make([]byte, c.aead.NonceSize())

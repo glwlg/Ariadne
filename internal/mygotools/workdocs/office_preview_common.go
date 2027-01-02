@@ -71,7 +71,7 @@ type officePreviewRequest struct {
 type officePreviewHost struct {
 	mu           sync.Mutex
 	win          *mygo.Window
-	stageHandle  ui.Handle
+	postFn       func(func())
 	occluded     bool
 	activeKey    string
 	activePath   string
@@ -84,8 +84,52 @@ type officePreviewHost struct {
 	hasBounds    bool
 	unsubs       []func()
 	platformImpl *officePreviewPlatform
+
+	loadingSig *ui.Signal[bool]
+	readySig   *ui.Signal[bool]
+	errSig     *ui.Signal[string]
 }
 
 func newOfficePreviewHost() *officePreviewHost {
-	return &officePreviewHost{}
+	return &officePreviewHost{
+		loadingSig: ui.NewSignal(false),
+		readySig:   ui.NewSignal(false),
+		errSig:     ui.NewSignal(""),
+	}
+}
+
+func (h *officePreviewHost) LoadingSignal() *ui.Signal[bool] {
+	return h.loadingSig
+}
+
+func (h *officePreviewHost) ReadySignal() *ui.Signal[bool] {
+	return h.readySig
+}
+
+func (h *officePreviewHost) ErrorSignal() *ui.Signal[string] {
+	return h.errSig
+}
+
+func (h *officePreviewHost) SetPost(fn func(func())) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.postFn = fn
+	h.mu.Unlock()
+}
+
+func (h *officePreviewHost) dispatch(fn func()) {
+	h.mu.Lock()
+	p := h.postFn
+	win := h.win
+	h.mu.Unlock()
+	if p != nil {
+		p(fn)
+		return
+	}
+	fn()
+	if win != nil && !win.IsDestroyed() {
+		win.Invalidate()
+	}
 }

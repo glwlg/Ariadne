@@ -7,12 +7,11 @@ import (
 	"time"
 
 	"fancun/internal/mygoui"
+	"fancun/internal/mygoui/lucide"
 	wd "fancun/internal/workdocs"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 // workdocDragPayload carries either one or more document IDs OR a folder relative path
@@ -37,46 +36,124 @@ type moveUndoRecord struct {
 	docs         []movedDocUndoItem
 }
 
-type moveTreeEntry struct {
+const modalRootTreeKey = "__root__"
+
+type modalDirTreeNode struct {
+	key         string
 	isRoot      bool
 	relPath     string
 	displayName string
-	depth       int
 	docCount    int
 	access      wd.DirAccess
-	hasChildren bool
-	expanded    bool
 	disabled    bool
 	isCurrent   bool
+	children    []*modalDirTreeNode
+}
+
+func buildModalDirTree(roots []*wd.FolderNode, query, currentDir, forbidSubtreeRel string, rootDocCount int) ([]*modalDirTreeNode, []string) {
+	q := strings.ToLower(strings.TrimSpace(query))
+
+	var expandMatches []string
+	var filterNode func(n *wd.FolderNode) (*modalDirTreeNode, bool)
+	filterNode = func(n *wd.FolderNode) (*modalDirTreeNode, bool) {
+		var keptChildren []*modalDirTreeNode
+		childMatched := false
+		for _, ch := range n.Children {
+			if cn, ok := filterNode(ch); ok {
+				keptChildren = append(keptChildren, cn)
+				childMatched = true
+			}
+		}
+		selfMatched := q == "" ||
+			strings.Contains(strings.ToLower(n.DisplayName), q) ||
+			strings.Contains(strings.ToLower(n.RelPath), q)
+		if !selfMatched && !childMatched {
+			return nil, false
+		}
+		if q != "" && childMatched {
+			expandMatches = append(expandMatches, n.RelPath)
+		}
+		disabled := forbidSubtreeRel != "" &&
+			(n.RelPath == forbidSubtreeRel || strings.HasPrefix(n.RelPath, forbidSubtreeRel+"/"))
+		return &modalDirTreeNode{
+			key:         n.RelPath,
+			relPath:     n.RelPath,
+			displayName: n.DisplayName,
+			docCount:    n.DocCount,
+			access:      n.Access,
+			disabled:    disabled,
+			isCurrent:   n.RelPath == currentDir,
+			children:    keptChildren,
+		}, true
+	}
+
+	var topChildren []*modalDirTreeNode
+	for _, r := range roots {
+		if cn, ok := filterNode(r); ok {
+			topChildren = append(topChildren, cn)
+		}
+	}
+
+	rootMatched := q == "" || strings.Contains("工作区根目录root", q) || len(topChildren) > 0
+	if !rootMatched {
+		return nil, expandMatches
+	}
+	if q != "" && len(topChildren) > 0 {
+		expandMatches = append(expandMatches, modalRootTreeKey)
+	}
+	rootNode := &modalDirTreeNode{
+		key:         modalRootTreeKey,
+		isRoot:      true,
+		relPath:     "",
+		displayName: "工作区根目录",
+		docCount:    rootDocCount,
+		isCurrent:   currentDir == "",
+		children:    topChildren,
+	}
+	return []*modalDirTreeNode{rootNode}, expandMatches
+}
+
+func modalKeyToRel(key string) string {
+	if key == modalRootTreeKey {
+		return ""
+	}
+	return key
+}
+
+func modalRelToKey(rel string) string {
+	if rel == "" {
+		return modalRootTreeKey
+	}
+	return rel
 }
 
 func (c *controller) isDocSelected(docID string) bool {
 	if docID == "" {
 		return false
 	}
-	if len(c.selectedDocIDs) > 0 {
-		return c.selectedDocIDs[docID]
+	if c.selectedDocIDs.Len() > 0 {
+		return c.selectedDocIDs.Has(docID)
 	}
-	return c.selectedDocID == docID
+	return c.selectedDocID.Get() == docID
 }
 
 func (c *controller) selectedDocIDList() []string {
-	if len(c.selectedDocIDs) == 0 {
-		if c.selectedDocID != "" {
-			return []string{c.selectedDocID}
+	if c.selectedDocIDs.PeekLen() == 0 {
+		if id := c.selectedDocID.Peek(); id != "" {
+			return []string{id}
 		}
 		return nil
 	}
-	out := make([]string, 0, len(c.selectedDocIDs))
-	// Preserve visible order from cachedHits first.
-	seen := make(map[string]bool, len(c.selectedDocIDs))
-	for _, h := range c.cachedHits {
-		if c.selectedDocIDs[h.Doc.ID] {
+	keys := c.selectedDocIDs.PeekKeys()
+	out := make([]string, 0, len(keys))
+	seen := make(map[string]bool, len(keys))
+	for _, h := range c.lastHits {
+		if c.selectedDocIDs.PeekHas(h.Doc.ID) {
 			out = append(out, h.Doc.ID)
 			seen[h.Doc.ID] = true
 		}
 	}
-	for id := range c.selectedDocIDs {
+	for _, id := range keys {
 		if !seen[id] {
 			out = append(out, id)
 		}
@@ -85,34 +162,31 @@ func (c *controller) selectedDocIDList() []string {
 }
 
 func (c *controller) clearMultiSelect() {
-	if len(c.selectedDocIDs) > 0 {
-		c.selectedDocIDs = make(map[string]bool)
+	if c.selectedDocIDs.PeekLen() > 0 {
+		c.selectedDocIDs.Clear()
 	}
 }
 
 func (c *controller) handleDocCardClick(d wd.Document, mods ui.Modifiers) {
 	switch {
-	case mods&ui.Ctrl != 0:
-		if c.selectedDocIDs == nil {
-			c.selectedDocIDs = make(map[string]bool)
+	case mods&(ui.Ctrl|ui.Cmd) != 0:
+		cur := c.selectedDocID.Peek()
+		if c.selectedDocIDs.PeekLen() == 0 && cur != "" && cur != d.ID {
+			c.selectedDocIDs.Add(cur)
 		}
-		if len(c.selectedDocIDs) == 0 && c.selectedDocID != "" && c.selectedDocID != d.ID {
-			c.selectedDocIDs[c.selectedDocID] = true
-		}
-		if c.selectedDocIDs[d.ID] {
-			delete(c.selectedDocIDs, d.ID)
+		if c.selectedDocIDs.PeekHas(d.ID) {
+			c.selectedDocIDs.Delete(d.ID)
 		} else {
-			c.selectedDocIDs[d.ID] = true
+			c.selectedDocIDs.Add(d.ID)
 			c.selectionAnchorID = d.ID
 		}
-		c.invalidate()
 	case mods&ui.Shift != 0:
 		anchor := c.selectionAnchorID
 		if anchor == "" {
-			anchor = c.selectedDocID
+			anchor = c.selectedDocID.Peek()
 		}
 		startIdx, endIdx := -1, -1
-		for i, h := range c.cachedHits {
+		for i, h := range c.lastHits {
 			if h.Doc.ID == anchor {
 				startIdx = i
 			}
@@ -124,11 +198,11 @@ func (c *controller) handleDocCardClick(d wd.Document, mods ui.Modifiers) {
 			if startIdx > endIdx {
 				startIdx, endIdx = endIdx, startIdx
 			}
-			c.selectedDocIDs = make(map[string]bool, endIdx-startIdx+1)
+			sel := make([]string, 0, endIdx-startIdx+1)
 			for i := startIdx; i <= endIdx; i++ {
-				c.selectedDocIDs[c.cachedHits[i].Doc.ID] = true
+				sel = append(sel, c.lastHits[i].Doc.ID)
 			}
-			c.invalidate()
+			c.selectedDocIDs.Replace(sel...)
 			return
 		}
 		c.openDocInTab(d.ID)
@@ -140,7 +214,7 @@ func (c *controller) handleDocCardClick(d wd.Document, mods ui.Modifiers) {
 }
 
 func (c *controller) docDragPayloadFor(d wd.Document) workdocDragPayload {
-	if len(c.selectedDocIDs) > 1 && c.selectedDocIDs[d.ID] {
+	if c.selectedDocIDs.PeekLen() > 1 && c.selectedDocIDs.PeekHas(d.ID) {
 		ids := c.selectedDocIDList()
 		return workdocDragPayload{
 			DocIDs: ids,
@@ -158,8 +232,7 @@ func (c *controller) canDropPayloadOnDir(p workdocDragPayload, targetDirRel stri
 		if targetDirRel == p.FolderRel || strings.HasPrefix(targetDirRel, p.FolderRel+"/") {
 			return false
 		}
-		curParent := parentRelPath(p.FolderRel)
-		return curParent != targetDirRel
+		return parentRelPath(p.FolderRel) != targetDirRel
 	}
 	if len(p.DocIDs) == 0 || c.deps.Service == nil {
 		return false
@@ -172,32 +245,58 @@ func (c *controller) canDropPayloadOnDir(p workdocDragPayload, targetDirRel stri
 	return false
 }
 
+func (c *controller) cancelDragHoverDir() {
+	c.mu.Lock()
+	c.dragHoverDir = ""
+	if c.dragHoverTimer != nil {
+		c.dragHoverTimer.Stop()
+		c.dragHoverTimer = nil
+	}
+	c.mu.Unlock()
+}
+
 func (c *controller) noteDragHoverDir(relPath string, hasChildren, expanded bool) {
 	if !hasChildren || expanded {
+		c.mu.Lock()
 		if c.dragHoverDir == relPath {
 			c.dragHoverDir = ""
+			if c.dragHoverTimer != nil {
+				c.dragHoverTimer.Stop()
+				c.dragHoverTimer = nil
+			}
 		}
+		c.mu.Unlock()
 		return
 	}
-	now := time.Now()
-	if c.dragHoverDir != relPath {
-		c.dragHoverDir = relPath
-		c.dragHoverSince = now
-		target := relPath
-		time.AfterFunc(580*time.Millisecond, func() {
-			c.invalidate()
-		})
-		_ = target
+	c.mu.Lock()
+	if c.dragHoverDir == relPath {
+		c.mu.Unlock()
 		return
 	}
-	if now.Sub(c.dragHoverSince) >= 550*time.Millisecond {
-		c.dragHoverDir = ""
-		c.toggleDirExpanded(relPath)
+	c.dragHoverDir = relPath
+	if c.dragHoverTimer != nil {
+		c.dragHoverTimer.Stop()
 	}
+	target := relPath
+	c.dragHoverTimer = time.AfterFunc(550*time.Millisecond, func() {
+		c.mu.Lock()
+		still := c.dragHoverDir == target
+		if still {
+			c.dragHoverDir = ""
+			c.dragHoverTimer = nil
+		}
+		c.mu.Unlock()
+		if still {
+			c.post(func() {
+				c.toggleDirExpanded(target)
+			})
+		}
+	})
+	c.mu.Unlock()
 }
 
 func (c *controller) executeDragDrop(p workdocDragPayload, targetDirRel string) {
-	c.dragHoverDir = ""
+	c.cancelDragHoverDir()
 	if p.FolderRel != "" {
 		c.executeMoveFolder(p.FolderRel, targetDirRel)
 		return
@@ -242,31 +341,6 @@ func (c *controller) recordRecentMoveTarget(wsID, dirRel string) {
 		}
 	}
 	c.recentMoveDirsByWS[wsID] = next
-}
-
-func (c *controller) showUndoToast(msg string, rec moveUndoRecord) {
-	until := time.Now().Add(6 * time.Second)
-	c.lastMoveUndo = &rec
-	c.mu.Lock()
-	c.toast = msg
-	c.toastHasUndo = true
-	c.toastUntil = until
-	c.mu.Unlock()
-	c.invalidate()
-	go func(msg string, expectedUntil time.Time) {
-		time.Sleep(6200 * time.Millisecond)
-		c.mu.Lock()
-		cleared := false
-		if c.toast == msg && c.toastUntil.Equal(expectedUntil) && time.Now().After(c.toastUntil) {
-			c.toast = ""
-			c.toastHasUndo = false
-			cleared = true
-		}
-		c.mu.Unlock()
-		if cleared {
-			c.invalidate()
-		}
-	}(msg, until)
 }
 
 func (c *controller) executeMoveDocs(docIDs []string, targetDirRel string) {
@@ -319,7 +393,8 @@ func (c *controller) executeMoveDocs(docIDs []string, targetDirRel string) {
 		return
 	}
 
-	c.recordRecentMoveTarget(c.activeWorkspaceID, targetDirRel)
+	wsID := c.activeWorkspaceID.Peek()
+	c.recordRecentMoveTarget(wsID, targetDirRel)
 	c.expandAncestors(targetDirRel)
 
 	destName := displayDirTarget(targetDirRel)
@@ -333,7 +408,7 @@ func (c *controller) executeMoveDocs(docIDs []string, targetDirRel string) {
 		msg += fmt.Sprintf("（%d 份失败）", failCount)
 	}
 	c.showUndoToast(msg, moveUndoRecord{
-		workspaceID: c.activeWorkspaceID,
+		workspaceID: wsID,
 		docs:        movedItems,
 	})
 }
@@ -342,8 +417,9 @@ func (c *controller) executeMoveFolder(srcDirRel, targetParentRel string) {
 	if c.deps.Service == nil || srcDirRel == "" {
 		return
 	}
+	wsID := c.activeWorkspaceID.Peek()
 	oldParent := parentRelPath(srcDirRel)
-	newRel, err := c.deps.Service.MoveFolder(c.activeWorkspaceID, srcDirRel, targetParentRel)
+	newRel, err := c.deps.Service.MoveFolder(wsID, srcDirRel, targetParentRel)
 	if err != nil {
 		c.showToast(err.Error())
 		return
@@ -353,35 +429,33 @@ func (c *controller) executeMoveFolder(srcDirRel, targetParentRel string) {
 		return
 	}
 
-	// Update active folder & expanded tree entries so the UI stays consistent.
-	if c.activeDirRel == srcDirRel {
-		c.activeDirRel = newRel
-	} else if strings.HasPrefix(c.activeDirRel, srcDirRel+"/") {
-		c.activeDirRel = newRel + strings.TrimPrefix(c.activeDirRel, srcDirRel)
+	curDir := c.activeDirRel.Peek()
+	if curDir == srcDirRel {
+		c.activeDirRel.Set(newRel)
+	} else if strings.HasPrefix(curDir, srcDirRel+"/") {
+		c.activeDirRel.Set(newRel + strings.TrimPrefix(curDir, srcDirRel))
 	}
-	nextExp := make(map[string]bool, len(c.expandedDirs)+2)
-	for rel, v := range c.expandedDirs {
-		if !v {
-			continue
-		}
+
+	oldKeys := c.expandedDirs.PeekKeys()
+	nextExp := make([]string, 0, len(oldKeys)+2)
+	for _, rel := range oldKeys {
 		if rel == srcDirRel {
-			nextExp[newRel] = true
+			nextExp = append(nextExp, newRel)
 		} else if strings.HasPrefix(rel, srcDirRel+"/") {
-			nextExp[newRel+strings.TrimPrefix(rel, srcDirRel)] = true
+			nextExp = append(nextExp, newRel+strings.TrimPrefix(rel, srcDirRel))
 		} else {
-			nextExp[rel] = true
+			nextExp = append(nextExp, rel)
 		}
 	}
-	c.expandedDirs = nextExp
+	c.expandedDirs.Replace(nextExp...)
 	c.expandAncestors(targetParentRel)
-	c.expandRev++
-	c.recordRecentMoveTarget(c.activeWorkspaceID, targetParentRel)
+	c.recordRecentMoveTarget(wsID, targetParentRel)
 	c.persistUIState()
 
 	c.showUndoToast(
 		fmt.Sprintf("已移动文件夹「%s」至 %s", filepath.Base(newRel), displayDirTarget(targetParentRel)),
 		moveUndoRecord{
-			workspaceID:  c.activeWorkspaceID,
+			workspaceID:  wsID,
 			isFolder:     true,
 			newFolderRel: newRel,
 			oldParentRel: oldParent,
@@ -395,9 +469,6 @@ func (c *controller) undoLastMove() {
 	}
 	rec := *c.lastMoveUndo
 	c.lastMoveUndo = nil
-	c.mu.Lock()
-	c.toastHasUndo = false
-	c.mu.Unlock()
 
 	if rec.isFolder {
 		restored, err := c.deps.Service.MoveFolder(rec.workspaceID, rec.newFolderRel, rec.oldParentRel)
@@ -405,10 +476,11 @@ func (c *controller) undoLastMove() {
 			c.showToast("撤销失败：" + err.Error())
 			return
 		}
-		if c.activeDirRel == rec.newFolderRel {
-			c.activeDirRel = restored
-		} else if strings.HasPrefix(c.activeDirRel, rec.newFolderRel+"/") {
-			c.activeDirRel = restored + strings.TrimPrefix(c.activeDirRel, rec.newFolderRel)
+		curDir := c.activeDirRel.Peek()
+		if curDir == rec.newFolderRel {
+			c.activeDirRel.Set(restored)
+		} else if strings.HasPrefix(curDir, rec.newFolderRel+"/") {
+			c.activeDirRel.Set(restored + strings.TrimPrefix(curDir, rec.newFolderRel))
 		}
 		c.persistUIState()
 		c.showToast("已撤销移动文件夹「" + filepath.Base(restored) + "」")
@@ -438,80 +510,10 @@ func (c *controller) expandAncestors(dirRel string) {
 		return
 	}
 	parts := strings.Split(dirRel, "/")
-	changed := false
 	for i := range parts {
 		prefix := strings.Join(parts[:i+1], "/")
-		if !c.expandedDirs[prefix] {
-			c.expandedDirs[prefix] = true
-			changed = true
-		}
+		c.expandedDirs.Add(prefix)
 	}
-	if changed {
-		c.expandRev++
-	}
-}
-
-// buildFilteredFlatTree flattens the folder tree. When query is non-empty, it keeps
-// every matching folder along with its full ancestor chain (auto-expanded) so deep
-// hierarchies stay crystal clear instead of losing parent context.
-func buildFilteredFlatTree(roots []*wd.FolderNode, expanded map[string]bool, query string) []flatTreeRow {
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
-		out := make([]flatTreeRow, 0, len(roots)*2)
-		var walk func(nodes []*wd.FolderNode)
-		walk = func(nodes []*wd.FolderNode) {
-			for _, n := range nodes {
-				hasCh := len(n.Children) > 0
-				exp := hasCh && expanded[n.RelPath]
-				out = append(out, flatTreeRow{node: n, hasChildren: hasCh, expanded: exp})
-				if exp {
-					walk(n.Children)
-				}
-			}
-		}
-		walk(roots)
-		return out
-	}
-
-	matchMemo := make(map[string]bool)
-	var subtreeMatches func(n *wd.FolderNode) bool
-	subtreeMatches = func(n *wd.FolderNode) bool {
-		if v, ok := matchMemo[n.RelPath]; ok {
-			return v
-		}
-		hit := strings.Contains(strings.ToLower(n.DisplayName), q) || strings.Contains(strings.ToLower(n.RelPath), q)
-		for _, ch := range n.Children {
-			if subtreeMatches(ch) {
-				hit = true
-			}
-		}
-		matchMemo[n.RelPath] = hit
-		return hit
-	}
-
-	var out []flatTreeRow
-	var walkFiltered func(nodes []*wd.FolderNode)
-	walkFiltered = func(nodes []*wd.FolderNode) {
-		for _, n := range nodes {
-			if !subtreeMatches(n) {
-				continue
-			}
-			hasCh := len(n.Children) > 0
-			childMatch := false
-			for _, ch := range n.Children {
-				if subtreeMatches(ch) {
-					childMatch = true
-					break
-				}
-			}
-			out = append(out, flatTreeRow{node: n, hasChildren: hasCh, expanded: childMatch})
-			if childMatch {
-				walkFiltered(n.Children)
-			}
-		}
-	}
-	walkFiltered(roots)
-	return out
 }
 
 func (c *controller) beginMoveDocs(docIDs []string) {
@@ -533,17 +535,15 @@ func (c *controller) beginMoveDocs(docIDs []string) {
 		return
 	}
 	c.clearInlineListBars()
-	c.moveModalOpen = true
-	c.moveModalDocIDs = valid
-	c.moveModalFolderRel = ""
-	c.moveModalTargetDir = firstDir
-	c.moveModalTargetSet = false
-	c.moveModalSearch = ""
-	c.moveModalFocusSearch = true
-	c.moveModalNewFolderOpen = false
-	c.moveModalNewFolderName = ""
+	c.moveModalDocIDs.Set(valid)
+	c.moveModalFolderRel.Set("")
+	c.moveModalTargetDir.Set(firstDir)
+	c.moveModalTargetSet.Set(false)
+	c.moveModalSearch.Set("")
+	c.moveModalNewFolderOpen.Set(false)
+	c.moveModalNewFolderName.Set("")
 	c.initMoveModalExpansion(firstDir)
-	c.invalidate()
+	c.moveModalOpen.Set(true)
 }
 
 func (c *controller) beginMoveFolder(dirRel string) {
@@ -551,199 +551,268 @@ func (c *controller) beginMoveFolder(dirRel string) {
 		return
 	}
 	c.clearInlineListBars()
-	c.moveModalOpen = true
-	c.moveModalDocIDs = nil
-	c.moveModalFolderRel = dirRel
-	c.moveModalTargetDir = parentRelPath(dirRel)
-	c.moveModalTargetSet = false
-	c.moveModalSearch = ""
-	c.moveModalFocusSearch = true
-	c.moveModalNewFolderOpen = false
-	c.moveModalNewFolderName = ""
-	c.initMoveModalExpansion(parentRelPath(dirRel))
-	c.invalidate()
+	parent := parentRelPath(dirRel)
+	c.moveModalDocIDs.Set(nil)
+	c.moveModalFolderRel.Set(dirRel)
+	c.moveModalTargetDir.Set(parent)
+	c.moveModalTargetSet.Set(false)
+	c.moveModalSearch.Set("")
+	c.moveModalNewFolderOpen.Set(false)
+	c.moveModalNewFolderName.Set("")
+	c.initMoveModalExpansion(parent)
+	c.moveModalOpen.Set(true)
 }
 
 func (c *controller) initMoveModalExpansion(focusDir string) {
-	exp := make(map[string]bool, len(c.expandedDirs)+4)
-	for rel, v := range c.expandedDirs {
-		if v {
-			exp[rel] = true
-		}
-	}
+	keys := append([]string{modalRootTreeKey}, c.expandedDirs.PeekKeys()...)
 	if focusDir != "" {
 		parts := strings.Split(focusDir, "/")
 		for i := range parts {
-			exp[strings.Join(parts[:i+1], "/")] = true
+			keys = append(keys, strings.Join(parts[:i+1], "/"))
 		}
 	}
-	c.moveModalExpanded = exp
+	c.moveModalExpanded.Replace(keys...)
 }
 
 func (c *controller) closeMoveModal() {
-	c.moveModalOpen = false
-	c.moveModalDocIDs = nil
-	c.moveModalFolderRel = ""
-	c.moveModalTargetDir = ""
-	c.moveModalTargetSet = false
-	c.moveModalSearch = ""
-	c.moveModalNewFolderOpen = false
-	c.moveModalNewFolderName = ""
+	c.moveModalOpen.Set(false)
+	c.moveModalDocIDs.Set(nil)
+	c.moveModalFolderRel.Set("")
+	c.moveModalTargetDir.Set("")
+	c.moveModalTargetSet.Set(false)
+	c.moveModalSearch.Set("")
+	c.moveModalNewFolderOpen.Set(false)
+	c.moveModalNewFolderName.Set("")
 }
 
-func (c *controller) renderMoveTreeModal(ctx *ui.Context) {
-	if !c.moveModalOpen || c.deps.Service == nil {
+type moveModalMeta struct {
+	isFolderMove bool
+	folderRel    string
+	docIDs       []string
+	title        string
+	subtitle     string
+	currentDir   string
+	missingDoc   bool
+}
+
+func (c *controller) renderMoveTreeModal() {
+	if c.deps.Service == nil {
 		return
 	}
-	isFolderMove := c.moveModalFolderRel != ""
-	var title, subtitle, currentDir string
-	if isFolderMove {
-		title = "移动文件夹「" + filepath.Base(c.moveModalFolderRel) + "」"
-		currentDir = parentRelPath(c.moveModalFolderRel)
-		subtitle = "当前位于：" + displayDirTarget(currentDir)
-	} else if len(c.moveModalDocIDs) == 1 {
-		doc, ok := c.deps.Service.GetDocument(c.moveModalDocIDs[0])
-		if !ok {
-			c.closeMoveModal()
-			return
-		}
-		title = "移动「" + doc.Name + "」"
-		currentDir = doc.DirRel
-		subtitle = "当前位于：" + displayDirTarget(currentDir)
-	} else {
-		title = fmt.Sprintf("批量移动 %d 份文档", len(c.moveModalDocIDs))
-		subtitle = "选择目标目录树节点，支持一键撤销"
-		currentDir = "\x00" // multiple sources may be in different dirs
-	}
+	ui.Dialog(c.moveModalOpen, func(panel ui.Element) {
+		panel.Style(
+			s.Width(560),
+			s.MaxHeight(600),
+			s.Padding(0),
+			s.Gap(0),
+			s.Radius(10),
+			s.Background(pal.canvas),
+			s.BorderWidth(1),
+			s.BorderColor(pal.borderStrong),
+			s.Shadow(s.BoxShadow{Y: 18, Blur: 48, Color: s.RGBA(28, 25, 23, 0.22)}),
+			s.Overflow(s.Clip),
+		)
 
-	// Ensure uncompacted full folder tree is cached for the Move Tree Modal so every
-	// intermediate folder (even single-child parents) is individually selectable.
-	rev := c.deps.Service.Revision()
-	if c.moveModalTreeRev != rev || c.moveModalTreeWS != c.activeWorkspaceID || c.moveModalTree == nil {
-		c.moveModalTree = c.deps.Service.FullFolderTree(c.activeWorkspaceID)
-		c.moveModalTreeRev = rev
-		c.moveModalTreeWS = c.activeWorkspaceID
-	}
+		metaMemo := ui.NewMemoFunc(func() moveModalMeta {
+			_ = c.svcRev.Get()
+			fRel := c.moveModalFolderRel.Get()
+			ids := c.moveModalDocIDs.Get()
+			if fRel != "" {
+				cur := parentRelPath(fRel)
+				return moveModalMeta{
+					isFolderMove: true,
+					folderRel:    fRel,
+					title:        "移动文件夹「" + filepath.Base(fRel) + "」",
+					subtitle:     "当前位于：" + displayDirTarget(cur),
+					currentDir:   cur,
+				}
+			}
+			if len(ids) == 1 {
+				doc, ok := c.deps.Service.GetDocument(ids[0])
+				if !ok {
+					return moveModalMeta{missingDoc: true}
+				}
+				return moveModalMeta{
+					docIDs:     ids,
+					title:      "移动「" + doc.Name + "」",
+					subtitle:   "当前位于：" + displayDirTarget(doc.DirRel),
+					currentDir: doc.DirRel,
+				}
+			}
+			return moveModalMeta{
+				docIDs:     ids,
+				title:      fmt.Sprintf("批量移动 %d 份文档", len(ids)),
+				subtitle:   "选择目标目录树节点，支持一键撤销",
+				currentDir: "\x00",
+			}
+		}, nil)
 
-	// Build filtered hierarchical entries
-	filtered := buildFilteredFlatTree(c.moveModalTree, c.moveModalExpanded, c.moveModalSearch)
-	entries := make([]moveTreeEntry, 0, len(filtered)+1)
-	q := strings.ToLower(strings.TrimSpace(c.moveModalSearch))
-	if q == "" || strings.Contains("工作区根目录root", q) {
-		entries = append(entries, moveTreeEntry{
-			isRoot:      true,
-			relPath:     "",
-			displayName: "工作区根目录",
-			depth:       0,
-			docCount:    c.cachedStats.TotalDocs,
-			isCurrent:   currentDir == "",
+		ui.Watch(func() bool { return metaMemo.Get().missingDoc }, func(missing, _ bool) {
+			if missing {
+				c.closeMoveModal()
+			}
 		})
-	}
-	for _, row := range filtered {
-		n := row.node
-		disabled := false
-		if isFolderMove && (n.RelPath == c.moveModalFolderRel || strings.HasPrefix(n.RelPath, c.moveModalFolderRel+"/")) {
-			disabled = true
+
+		rawTreeMemo := ui.NewMemoFunc(func() []*wd.FolderNode {
+			_ = c.svcRev.Get()
+			return c.deps.Service.FullFolderTree(c.activeWorkspaceID.Get())
+		}, nil)
+
+		statsMemo := ui.NewMemoFunc(func() wd.ServiceStats {
+			_ = c.svcRev.Get()
+			return c.deps.Service.Stats(c.activeWorkspaceID.Get())
+		}, nil)
+
+		pinsMemo := ui.NewMemoFunc(func() []wd.PinnedProject {
+			_ = c.svcRev.Get()
+			return c.deps.Service.PinnedProjects(c.activeWorkspaceID.Get())
+		}, nil)
+
+		type builtTree struct {
+			roots         []*modalDirTreeNode
+			expandMatches []string
 		}
-		entries = append(entries, moveTreeEntry{
-			relPath:     n.RelPath,
-			displayName: n.DisplayName,
-			depth:       n.Depth + 1,
-			docCount:    n.DocCount,
-			access:      n.Access,
-			hasChildren: row.hasChildren,
-			expanded:    row.expanded,
-			disabled:    disabled,
-			isCurrent:   n.RelPath == currentDir,
+		treeMemo := ui.NewMemoFunc(func() builtTree {
+			meta := metaMemo.Get()
+			forbid := ""
+			if meta.isFolderMove {
+				forbid = meta.folderRel
+			}
+			roots, exp := buildModalDirTree(rawTreeMemo.Get(), c.moveModalSearch.Get(), meta.currentDir, forbid, statsMemo.Get().TotalDocs)
+			return builtTree{roots: roots, expandMatches: exp}
+		}, nil)
+
+		treeRootsMemo := ui.NewMemoFunc(func() []*modalDirTreeNode {
+			return treeMemo.Get().roots
+		}, nil)
+
+		// Auto-expand matching ancestor nodes when searching (in Watch, never during render).
+		ui.Watch(func() string { return c.moveModalSearch.Get() }, func(q, _ string) {
+			if strings.TrimSpace(q) != "" {
+				for _, k := range treeMemo.Peek().expandMatches {
+					c.moveModalExpanded.Add(k)
+				}
+			}
 		})
-	}
 
-	canConfirm := c.moveModalTargetSet && c.moveModalTargetDir != currentDir
-	if isFolderMove && (c.moveModalTargetDir == c.moveModalFolderRel || strings.HasPrefix(c.moveModalTargetDir, c.moveModalFolderRel+"/")) {
-		canConfirm = false
-	}
+		treeSel := ui.NewSignal("")
+		ui.Watch(func() string {
+			if !c.moveModalTargetSet.Get() {
+				return ""
+			}
+			return modalRelToKey(c.moveModalTargetDir.Get())
+		}, func(k, _ string) {
+			if treeSel.Peek() != k {
+				treeSel.Set(k)
+			}
+		})
+		ui.Watch(treeSel.Get, func(k, _ string) {
+			if k == "" {
+				return
+			}
+			rel := modalKeyToRel(k)
+			meta := metaMemo.Peek()
+			if meta.isFolderMove && (rel == meta.folderRel || strings.HasPrefix(rel, meta.folderRel+"/")) {
+				return
+			}
+			c.moveModalTargetDir.Set(rel)
+			c.moveModalTargetSet.Set(true)
+		})
 
-	// Backdrop overlay (click outside card to cancel)
-	backdrop := ui.Column(ctx.Key("move-modal-backdrop")).
-		Absolute().Top(0).Right(0).Bottom(0).Left(0).
-		Background(ui.RGBA(28, 25, 23, 0.36)).
-		AlignItems(ui.Center).Justify(ui.Center)
+		canConfirmFn := func() bool {
+			if !c.moveModalTargetSet.Get() {
+				return false
+			}
+			meta := metaMemo.Get()
+			target := c.moveModalTargetDir.Get()
+			if target == meta.currentDir {
+				return false
+			}
+			if meta.isFolderMove && (target == meta.folderRel || strings.HasPrefix(target, meta.folderRel+"/")) {
+				return false
+			}
+			return true
+		}
 
-	backdrop.Children(func() {
-		card := ui.Column(ctx.Key("move-modal-card")).
-			Width(560).
-			MaxHeight(580).
-			Radius(10).
-			Background(pal.canvas).
-			Border(1, pal.borderStrong).
-			Shadow(0, 18, 48, 0, ui.RGBA(28, 25, 23, 0.22)).
-			Clip()
+		doConfirm := func() {
+			if !c.moveModalTargetSet.Peek() {
+				return
+			}
+			meta := metaMemo.Peek()
+			target := c.moveModalTargetDir.Peek()
+			if target == meta.currentDir {
+				return
+			}
+			if meta.isFolderMove {
+				if target == meta.folderRel || strings.HasPrefix(target, meta.folderRel+"/") {
+					return
+				}
+				c.executeMoveFolder(meta.folderRel, target)
+			} else {
+				c.executeMoveDocs(meta.docIDs, target)
+			}
+		}
 
-		card.Children(func() {
-			// 1. Header
-			ui.Row(ctx).
-				Padding(14, 18, 12, 18).Gap(10).
-				AlignItems(ui.Center).AlignSelf(ui.Stretch).
-				Background(pal.toolbar).
-				BorderWidth(0, 0, 1, 0).BorderColor(pal.border).Shrink(0).
-				Children(func() {
-					ui.Row(ctx).Size(32, 32).Radius(7).Background(pal.accentBg).Border(1, pal.accentBorder).
-						AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-						ui.Icon(ctx, lucide.FolderInput()).Size(16, 16).TextColor(pal.accent)
-					})
-					ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-						ui.Text(ctx, title).FontSize(14).FontWeight(600).TextColor(pal.inkPrimary).SingleLine().Ellipsis("…")
-						ui.Text(ctx, subtitle).FontSize(11).TextColor(pal.inkMuted).SingleLine().Ellipsis("…")
-					})
-					closeBtn := ui.ButtonBase(ctx.Key("mm-close")).Size(26, 26).Radius(5).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-					if closeBtn.Hovered() {
-						closeBtn.Background(pal.hover)
-					}
-					closeBtn.Children(func() {
-						ui.Icon(ctx, lucide.X()).Size(14, 14).TextColor(pal.inkSecondary)
-					})
-					if closeBtn.Clicked() {
-						c.closeMoveModal()
-						c.invalidate()
-					}
-				})
+		// 1. Header
+		ui.Row().Style(
+			s.Padding(14, 18, 12, 18), s.Gap(10),
+			s.Align(s.Center), s.AlignSelf(s.Stretch),
+			s.Background(pal.toolbar), s.BorderWidth(0, 0, 1, 0), s.BorderColor(pal.border), s.NoShrink(true),
+		).Children(func() {
+			ui.Row().Style(
+				s.Width(32), s.Height(32), s.Radius(7),
+				s.Background(pal.accentBg), s.BorderWidth(1), s.BorderColor(pal.accentBorder),
+				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			).Children(func() {
+				ui.Icon(lucide.FolderInput()).Style(s.Width(16), s.Height(16), s.TextColor(pal.accent))
+			})
+			ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Text(func() string { return metaMemo.Get().title }).
+					Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(pal.inkPrimary), s.NoWrap(true), s.Ellipsis("…"))
+				ui.Text(func() string { return metaMemo.Get().subtitle }).
+					Style(s.FontSize(11), s.TextColor(pal.inkMuted), s.NoWrap(true), s.Ellipsis("…"))
+			})
+			ui.ButtonBase().Style(
+				s.Width(26), s.Height(26), s.Radius(5),
+				s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer), s.NoShrink(true),
+				s.Hover(s.Background(pal.hover)),
+			).OnClick(c.closeMoveModal).Children(func() {
+				ui.Icon(lucide.X()).Style(s.Width(14), s.Height(14), s.TextColor(pal.inkSecondary))
+			})
+		})
 
-			// 2. Search bar + quick expand/collapse + new subfolder trigger
-			ui.Column(ctx).Padding(12, 18, 8, 18).Gap(8).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-				ui.Row(ctx).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
-					inp := field.Input(ctx.Key("mm-search"), &c.moveModalSearch, field.InputProps{
-						Size:        theme.Small,
-						Placeholder: "搜索目录名快速定位（保留树形层级）…",
-						Prefix:      lucide.Search(),
-					}).Grow(1)
-					if c.moveModalFocusSearch {
-						inp.Focus()
-						c.moveModalFocusSearch = false
-					}
-					if inp.Changed() {
-						c.invalidate()
-					}
-					if obsidianButton(ctx.Key("mm-exp-all"), "全展开", false).Height(28).Clicked() {
-						var expandAll func(nodes []*wd.FolderNode)
-						expandAll = func(nodes []*wd.FolderNode) {
-							for _, n := range nodes {
-								if len(n.Children) > 0 {
-									c.moveModalExpanded[n.RelPath] = true
-									expandAll(n.Children)
-								}
+		// 2. Search bar + expand/collapse + quick target chips
+		ui.Column().Style(s.Padding(12, 18, 8, 18), s.Gap(8), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+				ui.SearchField(c.moveModalSearch).
+					Placeholder("搜索目录名快速定位（保留树形层级）…").
+					Style(s.Grow(1), s.Height(28), s.FontSize(12))
+				wdButton("全展开", false, func() {
+					var keys []string
+					keys = append(keys, modalRootTreeKey)
+					var walk func(nodes []*wd.FolderNode)
+					walk = func(nodes []*wd.FolderNode) {
+						for _, n := range nodes {
+							if len(n.Children) > 0 {
+								keys = append(keys, n.RelPath)
+								walk(n.Children)
 							}
 						}
-						expandAll(c.moveModalTree)
-						c.invalidate()
 					}
-					if obsidianButton(ctx.Key("mm-col-all"), "全收起", false).Height(28).Clicked() {
-						c.moveModalExpanded = make(map[string]bool)
-						c.invalidate()
-					}
-				})
+					walk(rawTreeMemo.Peek())
+					c.moveModalExpanded.Replace(keys...)
+				}, s.Height(28))
+				wdButton("全收起", false, func() {
+					c.moveModalExpanded.Replace(modalRootTreeKey)
+				}, s.Height(28))
+			})
 
-				// Quick access chips: Recent Move Destinations + Pinned Projects
-				if q == "" {
+			// Quick access chips: Recent Move Destinations + Pinned Projects
+			ui.Show(func() bool { return strings.TrimSpace(c.moveModalSearch.Get()) == "" }, func() {
+				ui.Dynamic(func() {
+					wsID := c.activeWorkspaceID.Get()
+					meta := metaMemo.Get()
+					pins := pinsMemo.Get()
 					type quickChip struct {
 						rel   string
 						label string
@@ -751,8 +820,8 @@ func (c *controller) renderMoveTreeModal(ctx *ui.Context) {
 					}
 					var chips []quickChip
 					seen := make(map[string]bool)
-					for _, rel := range c.recentMoveDirsByWS[c.activeWorkspaceID] {
-						if isFolderMove && (rel == c.moveModalFolderRel || strings.HasPrefix(rel, c.moveModalFolderRel+"/")) {
+					for _, rel := range c.recentMoveDirsByWS[wsID] {
+						if meta.isFolderMove && (rel == meta.folderRel || strings.HasPrefix(rel, meta.folderRel+"/")) {
 							continue
 						}
 						if seen[rel] {
@@ -765,11 +834,11 @@ func (c *controller) renderMoveTreeModal(ctx *ui.Context) {
 						}
 						chips = append(chips, quickChip{rel: rel, label: lbl})
 					}
-					for _, p := range c.cachedPins {
+					for _, p := range pins {
 						if len(chips) >= 6 {
 							break
 						}
-						if isFolderMove && (p.RelPath == c.moveModalFolderRel || strings.HasPrefix(p.RelPath, c.moveModalFolderRel+"/")) {
+						if meta.isFolderMove && (p.RelPath == meta.folderRel || strings.HasPrefix(p.RelPath, meta.folderRel+"/")) {
 							continue
 						}
 						if seen[p.RelPath] {
@@ -778,291 +847,220 @@ func (c *controller) renderMoveTreeModal(ctx *ui.Context) {
 						seen[p.RelPath] = true
 						chips = append(chips, quickChip{rel: p.RelPath, label: p.Name, isPin: true})
 					}
-					if len(chips) > 0 {
-						ui.Row(ctx).Gap(5).Wrap().AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
-							ui.Text(ctx, "快捷目标：").FontSize(11).TextColor(pal.inkMuted).SingleLine()
-							for _, ch := range chips {
-								ch := ch
-								sel := c.moveModalTargetSet && c.moveModalTargetDir == ch.rel
-								pill := ui.Row(ctx.Key("mm-q-"+ch.rel)).
-									Height(22).Padding(0, 8).Gap(4).Radius(5).
-									AlignItems(ui.Center).Cursor(ui.CursorPointer)
-								if sel {
-									pill.Background(pal.accent)
-								} else {
-									pill.Background(pal.subtle).Border(1, pal.border)
-									if pill.Hovered() {
-										pill.Background(pal.selected).BorderColor(pal.accentBorder)
-									}
-								}
-								pill.Children(func() {
-									icCol := pal.accent
-									fg := pal.inkSecondary
-									if sel {
-										icCol = pal.white
-										fg = pal.white
-									}
-									if ch.isPin {
-										ui.Icon(ctx, lucide.Pin()).Size(10, 10).TextColor(icCol)
-									} else {
-										ui.Icon(ctx, lucide.Clock()).Size(10, 10).TextColor(icCol)
-									}
-									ui.Text(ctx, ch.label).FontSize(11).FontWeight(500).TextColor(fg).SingleLine()
-								})
-								if pill.Clicked() {
-									c.moveModalTargetDir = ch.rel
-									c.moveModalTargetSet = true
-									c.initMoveModalExpansion(ch.rel)
-									c.invalidate()
-								}
-							}
-						})
-					}
-				}
-			})
-
-			// 3. Virtualized Interactive Directory Tree
-			ui.Column(ctx).
-				Height(310).
-				Margin(0, 18, 0, 18).
-				Radius(7).
-				Background(pal.rail).
-				Border(1, pal.border).
-				AlignSelf(ui.Stretch).
-				Clip().
-				Children(func() {
-					if len(entries) == 0 {
-						ui.Column(ctx).Fill().AlignItems(ui.Center).Justify(ui.Center).Gap(6).Children(func() {
-							ui.Icon(ctx, lucide.FolderSearch()).Size(24, 24).TextColor(pal.inkMuted)
-							ui.Text(ctx, "没有匹配的目录").FontSize(12).TextColor(pal.inkMuted)
-						})
+					if len(chips) == 0 {
 						return
 					}
-					c.moveModalListState.Key = func(i int) any {
-						if i >= 0 && i < len(entries) {
-							if entries[i].isRoot {
-								return "__root__"
-							}
-							return entries[i].relPath
-						}
-						return i
-					}
-					ui.List(ctx, &c.moveModalListState, len(entries), func(idx int) {
-						if idx < 0 || idx >= len(entries) {
-							return
-						}
-						e := entries[idx]
-						selected := c.moveModalTargetSet && c.moveModalTargetDir == e.relPath
-						indent := float32(10 + min(e.depth, 7)*18)
-
-						row := ui.Row(ctx.Key("mm-row-"+e.relPath)).
-							Height(30).
-							Padding(0, 10, 0, indent).
-							Gap(4).
-							AlignItems(ui.Center).
-							AlignSelf(ui.Stretch)
-						if !e.disabled {
-							row.Cursor(ui.CursorPointer)
-						}
-						if selected {
-							row.Background(pal.selected).BorderWidth(0, 0, 0, 3).BorderColor(pal.accent)
-						} else if !e.disabled && row.Hovered() {
-							row.Background(pal.hover)
-						}
-
-						row.Children(func() {
-							if e.hasChildren {
-								chev := ui.ButtonBase(ctx.Key("mm-chev-"+e.relPath)).
-									Size(18, 22).Radius(4).AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-								if chev.Hovered() {
-									chev.Background(pal.selected)
-								}
-								chev.Children(func() {
-									if e.expanded {
-										ui.Icon(ctx, lucide.ChevronDown()).Size(12, 12).TextColor(pal.inkMuted)
-									} else {
-										ui.Icon(ctx, lucide.ChevronRight()).Size(12, 12).TextColor(pal.inkMuted)
+					ui.Row().Style(s.Gap(5), s.Wrap(true), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+						ui.Text("快捷目标：").Style(s.FontSize(11), s.TextColor(pal.inkMuted), s.NoWrap(true))
+						for _, ch := range chips {
+							ch := ch
+							ui.Row().Style(
+								s.Height(22), s.Padding(0, 8), s.Gap(4), s.Radius(5),
+								s.Align(s.Center), s.Cursor(s.CursorPointer), s.BorderWidth(1),
+								s.Dynamic(func() s.Attr {
+									if c.moveModalTargetSet.Get() && c.moveModalTargetDir.Get() == ch.rel {
+										return s.Of(s.Background(pal.accent), s.BorderColor(pal.accent))
 									}
-								})
-								if chev.Clicked() {
-									if c.moveModalExpanded[e.relPath] {
-										delete(c.moveModalExpanded, e.relPath)
-									} else {
-										c.moveModalExpanded[e.relPath] = true
-									}
-									c.invalidate()
+									return s.Of(s.Background(pal.subtle), s.BorderColor(pal.border), s.Hover(s.Background(pal.selected), s.BorderColor(pal.accentBorder)))
+								}),
+							).OnClick(func() {
+								c.moveModalTargetDir.Set(ch.rel)
+								c.moveModalTargetSet.Set(true)
+								c.initMoveModalExpansion(ch.rel)
+							}).Children(func() {
+								ic := lucide.Clock()
+								if ch.isPin {
+									ic = lucide.Pin()
 								}
-							} else {
-								ui.Box(ctx).Width(18).Height(22).Shrink(0)
-							}
+								ui.Icon(ic).Style(s.Width(10), s.Height(10), s.Dynamic(func() s.Attr {
+									if c.moveModalTargetSet.Get() && c.moveModalTargetDir.Get() == ch.rel {
+										return s.TextColor(pal.white)
+									}
+									return s.TextColor(pal.accent)
+								}))
+								ui.Text(ch.label).Style(s.FontSize(11), s.FontWeight(s.Medium), s.NoWrap(true), s.Dynamic(func() s.Attr {
+									if c.moveModalTargetSet.Get() && c.moveModalTargetDir.Get() == ch.rel {
+										return s.TextColor(pal.white)
+									}
+									return s.TextColor(pal.inkSecondary)
+								}))
+							})
+						}
+					})
+				})
+			})
+		})
 
-							body := ui.Row(ctx.Key("mm-body-"+e.relPath)).
-								FillHeight().Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center)
-							body.Children(func() {
-								icColor := pal.inkSecondary
-								if e.disabled {
-									icColor = pal.inkMuted
-								} else if selected || e.expanded {
-									icColor = pal.accent
+		// 3. Virtualized Native ui.Tree
+		ui.Column().Style(
+			s.Height(300), s.Margin(0, 18, 0, 18), s.Radius(7),
+			s.Background(pal.rail), s.BorderWidth(1), s.BorderColor(pal.border),
+			s.AlignSelf(s.Stretch), s.Overflow(s.Clip),
+		).Children(func() {
+			ui.Show(func() bool { return len(treeRootsMemo.Get()) == 0 }, func() {
+				ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(6)).Children(func() {
+					ui.Icon(lucide.FolderSearch()).Style(s.Width(24), s.Height(24), s.TextColor(pal.inkMuted))
+					ui.Text("没有匹配的目录").Style(s.FontSize(12), s.TextColor(pal.inkMuted))
+				})
+			}, func() {
+				ui.Tree(
+					treeRootsMemo,
+					func(n *modalDirTreeNode) string { return n.key },
+					func(n *modalDirTreeNode) []*modalDirTreeNode { return n.children },
+					func(n *modalDirTreeNode, r ui.TreeRow) {
+						ui.Row().Style(
+							s.Width(s.Fill), s.Height(30), s.Padding(0, 8, 0, 2), s.Gap(6),
+							s.Align(s.Center),
+						).Children(func() {
+							ui.Dynamic(func() {
+								sel := c.moveModalTargetSet.Get() && c.moveModalTargetDir.Get() == n.relPath
+								icCol := pal.inkSecondary
+								if n.disabled {
+									icCol = pal.inkMuted
+								} else if sel || r.Expanded() {
+									icCol = pal.accent
 								}
 								switch {
-								case e.isRoot:
-									ui.Icon(ctx, lucide.HardDrive()).Size(13, 13).TextColor(icColor)
-								case e.access == wd.AccessDeny:
-									ui.Icon(ctx, lucide.Lock()).Size(13, 13).TextColor(pal.crimson)
-								case e.expanded:
-									ui.Icon(ctx, lucide.FolderOpen()).Size(13, 13).TextColor(icColor)
+								case n.isRoot:
+									ui.Icon(lucide.HardDrive()).Style(s.Width(13), s.Height(13), s.TextColor(icCol), s.NoShrink(true))
+								case n.access == wd.AccessDeny:
+									ui.Icon(lucide.Lock()).Style(s.Width(13), s.Height(13), s.TextColor(pal.crimson), s.NoShrink(true))
+								case r.Expanded():
+									ui.Icon(lucide.FolderOpen()).Style(s.Width(13), s.Height(13), s.TextColor(icCol), s.NoShrink(true))
 								default:
-									ui.Icon(ctx, lucide.Folder()).Size(13, 13).TextColor(icColor)
-								}
-
-								fg := pal.inkPrimary
-								fw := 400
-								if e.disabled {
-									fg = pal.inkMuted
-								} else if selected {
-									fg = pal.accentText
-									fw = 600
-								}
-								ui.Text(ctx, e.displayName).FontSize(13).FontWeight(fw).TextColor(fg).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-
-								if e.isCurrent {
-									ui.Row(ctx).Height(18).Padding(0, 6).Radius(4).Background(pal.subtle).AlignItems(ui.Center).Shrink(0).Children(func() {
-										ui.Text(ctx, "当前位置").FontSize(10).TextColor(pal.inkMuted).SingleLine()
-									})
-								} else if e.disabled {
-									ui.Row(ctx).Height(18).Padding(0, 6).Radius(4).Background(pal.subtle).AlignItems(ui.Center).Shrink(0).Children(func() {
-										ui.Text(ctx, "不可选").FontSize(10).TextColor(pal.inkMuted).SingleLine()
-									})
-								} else if selected {
-									ui.Icon(ctx, lucide.Check()).Size(13, 13).TextColor(pal.accent).Shrink(0)
-								}
-								if e.docCount > 0 {
-									ui.Text(ctx, fmt.Sprintf("%d", e.docCount)).Font(mygoui.MonoFont).FontSize(11).TextColor(pal.inkMuted).SingleLine().Shrink(0)
+									ui.Icon(lucide.Folder()).Style(s.Width(13), s.Height(13), s.TextColor(icCol), s.NoShrink(true))
 								}
 							})
-							if !e.disabled {
-								if body.DoubleClicked() {
-									if e.hasChildren {
-										if c.moveModalExpanded[e.relPath] {
-											delete(c.moveModalExpanded, e.relPath)
-										} else {
-											c.moveModalExpanded[e.relPath] = true
-										}
-										c.moveModalTargetDir = e.relPath
-										c.moveModalTargetSet = true
-										c.invalidate()
-									} else if e.relPath != currentDir {
-										if isFolderMove {
-											c.executeMoveFolder(c.moveModalFolderRel, e.relPath)
-										} else {
-											c.executeMoveDocs(c.moveModalDocIDs, e.relPath)
-										}
+
+							ui.Text(n.displayName).Style(
+								s.FontSize(13), s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.Ellipsis("…"),
+								s.Dynamic(func() s.Attr {
+									if n.disabled {
+										return s.Of(s.TextColor(pal.inkMuted), s.FontWeight(s.Regular))
 									}
-								} else if body.Clicked() {
-									c.moveModalTargetDir = e.relPath
-									c.moveModalTargetSet = true
-									c.invalidate()
-								}
+									if c.moveModalTargetSet.Get() && c.moveModalTargetDir.Get() == n.relPath {
+										return s.Of(s.TextColor(pal.accentText), s.FontWeight(s.Semibold))
+									}
+									return s.Of(s.TextColor(pal.inkPrimary), s.FontWeight(s.Regular))
+								}),
+							)
+
+							if n.isCurrent {
+								ui.Row().Style(s.Height(18), s.Padding(0, 6), s.Radius(4), s.Background(pal.subtle), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+									ui.Text("当前位置").Style(s.FontSize(10), s.TextColor(pal.inkMuted), s.NoWrap(true))
+								})
+							} else if n.disabled {
+								ui.Row().Style(s.Height(18), s.Padding(0, 6), s.Radius(4), s.Background(pal.subtle), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+									ui.Text("不可选").Style(s.FontSize(10), s.TextColor(pal.inkMuted), s.NoWrap(true))
+								})
+							} else {
+								ui.Show(func() bool {
+									return c.moveModalTargetSet.Get() && c.moveModalTargetDir.Get() == n.relPath
+								}, func() {
+									ui.Icon(lucide.Check()).Style(s.Width(13), s.Height(13), s.TextColor(pal.accent), s.NoShrink(true))
+								})
+							}
+							if n.docCount > 0 {
+								ui.Text(fmt.Sprintf("%d", n.docCount)).Style(s.Font(mygoui.MonoFont), s.FontSize(11), s.TextColor(pal.inkMuted), s.NoWrap(true), s.NoShrink(true))
 							}
 						})
-					}).Fill().Grow(1).MinHeight(0)
-				})
+					},
+				).
+					Expanded(c.moveModalExpanded).
+					Select(treeSel).
+					RowHeight(30).
+					Indent(16).
+					OnActivate(func(n *modalDirTreeNode) {
+						if n.disabled {
+							return
+						}
+						if len(n.children) > 0 {
+							c.moveModalExpanded.Toggle(n.key)
+							c.moveModalTargetDir.Set(n.relPath)
+							c.moveModalTargetSet.Set(true)
+							return
+						}
+						c.moveModalTargetDir.Set(n.relPath)
+						c.moveModalTargetSet.Set(true)
+						doConfirm()
+					}).
+					Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0))
+			})
+		})
 
-			// 4. Optional inline "Create subfolder inside selected target" bar
-			ui.Column(ctx).Padding(8, 18, 0, 18).Gap(6).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-				if c.moveModalNewFolderOpen {
-					ui.Row(ctx).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
-						inp := field.Input(ctx.Key("mm-newdir-inp"), &c.moveModalNewFolderName, field.InputProps{
-							Size:        theme.Small,
-							Placeholder: "在「" + displayDirTarget(c.moveModalTargetDir) + "」下新建文件夹…",
-						}).Grow(1)
-						sub := inp.Submitted()
-						if inp.Changed() {
-							c.invalidate()
+		// 4. Optional inline "Create subfolder inside selected target" bar
+		ui.Column().Style(s.Padding(8, 18, 0, 18), s.Gap(6), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+			ui.Show(c.moveModalNewFolderOpen, func() {
+				createSub := func() {
+					parent := c.moveModalTargetDir.Peek()
+					name := c.moveModalNewFolderName.Peek()
+					if rel, err := c.deps.Service.CreateFolder(c.activeWorkspaceID.Peek(), parent, name); err != nil {
+						c.showToast(err.Error())
+					} else {
+						c.moveModalExpanded.Add(modalRelToKey(parent))
+						if parent != "" {
+							c.expandedDirs.Add(parent)
 						}
-						if obsidianButton(ctx.Key("mm-newdir-ok"), "创建并选中", true).Height(26).Clicked() || sub {
-							parent := c.moveModalTargetDir
-							if rel, err := c.deps.Service.CreateFolder(c.activeWorkspaceID, parent, c.moveModalNewFolderName); err != nil {
-								c.showToast(err.Error())
-							} else {
-								if parent != "" {
-									c.moveModalExpanded[parent] = true
-									c.expandedDirs[parent] = true
-									c.expandRev++
-								}
-								c.moveModalTargetDir = rel
-								c.moveModalTargetSet = true
-								c.moveModalNewFolderOpen = false
-								c.moveModalNewFolderName = ""
-								c.invalidate()
-							}
-						}
-						if obsidianButton(ctx.Key("mm-newdir-cancel"), "取消", false).Height(26).Clicked() {
-							c.moveModalNewFolderOpen = false
-							c.moveModalNewFolderName = ""
-							c.invalidate()
-						}
-					})
-				} else {
-					newDirBtn := ui.Row(ctx.Key("mm-newdir-open")).Height(24).Padding(0, 6).Gap(5).Radius(4).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-					if newDirBtn.Hovered() {
-						newDirBtn.Background(pal.subtle)
-					}
-					newDirBtn.Children(func() {
-						ui.Icon(ctx, lucide.FolderPlus()).Size(13, 13).TextColor(pal.accent)
-						ui.Text(ctx, "在所选目录下新建子文件夹…").FontSize(12).FontWeight(500).TextColor(pal.accentText).SingleLine()
-					})
-					if newDirBtn.Clicked() {
-						c.moveModalNewFolderOpen = true
-						c.moveModalNewFolderName = ""
-						c.invalidate()
+						c.moveModalTargetDir.Set(rel)
+						c.moveModalTargetSet.Set(true)
+						c.moveModalNewFolderOpen.Set(false)
+						c.moveModalNewFolderName.Set("")
 					}
 				}
-			})
-
-			// 5. Footer: Live target breadcrumb + Cancel / Confirm
-			ui.Row(ctx).
-				Padding(12, 18, 14, 18).Gap(10).
-				AlignItems(ui.Center).AlignSelf(ui.Stretch).
-				BorderWidth(1, 0, 0, 0).BorderColor(pal.border).
-				Margin(8, 0, 0, 0).
-				Background(pal.toolbar).Shrink(0).
-				Children(func() {
-					destLabel := "请在上方目录树点击目标位置"
-					destCol := pal.inkMuted
-					if c.moveModalTargetSet {
-						destLabel = "目标：" + displayDirTarget(c.moveModalTargetDir)
-						destCol = pal.inkSecondary
-					}
-					ui.Text(ctx, destLabel).FontSize(12).TextColor(destCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-
-					if obsidianButton(ctx.Key("mm-cancel"), "取消", false).Height(28).Clicked() {
-						c.closeMoveModal()
-						c.invalidate()
-					}
-					confirmBtn := ui.ButtonBase(ctx.Key("mm-confirm")).
-						Height(28).Padding(0, 14).Radius(6).
-						AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
-					if canConfirm {
-						confirmBtn.Background(pal.accent).Cursor(ui.CursorPointer)
-						if confirmBtn.Hovered() {
-							confirmBtn.Background(pal.accentHover)
-						}
-					} else {
-						confirmBtn.Background(pal.borderStrong)
-					}
-					confirmBtn.Children(func() {
-						ui.Text(ctx, "移动到此处").FontSize(12).FontWeight(600).TextColor(pal.white).SingleLine()
-					})
-					if confirmBtn.Clicked() && canConfirm {
-						if isFolderMove {
-							c.executeMoveFolder(c.moveModalFolderRel, c.moveModalTargetDir)
-						} else {
-							c.executeMoveDocs(c.moveModalDocIDs, c.moveModalTargetDir)
-						}
-					}
+				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+					ui.TextInput(c.moveModalNewFolderName).
+						Placeholder("输入新文件夹名称…").
+						OnSubmit(createSub).
+						Style(s.Grow(1), s.Height(26), s.FontSize(12))
+					wdButton("创建并选中", true, createSub, s.Height(26))
+					wdButton("取消", false, func() {
+						c.moveModalNewFolderOpen.Set(false)
+						c.moveModalNewFolderName.Set("")
+					}, s.Height(26))
 				})
+			}, func() {
+				ui.Row().Style(
+					s.Height(24), s.Padding(0, 6), s.Gap(5), s.Radius(4),
+					s.Align(s.Center), s.Cursor(s.CursorPointer), s.Hover(s.Background(pal.subtle)),
+				).OnClick(func() {
+					c.moveModalNewFolderOpen.Set(true)
+					c.moveModalNewFolderName.Set("")
+				}).Children(func() {
+					ui.Icon(lucide.FolderPlus()).Style(s.Width(13), s.Height(13), s.TextColor(pal.accent))
+					ui.Text("在所选目录下新建子文件夹…").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(pal.accentText), s.NoWrap(true))
+				})
+			})
+		})
+
+		// 5. Footer: Live target breadcrumb + Cancel / Confirm
+		ui.Row().Style(
+			s.Padding(12, 18, 14, 18), s.Gap(10),
+			s.Align(s.Center), s.AlignSelf(s.Stretch),
+			s.BorderWidth(1, 0, 0, 0), s.BorderColor(pal.border), s.Margin(8, 0, 0, 0),
+			s.Background(pal.toolbar), s.NoShrink(true),
+		).Children(func() {
+			ui.Text(func() string {
+				if c.moveModalTargetSet.Get() {
+					return "目标：" + displayDirTarget(c.moveModalTargetDir.Get())
+				}
+				return "请在上方目录树点击目标位置"
+			}).Style(
+				s.FontSize(12), s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.Ellipsis("…"),
+				s.Dynamic(func() s.Attr {
+					if c.moveModalTargetSet.Get() {
+						return s.TextColor(pal.inkSecondary)
+					}
+					return s.TextColor(pal.inkMuted)
+				}),
+			)
+			wdButton("取消", false, c.closeMoveModal, s.Height(28))
+			wdButtonDyn(
+				func() string { return "移动到此处" },
+				func() bool { return true },
+				func() bool { return !canConfirmFn() },
+				doConfirm,
+				s.Height(28),
+			)
 		})
 	})
 }

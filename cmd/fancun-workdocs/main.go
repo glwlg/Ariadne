@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fancun/assets"
@@ -136,12 +138,46 @@ func buildSpanMatcher(svc *workdocs.Service) captureoverlay.SensitiveMatcherFunc
 	}
 }
 
-func applyOCRConfigToService(ocrSvc *ocr.Service, cfg workdocs.SafeDeskConfig) {
+// ocrAuthTransport injects the configured OCR API key in-memory on outbound HTTP requests
+// without mutating process environment variables (`os.Setenv`), preventing secret leakage to child processes.
+type ocrAuthTransport struct {
+	base http.RoundTripper
+	key  *atomic.Value // holds string
+}
+
+func (t *ocrAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	if t.key != nil {
+		if k, _ := t.key.Load().(string); strings.TrimSpace(k) != "" && req.Header.Get("Authorization") == "" {
+			cloned := req.Clone(req.Context())
+			cloned.Header.Set("Authorization", "Bearer "+strings.TrimSpace(k))
+			return base.RoundTrip(cloned)
+		}
+	}
+	return base.RoundTrip(req)
+}
+
+func newScopedOCRClient(apiKeyHolder *atomic.Value) *aiclient.OpenAICompatibleImageOCR {
+	client := aiclient.NewOpenAICompatibleImageOCR()
+	if client.HTTPClient == nil {
+		client.HTTPClient = &http.Client{Timeout: 120 * time.Second}
+	}
+	client.HTTPClient.Transport = &ocrAuthTransport{
+		base: client.HTTPClient.Transport,
+		key:  apiKeyHolder,
+	}
+	return client
+}
+
+func applyOCRConfigToService(ocrSvc *ocr.Service, apiKeyHolder *atomic.Value, cfg workdocs.SafeDeskConfig) {
+	if apiKeyHolder != nil {
+		apiKeyHolder.Store(strings.TrimSpace(cfg.OCR.APIKey))
+	}
 	if ocrSvc == nil {
 		return
-	}
-	if strings.TrimSpace(cfg.OCR.APIKey) != "" {
-		_ = os.Setenv("FANCUN_OCR_API_KEY", strings.TrimSpace(cfg.OCR.APIKey))
 	}
 	provider := strings.TrimSpace(cfg.OCR.Provider)
 	if provider == "" {
@@ -173,7 +209,7 @@ func main() {
 			if remoteURL != "" {
 				err = workdocs.RunStdioMCPBridge(context.Background(), os.Stdin, os.Stdout, remoteURL, remoteToken)
 			} else {
-				svc := workdocs.NewServiceWithDir(storageDir, nil)
+				svc := workdocs.NewServiceHeadless(storageDir, nil)
 				defer svc.Close()
 				err = workdocs.RunStdioMCP(context.Background(), os.Stdin, os.Stdout, svc)
 			}
@@ -184,29 +220,44 @@ func main() {
 			return
 		case "--redact-copy":
 			paths := os.Args[2:]
+			if workdocs.TrySendRedactCopyIPC(storageDir, paths) {
+				fmt.Println("已交由运行中的方寸安全工作台批量脱敏并写入剪贴板")
+				return
+			}
+			var ocrKeyHolder atomic.Value
+			ocrKeyHolder.Store("")
 			ocrSvc := ocr.NewService(nil, nil)
-			ocr.RegisterAIClient(ocrSvc, aiclient.NewOpenAICompatibleImageOCR())
-			tmpSvc := workdocs.NewServiceWithDir(storageDir, standaloneOCRAdapter{ocr: ocrSvc})
-			applyOCRConfigToService(ocrSvc, tmpSvc.SafeDeskConfig())
-			matcher := buildSpanMatcher(tmpSvc)
-			tmpSvc.Close()
-
-			summary, err := workdocs.RunCLIFileRedactCopy(storageDir, standaloneOCRAdapter{ocr: ocrSvc}, func(img []byte) ([]byte, int, error) {
+			ocr.RegisterAIClient(ocrSvc, newScopedOCRClient(&ocrKeyHolder))
+			svc := workdocs.NewServiceHeadless(storageDir, standaloneOCRAdapter{ocr: ocrSvc})
+			defer svc.Close()
+			applyOCRConfigToService(ocrSvc, &ocrKeyHolder, svc.SafeDeskConfig())
+			matcher := buildSpanMatcher(svc)
+			svc.SetImageRedactor(func(img []byte) ([]byte, int, error) {
 				return captureoverlay.RedactImageBytesWithOCR(img, ocrSvc, matcher)
-			}, paths)
+			})
+			res, err := svc.CopyRedactedFilesToClipboard(paths, "right_click")
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "%s 脱敏复制失败: %v\n", appDisplayName, err)
 				os.Exit(1)
 			}
-			fmt.Println(summary)
+			fmt.Println("方寸安全脱敏完成：" + res.FormatReceiptSummary())
 			return
 		}
 	}
 
+	mygo.App.SetName(appDisplayName)
+	mygo.App.SetVersion(appVersion)
+	mygo.App.SetLocale("zh-Hans")
+	if !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
+
+	var ocrKeyHolder atomic.Value
+	ocrKeyHolder.Store("")
 	captureSvc := capturehistory.NewService()
 	clipboardSvc := clipboardhistory.NewService(captureSvc)
 	ocrSvc := ocr.NewService(captureSvc, clipboardSvc)
-	ocr.RegisterAIClient(ocrSvc, aiclient.NewOpenAICompatibleImageOCR())
+	ocr.RegisterAIClient(ocrSvc, newScopedOCRClient(&ocrKeyHolder))
 
 	svc := workdocs.NewServiceWithDir(storageDir, standaloneOCRAdapter{ocr: ocrSvc})
 	spanMatcher := buildSpanMatcher(svc)
@@ -226,7 +277,7 @@ func main() {
 	}
 
 	applyRuntimePolicy := func(cfg workdocs.SafeDeskConfig) {
-		applyOCRConfigToService(ocrSvc, cfg)
+		applyOCRConfigToService(ocrSvc, &ocrKeyHolder, cfg)
 		if captureOverlaySvc != nil {
 			captureOverlaySvc.ApplyScreenshotPolicy(captureoverlay.ScreenshotPolicy{
 				AutoCopy:     true,
@@ -259,11 +310,49 @@ func main() {
 		}()
 	}
 
-	stopIPC := svc.StartRedactCopyIPCServer(func(ok bool, summary string) {
-		if !ok {
-			log.Printf("safedesk redact-copy blocked: %s", summary)
+	var mainWinMu sync.Mutex
+	var mainWin *mygo.Window
+	var qdCtrl *workdocsui.QuickDropController
+
+	notifyQuickDrop := func(ok bool, title, detail, outPath string) {
+		mainWinMu.Lock()
+		ctrl := qdCtrl
+		mainWinMu.Unlock()
+		if ctrl != nil {
+			ctrl.Notify(ok, title, detail, outPath)
 		}
-	})
+	}
+
+	stopIPC := svc.StartRedactCopyIPCServerWithProgress(
+		func(paths []string) {
+			mainWinMu.Lock()
+			ctrl := qdCtrl
+			mainWinMu.Unlock()
+			if ctrl != nil && len(paths) > 0 {
+				label := filepath.Base(paths[0])
+				if len(paths) > 1 {
+					label = fmt.Sprintf("%s 等 %d 个文件", label, len(paths))
+				}
+				ctrl.ShowProcessing("redact", label)
+			}
+		},
+		func(ev workdocs.RedactProgress) {
+			mainWinMu.Lock()
+			ctrl := qdCtrl
+			mainWinMu.Unlock()
+			if ctrl != nil {
+				ctrl.UpdateProgress(ev)
+			}
+		},
+		func(ok bool, summary string) {
+			if !ok {
+				log.Printf("safedesk redact-copy blocked: %s", summary)
+				notifyQuickDrop(false, "右键脱敏已拦截", summary, "")
+				return
+			}
+			notifyQuickDrop(true, "脱敏完成 · 直接 Ctrl+V 上传", summary, "")
+		},
+	)
 
 	hkMgr := workdocs.StartSafeHotkeyManager(svc.SafeDeskConfig(), workdocs.SafeHotkeyCallbacks{
 		OnSafePaste: func() {
@@ -273,10 +362,12 @@ func main() {
 			}
 			res, err := svc.SafePasteText(txt)
 			if err != nil {
+				notifyQuickDrop(false, "剪贴板脱敏失败", err.Error(), "")
 				return
 			}
 			if err := workdocs.WriteSystemClipboardText(res.RedactedText); err == nil {
 				_ = workdocs.SimulatePasteKeystroke()
+				notifyQuickDrop(true, fmt.Sprintf("安全粘贴 · 已脱敏 %d 处", res.HitCount), "已自动替换为脱敏占位符", "")
 			}
 		},
 		OnSafeRestore: func() {
@@ -286,10 +377,12 @@ func main() {
 			}
 			res, err := svc.SafeRestoreText(txt)
 			if err != nil {
+				notifyQuickDrop(false, "剪贴板还原失败", err.Error(), "")
 				return
 			}
 			if err := workdocs.WriteSystemClipboardText(res.RestoredText); err == nil {
 				_ = workdocs.SimulatePasteKeystroke()
+				notifyQuickDrop(true, fmt.Sprintf("一键还原 · 已恢复 %d 处", res.RestoredCount), "高危密钥令牌已保持拦截", "")
 			}
 		},
 		OnScreenshot: triggerScreenshot,
@@ -300,16 +393,22 @@ func main() {
 		hkMgr.UpdateConfig(cfg)
 	})
 
-	mygo.App.SetName(appDisplayName)
-	mygo.App.SetLocale("zh-Hans")
-
-	var mainWinMu sync.Mutex
-	var mainWin *mygo.Window
-	var qdWin *mygo.Window
+	mygo.App.OnSecondInstance(func(_ []string, _ string) {
+		mainWinMu.Lock()
+		w := mainWin
+		mainWinMu.Unlock()
+		if w != nil && !w.IsDestroyed() {
+			if w.IsMinimized() {
+				w.Restore()
+			}
+			w.Show()
+			w.Focus()
+		}
+	})
 
 	toggleQuickDrop := func(show bool) {
 		mainWinMu.Lock()
-		existing := qdWin
+		existing := qdCtrl
 		mainWinMu.Unlock()
 		if !show {
 			if existing != nil {
@@ -318,10 +417,9 @@ func main() {
 			return
 		}
 		if existing != nil {
-			existing.Focus()
 			return
 		}
-		w := workdocsui.OpenQuickDropWindow(workdocsui.QuickDropDeps{
+		ctrl := workdocsui.OpenQuickDropCorner(workdocsui.QuickDropDeps{
 			Service:           svc,
 			TriggerScreenshot: triggerScreenshot,
 			RevealInExplorer: func(path string) error {
@@ -330,14 +428,21 @@ func main() {
 				}
 				return nil
 			},
+			OnDisablePersist: func() {
+				cfg := svc.SafeDeskConfig()
+				if cfg.QuickDropVisible {
+					cfg.QuickDropVisible = false
+					_ = svc.UpdateSafeDeskConfig(cfg)
+				}
+			},
 			OnClose: func() {
 				mainWinMu.Lock()
-				qdWin = nil
+				qdCtrl = nil
 				mainWinMu.Unlock()
 			},
 		})
 		mainWinMu.Lock()
-		qdWin = w
+		qdCtrl = ctrl
 		mainWinMu.Unlock()
 	}
 
@@ -377,9 +482,10 @@ func main() {
 			}
 			return res[0], nil
 		},
-		TriggerScreenshot:   triggerScreenshot,
-		QueryHotkeyStatuses: hkMgr.Statuses,
-		ToggleQuickDrop:     toggleQuickDrop,
+		TriggerScreenshot:      triggerScreenshot,
+		ManageScreenshotHotkey: true,
+		QueryHotkeyStatuses:    hkMgr.Statuses,
+		ToggleQuickDrop:        toggleQuickDrop,
 		OnSafeDeskConfigUpdated: func(cfg workdocs.SafeDeskConfig) {
 			applyRuntimePolicy(cfg)
 			hkMgr.UpdateConfig(cfg)
@@ -421,6 +527,16 @@ func main() {
 		}
 		if st.Maximized && !win.IsMaximized() {
 			win.Maximize()
+		}
+		if svc.SafeDeskConfig().QuickDropVisible {
+			toggleQuickDrop(true)
+		}
+		if runtime.GOOS == "windows" && svc.SafeDeskConfig().ContextMenuEnabled {
+			go func() {
+				if err := workdocs.RegisterSafeContextMenu("", ""); err != nil {
+					log.Printf("auto-register safedesk context menu: %v", err)
+				}
+			}()
 		}
 
 		// Persist standalone window geometry with debounce.
@@ -479,6 +595,7 @@ func main() {
 				if cleanup != nil {
 					cleanup()
 				}
+				toggleQuickDrop(false)
 				hkMgr.Close()
 				stopIPC()
 				svc.Close()

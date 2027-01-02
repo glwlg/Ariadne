@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,6 +32,7 @@ type ResponseTiming struct {
 }
 
 type timingRecorder struct {
+	mu           sync.Mutex
 	start        time.Time
 	dnsStart     time.Time
 	dnsMs        int64
@@ -44,54 +46,82 @@ type timingRecorder struct {
 func newTimingContext(ctx context.Context) (context.Context, *timingRecorder) {
 	rec := &timingRecorder{start: time.Now()}
 	trace := &httptrace.ClientTrace{
-		DNSStart: func(httptrace.DNSStartInfo) { rec.dnsStart = time.Now() },
+		DNSStart: func(httptrace.DNSStartInfo) {
+			rec.mu.Lock()
+			rec.dnsStart = time.Now()
+			rec.mu.Unlock()
+		},
 		DNSDone: func(httptrace.DNSDoneInfo) {
+			rec.mu.Lock()
 			if !rec.dnsStart.IsZero() {
 				rec.dnsMs = time.Since(rec.dnsStart).Milliseconds()
 			}
+			rec.mu.Unlock()
 		},
-		ConnectStart: func(string, string) { rec.connectStart = time.Now() },
+		ConnectStart: func(string, string) {
+			rec.mu.Lock()
+			rec.connectStart = time.Now()
+			rec.mu.Unlock()
+		},
 		ConnectDone: func(string, string, error) {
+			rec.mu.Lock()
 			if !rec.connectStart.IsZero() {
 				rec.connectMs = time.Since(rec.connectStart).Milliseconds()
 			}
+			rec.mu.Unlock()
 		},
-		TLSHandshakeStart: func() { rec.tlsStart = time.Now() },
+		TLSHandshakeStart: func() {
+			rec.mu.Lock()
+			rec.tlsStart = time.Now()
+			rec.mu.Unlock()
+		},
 		TLSHandshakeDone: func(tls.ConnectionState, error) {
+			rec.mu.Lock()
 			if !rec.tlsStart.IsZero() {
 				rec.tlsMs = time.Since(rec.tlsStart).Milliseconds()
 			}
+			rec.mu.Unlock()
 		},
 		GotFirstResponseByte: func() {
+			rec.mu.Lock()
 			if rec.firstByteAt.IsZero() {
 				rec.firstByteAt = time.Now()
 			}
+			rec.mu.Unlock()
 		},
 	}
 	return httptrace.WithClientTrace(ctx, trace), rec
 }
 
 func (rec *timingRecorder) finish(responseDone time.Time) *ResponseTiming {
-	total := responseDone.Sub(rec.start).Milliseconds()
+	rec.mu.Lock()
+	start := rec.start
+	dnsMs := rec.dnsMs
+	connectMs := rec.connectMs
+	tlsMs := rec.tlsMs
+	firstByteAt := rec.firstByteAt
+	rec.mu.Unlock()
+
+	total := responseDone.Sub(start).Milliseconds()
 	if total < 0 {
 		total = 0
 	}
 	ttfb := total
 	download := int64(0)
-	if !rec.firstByteAt.IsZero() {
-		ttfb = rec.firstByteAt.Sub(rec.start).Milliseconds()
+	if !firstByteAt.IsZero() {
+		ttfb = firstByteAt.Sub(start).Milliseconds()
 		if ttfb < 0 {
 			ttfb = 0
 		}
-		download = responseDone.Sub(rec.firstByteAt).Milliseconds()
+		download = responseDone.Sub(firstByteAt).Milliseconds()
 		if download < 0 {
 			download = 0
 		}
 	}
 	return &ResponseTiming{
-		DNSMs:      rec.dnsMs,
-		ConnectMs:  rec.connectMs,
-		TLSMs:      rec.tlsMs,
+		DNSMs:      dnsMs,
+		ConnectMs:  connectMs,
+		TLSMs:      tlsMs,
 		TTFBMs:     ttfb,
 		DownloadMs: download,
 		TotalMs:    total,
@@ -100,6 +130,9 @@ func (rec *timingRecorder) finish(responseDone time.Time) *ResponseTiming {
 
 func isBinaryMediaContentType(contentType string) bool {
 	ct := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	if ct == "image/svg+xml" {
+		return false
+	}
 	return strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "audio/")
 }
 
@@ -145,6 +178,7 @@ type VarExtract struct {
 }
 
 type RequestSettings struct {
+	TimeoutSeconds     int   `json:"timeoutSeconds,omitempty"`
 	FollowRedirects    *bool `json:"followRedirects,omitempty"`
 	InsecureSkipVerify bool  `json:"insecureSkipVerify,omitempty"`
 }
@@ -501,23 +535,34 @@ func (s *Service) httpClientWithSettings(settings *RequestSettings) *http.Client
 		}
 	}
 	if settings != nil && settings.InsecureSkipVerify {
-		var transport *http.Transport
-		if existing, ok := client.Transport.(*http.Transport); ok && existing != nil {
-			transport = existing.Clone()
-		} else if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
-			transport = def.Clone()
-		} else {
-			transport = &http.Transport{}
-		}
-		if transport.TLSClientConfig == nil {
-			transport.TLSClientConfig = &tls.Config{}
-		} else {
-			transport.TLSClientConfig = transport.TLSClientConfig.Clone()
-		}
-		transport.TLSClientConfig.InsecureSkipVerify = true
-		client.Transport = transport
+		client.Transport = s.cachedInsecureTransport(client.Transport)
 	}
 	return &client
+}
+
+func (s *Service) cachedInsecureTransport(base http.RoundTripper) *http.Transport {
+	s.insecureTransportMu.Lock()
+	defer s.insecureTransportMu.Unlock()
+	if s.insecureTransport != nil && s.insecureTransportBase == base {
+		return s.insecureTransport
+	}
+	var transport *http.Transport
+	if existing, ok := base.(*http.Transport); ok && existing != nil {
+		transport = existing.Clone()
+	} else if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+		transport = def.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{}
+	} else {
+		transport.TLSClientConfig = transport.TLSClientConfig.Clone()
+	}
+	transport.TLSClientConfig.InsecureSkipVerify = true
+	s.insecureTransportBase = base
+	s.insecureTransport = transport
+	return transport
 }
 
 func dynamicVariableValue(name string) (string, bool) {
@@ -636,6 +681,13 @@ func upsertVariableList(vars []Variable, name string, value string) []Variable {
 }
 
 func (s *Service) RunCollection(req CollectionRunRequest) CollectionRunResult {
+	return s.RunCollectionContext(context.Background(), req, nil)
+}
+
+func (s *Service) RunCollectionContext(ctx context.Context, req CollectionRunRequest, onProgress func(CollectionRunResult)) CollectionRunResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	start := time.Now()
 	s.mu.RLock()
 	colIdx := s.collectionIndexLocked(req.CollectionID)
@@ -686,8 +738,15 @@ func (s *Service) RunCollection(req CollectionRunRequest) CollectionRunResult {
 		Items:        make([]CollectionRunItem, 0, len(requests)),
 	}
 
+	canceled := false
 	for _, item := range requests {
+		if ctx.Err() != nil {
+			canceled = true
+			out.OK = false
+			break
+		}
 		runRes := s.Run(RunRequest{
+			Context:           ctx,
 			CollectionID:      col.ID,
 			EnvironmentID:     envID,
 			Request:           item,
@@ -696,6 +755,9 @@ func (s *Service) RunCollection(req CollectionRunRequest) CollectionRunResult {
 			CollectionAuth:    colAuth,
 			CollectionHeaders: col.Headers,
 		})
+		if ctx.Err() != nil {
+			canceled = true
+		}
 		itemPassed := runRes.OK && runRes.Failed == 0 && (runRes.StatusCode < 400 || len(runRes.AssertionResults) > 0)
 		if itemPassed {
 			out.Passed++
@@ -724,12 +786,23 @@ func (s *Service) RunCollection(req CollectionRunRequest) CollectionRunResult {
 			Error:              runRes.Error,
 			ExtractedVariables: runRes.ExtractedVariables,
 		})
-		if req.StopOnFailure && !itemPassed {
+		if onProgress != nil {
+			snap := out
+			snap.DurationMs = time.Since(start).Milliseconds()
+			snap.Items = append([]CollectionRunItem(nil), out.Items...)
+			snap.ExtractedVariables = append([]ExtractedVariable(nil), out.ExtractedVariables...)
+			onProgress(snap)
+		}
+		if canceled || (req.StopOnFailure && !itemPassed) {
 			break
 		}
 	}
 
 	out.DurationMs = time.Since(start).Milliseconds()
-	out.Message = fmt.Sprintf("批量运行完成：%d/%d 通过", out.Passed, len(out.Items))
+	if canceled {
+		out.Message = fmt.Sprintf("批量运行已取消：已完成 %d/%d（通过 %d）", len(out.Items), out.Total, out.Passed)
+	} else {
+		out.Message = fmt.Sprintf("批量运行完成：%d/%d 通过", out.Passed, len(out.Items))
+	}
 	return out
 }

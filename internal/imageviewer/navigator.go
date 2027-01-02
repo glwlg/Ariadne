@@ -240,6 +240,46 @@ func (n *Navigator) Next() (string, int, int, bool) { return n.Step(1) }
 // Prev moves to the previous image.
 func (n *Navigator) Prev() (string, int, int, bool) { return n.Step(-1) }
 
+// Remove deletes path from the sibling list and selects the next remaining neighbor (if any).
+func (n *Navigator) Remove(path string) (nextPath string, nextIndex int, total int, hasNext bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.files) == 0 {
+		n.index = -1
+		return "", -1, 0, false
+	}
+	target := filepath.Clean(strings.TrimSpace(path))
+	removeIdx := -1
+	for i, f := range n.files {
+		if samePath(f, target) {
+			removeIdx = i
+			break
+		}
+	}
+	if removeIdx < 0 {
+		if n.index >= 0 && n.index < len(n.files) {
+			return n.files[n.index], n.index, len(n.files), true
+		}
+		return "", -1, len(n.files), false
+	}
+	n.files = append(n.files[:removeIdx], n.files[removeIdx+1:]...)
+	total = len(n.files)
+	if total == 0 {
+		n.index = -1
+		return "", -1, 0, false
+	}
+	if n.index > removeIdx {
+		n.index--
+	}
+	if n.index >= total {
+		n.index = total - 1
+	}
+	if n.index < 0 {
+		n.index = 0
+	}
+	return n.files[n.index], n.index, total, true
+}
+
 // DefaultPreloadCapacity keeps current + prev 2 + next 2 = 5 entries max.
 const DefaultPreloadCapacity = 5
 

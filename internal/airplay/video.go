@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"unicode/utf8"
 
 	"fancun/internal/contracts"
 )
@@ -17,6 +18,11 @@ type videoEvent struct {
 	Height int    `json:"height"`
 	Title  string `json:"title"`
 	Client string `json:"client"`
+}
+
+type receiverPreferences struct {
+	FrameRate    int    `json:"frameRate"`
+	ReceiverName string `json:"receiverName,omitempty"`
 }
 
 type videoEventWriter struct {
@@ -78,6 +84,9 @@ func (w *videoEventWriter) parse(line []byte) {
 
 func (status Status) StateLabel() string {
 	if !status.Ready {
+		if status.UnsupportedPlatform {
+			return "当前仅支持 Windows"
+		}
 		if status.LastError != "" {
 			return "投屏不可用"
 		}
@@ -104,9 +113,7 @@ func (s *Service) loadPreferences() error {
 	if err != nil {
 		return fmt.Errorf("读取投屏设置失败：%w", err)
 	}
-	var preferences struct {
-		FrameRate int `json:"frameRate"`
-	}
+	var preferences receiverPreferences
 	if err := json.Unmarshal(raw, &preferences); err != nil {
 		return fmt.Errorf("读取投屏设置失败：%w", err)
 	}
@@ -114,7 +121,25 @@ func (s *Service) loadPreferences() error {
 		return fmt.Errorf("投屏帧率必须为 30 或 60")
 	}
 	s.frameRate = preferences.FrameRate
+	if custom := sanitizeReceiverName(preferences.ReceiverName); custom != "" {
+		s.customName = custom
+		s.name = custom
+	}
 	return nil
+}
+
+func (s *Service) savePreferencesLocked(fps int, customName string) error {
+	if err := os.MkdirAll(s.dataDir, 0o700); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(receiverPreferences{
+		FrameRate:    fps,
+		ReceiverName: customName,
+	})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(s.dataDir, "preferences.json"), append(raw, '\n'), 0o600)
 }
 
 func (s *Service) SetFrameRate(fps int) contracts.ActionResult {
@@ -124,31 +149,80 @@ func (s *Service) SetFrameRate(fps int) contracts.ActionResult {
 		return contracts.ActionResult{Message: "投屏帧率必须为 30 或 60"}
 	}
 	status := s.Status()
-	if status.FrameRate == fps && s.preferencesError == "" {
+	s.mu.Lock()
+	prefErr := s.preferencesError
+	customName := s.customName
+	s.mu.Unlock()
+	if status.FrameRate == fps && prefErr == "" {
 		return contracts.ActionResult{OK: true, Message: fmt.Sprintf("当前已设为 %d fps", fps)}
 	}
 	if status.Running {
-		if result := s.stopLocked(); !result.OK {
+		if result := s.stopReceiverLocked(); !result.OK {
 			return result
 		}
 	}
-	if err := os.MkdirAll(s.dataDir, 0o700); err != nil {
-		return contracts.ActionResult{Message: "保存投屏设置失败：" + err.Error()}
-	}
-	raw := []byte(fmt.Sprintf("{\"frameRate\":%d}\n", fps))
-	if err := os.WriteFile(filepath.Join(s.dataDir, "preferences.json"), raw, 0o600); err != nil {
+	if err := s.savePreferencesLocked(fps, customName); err != nil {
 		return contracts.ActionResult{Message: "保存投屏设置失败：" + err.Error()}
 	}
 	s.mu.Lock()
 	s.frameRate = fps
 	s.preferencesError = ""
 	s.mu.Unlock()
+	s.notifyStatusChange()
+
 	message := fmt.Sprintf("已设为 %d fps", fps)
 	if status.Running {
 		if result := s.startLocked(); !result.OK {
 			return result
 		}
 		message += "，请在 iPhone 重新连接投屏"
+	}
+	return contracts.ActionResult{OK: true, Message: message}
+}
+
+// SetReceiverName updates the advertised AirPlay receiver name, persists it to
+// preferences.json, and restarts the receiver if currently running.
+func (s *Service) SetReceiverName(name string) contracts.ActionResult {
+	s.operations.Lock()
+	defer s.operations.Unlock()
+
+	clean := sanitizeReceiverName(name)
+	if clean == "" {
+		return contracts.ActionResult{Message: "接收名称不能为空"}
+	}
+	if utf8.RuneCountInString(clean) > 64 {
+		return contracts.ActionResult{Message: "接收名称不能超过 64 个字符"}
+	}
+
+	status := s.Status()
+	s.mu.Lock()
+	fps := s.frameRate
+	prefErr := s.preferencesError
+	s.mu.Unlock()
+	if status.ReceiverName == clean && prefErr == "" {
+		return contracts.ActionResult{OK: true, Message: "接收名称未变更：" + clean}
+	}
+	if status.Running {
+		if result := s.stopReceiverLocked(); !result.OK {
+			return result
+		}
+	}
+	if err := s.savePreferencesLocked(fps, clean); err != nil {
+		return contracts.ActionResult{Message: "保存接收名称失败：" + err.Error()}
+	}
+	s.mu.Lock()
+	s.customName = clean
+	s.name = clean
+	s.preferencesError = ""
+	s.mu.Unlock()
+	s.notifyStatusChange()
+
+	message := "已将接收名称设为 " + clean
+	if status.Running {
+		if result := s.startLocked(); !result.OK {
+			return result
+		}
+		message += "，请在 iPhone 重新选择投屏设备"
 	}
 	return contracts.ActionResult{OK: true, Message: message}
 }

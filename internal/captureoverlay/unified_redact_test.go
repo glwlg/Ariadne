@@ -66,4 +66,19 @@ func TestUnifiedRedactImageBytesWithOCRFailClosedAndMatcher(t *testing.T) {
 	if _, _, err := RedactImageBytesWithOCR(srcPNG, failOCR, matcher); err == nil {
 		t.Fatal("expected Fail-Closed block when OCR service fails")
 	}
+
+	// 4. Cross-line wrapped sensitive term via unified matcher must redact both lines.
+	wrappedOCR := &fakeOCRProvider{
+		result: ocr.Result{
+			OK: true,
+			Lines: []ocr.Line{
+				{Text: "客户：星河", Rect: ocr.Rect{X: 10, Y: 4, Width: 90, Height: 14}},
+				{Text: "集团架构图", Rect: ocr.Rect{X: 10, Y: 20, Width: 90, Height: 14}},
+			},
+		},
+	}
+	outWrapped, hitsWrapped, err := RedactImageBytesWithOCR(srcPNG, wrappedOCR, matcher)
+	if err != nil || hitsWrapped != 2 || len(outWrapped) == 0 {
+		t.Fatalf("expected 2 redacted regions across wrapped lines, got hits=%d err=%v", hitsWrapped, err)
+	}
 }

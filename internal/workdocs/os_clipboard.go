@@ -24,6 +24,11 @@ type RedactCopyResult struct {
 // and Post-Redaction Audit, then writes them to the OS file clipboard (`CF_HDROP` on Windows /
 // `NSPasteboard` on macOS) so the user can immediately press Ctrl+V / Cmd+V in any browser AI.
 func (s *Service) CopyRedactedFilesToClipboard(srcPaths []string, channel string) (RedactCopyResult, error) {
+	return s.CopyRedactedFilesToClipboardWithProgress(srcPaths, channel, nil)
+}
+
+// CopyRedactedFilesToClipboardWithProgress is CopyRedactedFilesToClipboard with real-time progress reporting.
+func (s *Service) CopyRedactedFilesToClipboardWithProgress(srcPaths []string, channel string, onProgress RedactProgressFunc) (RedactCopyResult, error) {
 	if len(srcPaths) == 0 {
 		return RedactCopyResult{}, errors.New("未指定需要脱敏的文件")
 	}
@@ -36,14 +41,34 @@ func (s *Service) CopyRedactedFilesToClipboard(srcPaths []string, channel string
 		return RedactCopyResult{}, err
 	}
 
+	validPaths := make([]string, 0, len(srcPaths))
+	for _, raw := range srcPaths {
+		if p := strings.TrimSpace(raw); p != "" {
+			validPaths = append(validPaths, p)
+		}
+	}
+
 	res := RedactCopyResult{}
 	var firstErr error
-	for _, raw := range srcPaths {
-		p := strings.TrimSpace(raw)
-		if p == "" {
-			continue
+	totalFiles := len(validPaths)
+	for idx, p := range validPaths {
+		var fileCB RedactProgressFunc
+		if onProgress != nil {
+			basePct := float32(idx) * 95.0 / float32(max(1, totalFiles))
+			spanPct := 95.0 / float32(max(1, totalFiles))
+			filePrefix := ""
+			if totalFiles > 1 {
+				filePrefix = fmt.Sprintf("[%d/%d] ", idx+1, totalFiles)
+			}
+			fileCB = func(ev RedactProgress) {
+				onProgress(RedactProgress{
+					Stage:   filePrefix + ev.Stage,
+					Detail:  ev.Detail,
+					Percent: basePct + (ev.Percent/100.0)*spanPct,
+				})
+			}
 		}
-		rep, err := s.RedactFileToPath(p, batchDir, "", channel)
+		rep, err := s.RedactFileToPathWithProgress(p, batchDir, "", channel, fileCB)
 		if err != nil {
 			res.SkippedOrBlocked = append(res.SkippedOrBlocked, fmt.Sprintf("%s: %v", filepath.Base(p), err))
 			if firstErr == nil {
@@ -65,6 +90,7 @@ func (s *Service) CopyRedactedFilesToClipboard(srcPaths []string, channel string
 		return res, errors.New("没有可安全脱敏的文件")
 	}
 
+	emitRedactProgress(onProgress, "正在写入系统剪贴板", "马上就绪，可直接 Ctrl+V 上传", 98)
 	if err := WriteFilesToSystemClipboard(res.StagedPaths); err != nil {
 		return res, fmt.Errorf("写入系统文件剪贴板失败: %w", err)
 	}

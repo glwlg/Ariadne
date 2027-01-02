@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -15,13 +16,12 @@ import (
 	"fancun/assets"
 	"fancun/internal/imageviewer"
 	"fancun/internal/mygoui"
+	"fancun/internal/mygoui/lucide"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/glass"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/motion"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 // Deps configures external host callbacks and optional initial image paths for the viewer.
@@ -32,14 +32,17 @@ type Deps struct {
 	OpenFileDialog func(parent *mygo.Window, multiple bool) ([]string, error)
 	SaveFileDialog func(parent *mygo.Window, defaultPath string) (string, error)
 	OnTitleChange  func(string)
+	TrashItem      func(string) error
+	RevealItem     func(string) error
 }
 
-// WindowOptions returns the standard custom-titlebar window configuration for Fancun Image Viewer.
+// WindowOptions returns the standard macOS/Windows-aware custom-titlebar window configuration
+// for Fancun Image Viewer.
 func WindowOptions(title string, content mygo.Content) mygo.WindowOptions {
 	if strings.TrimSpace(title) == "" {
 		title = "Fancun 看图"
 	}
-	return mygo.WindowOptions{
+	opts := mygo.WindowOptions{
 		Title:             title,
 		Content:           content,
 		TitleBarStyle:     mygo.TitleBarHidden,
@@ -50,6 +53,12 @@ func WindowOptions(title string, content mygo.Content) mygo.WindowOptions {
 		MinWidth:          520,
 		MinHeight:         380,
 	}
+	if runtime.GOOS == "darwin" {
+		opts.TitleBarStyle = mygo.TitleBarHiddenInset
+		opts.TitleBarHeight = 36
+		opts.HideWindowButtons = false
+	}
+	return opts
 }
 
 // NewView builds the native GPU Image Viewer view matching Fancun's tool window contract.
@@ -62,11 +71,14 @@ func NewView(deps Deps) (content mygo.Content, bindWindow func(*mygo.Window), re
 	return content, bindWindow, refresh, cleanup
 }
 
-// Controller drives the Image Viewer state, preloader, annotations, and dual-image compare mode.
+// Controller drives the Image Viewer state, async preloader, Liquid Glass HUD,
+// annotations (rect/ellipse/arrow/mosaic/blur + undo/redo), EXIF info, trash, and curtain compare.
 type Controller struct {
 	deps Deps
 
 	mu        sync.Mutex
+	sigMu     sync.Mutex
+	uiCtx     *ui.Context
 	win       *mygo.Window
 	stop      bool
 	maximized bool
@@ -80,11 +92,10 @@ type Controller struct {
 	thumbs *imageviewer.ThumbnailCache
 
 	// Bottom filmstrip thumbnail navigation bar
-	showThumbnails      bool
-	thumbScroll         ui.ScrollState
-	thumbStripRect      ui.Rect
-	thumbEnsureVisible  bool
-	thumbLastTrackedIdx int
+	showThumbnails bool
+	thumbScroll    *ui.ScrollState
+	thumbStripRect ui.Rect
+	thumbStripEl   ui.Element
 
 	// GPU pixel-release & periodic OS memory return tracking
 	renderedCurrentSeq uint64
@@ -101,18 +112,20 @@ type Controller struct {
 	flipV     bool
 
 	// Smooth 60fps viewport animation state (UI thread)
-	animZoom     float32
-	animPanX     float32
-	animPanY     float32
-	animRotDeg   float32
-	animSeq      uint64
-	animInit     bool
-	animLastTick time.Time
+	animZoom   float32
+	animPanX   float32
+	animPanY   float32
+	animRotDeg float32
+	animSeq    uint64
+	animInit   bool
+	frameLoop  *ui.FrameLoop
+	viewportEl ui.Element
 
 	// Window & theme state
 	alwaysOnTop  bool
 	darkTheme    bool
 	settingsOpen bool
+	infoOpen     bool
 	assocStatus  imageviewer.ShellIntegrationStatus
 	assocLoaded  bool
 
@@ -121,7 +134,7 @@ type Controller struct {
 	compareSplit    float32
 	draggingDivider bool
 
-	// Lightweight vector & mosaic annotations
+	// Lightweight vector & mosaic/blur annotations
 	annotateMode bool
 	activeTool   imageviewer.AnnotationTool
 	activeColor  color.RGBA
@@ -129,7 +142,7 @@ type Controller struct {
 	annotations  imageviewer.AnnotationStack
 	draftAnn     *imageviewer.Annotation
 
-	// Animated GIF state
+	// Animated GIF / APNG state
 	gifFrameIdx int
 	gifLastTick time.Time
 
@@ -144,36 +157,132 @@ type Controller struct {
 	hoverY        float32
 	canvasHovered bool
 
+	// Retained reactive signals
+	darkThemeSig      *ui.Signal[bool]
+	maximizedSig      *ui.Signal[bool]
+	alwaysOnTopSig    *ui.Signal[bool]
+	settingsOpenSig   *ui.Signal[bool]
+	infoOpenSig       *ui.Signal[bool]
+	assocStatusSig    *ui.Signal[imageviewer.ShellIntegrationStatus]
+	currentSig        *ui.Signal[*imageviewer.DecodedImage]
+	loadingSig        *ui.Signal[bool]
+	loadErrSig        *ui.Signal[string]
+	siblingsSig       *ui.Signal[[]string]
+	activeIdxSig      *ui.Signal[int]
+	zoomPctSig        *ui.Signal[int]
+	fitModeSig        *ui.Signal[bool]
+	flipHSig          *ui.Signal[bool]
+	flipVSig          *ui.Signal[bool]
+	showThumbnailsSig *ui.Signal[bool]
+	thumbTickSig      *ui.Signal[uint64]
+	annotateModeSig   *ui.Signal[bool]
+	activeToolSig     *ui.Signal[imageviewer.AnnotationTool]
+	activeColorSig    *ui.Signal[color.RGBA]
+	activeStrokeSig   *ui.Signal[float32]
+	annCountSig       *ui.Signal[int]
+	redoCountSig      *ui.Signal[int]
+	compareModeSig    *ui.Signal[bool]
+	dragOverSig       *ui.Signal[bool]
+	canvasCursorSig   *ui.Signal[s.CursorShape]
+
 	toasts mygoui.ToastQueue
 }
 
 // NewController creates a viewer controller and immediately starts loading any InitialPaths.
 func NewController(deps Deps) *Controller {
 	c := &Controller{
-		deps:                deps,
-		nav:                 imageviewer.NewNavigator(),
-		cache:               imageviewer.NewPreloadCache(imageviewer.DefaultPreloadCapacity, imageviewer.DecodeFile),
-		showThumbnails:      true,
-		thumbEnsureVisible:  true,
-		thumbLastTrackedIdx: -1,
-		fitMode:             true,
-		zoom:                1.0,
-		darkTheme:           true,
-		compareSplit:        0.5,
-		activeTool:          imageviewer.ToolArrow,
-		activeColor:         imageviewer.PaletteColors[0],
-		activeStroke:        4,
+		deps:              deps,
+		nav:               imageviewer.NewNavigator(),
+		cache:             imageviewer.NewPreloadCache(imageviewer.DefaultPreloadCapacity, imageviewer.DecodeFile),
+		showThumbnails:    true,
+		thumbScroll:       ui.NewScrollState(),
+		fitMode:           true,
+		zoom:              1.0,
+		darkTheme:         true,
+		compareSplit:      0.5,
+		activeTool:        imageviewer.ToolArrow,
+		activeColor:       imageviewer.PaletteColors[0],
+		activeStroke:      4,
+		darkThemeSig:      ui.NewSignal(true),
+		maximizedSig:      ui.NewSignal(false),
+		alwaysOnTopSig:    ui.NewSignal(false),
+		settingsOpenSig:   ui.NewSignal(false),
+		infoOpenSig:       ui.NewSignal(false),
+		assocStatusSig:    ui.NewSignalFunc(imageviewer.ShellIntegrationStatus{}, nil),
+		currentSig:        ui.NewSignalFunc[*imageviewer.DecodedImage](nil, nil),
+		loadingSig:        ui.NewSignal(false),
+		loadErrSig:        ui.NewSignal(""),
+		siblingsSig:       ui.NewSignalFunc([]string(nil), nil),
+		activeIdxSig:      ui.NewSignal(-1),
+		zoomPctSig:        ui.NewSignal(100),
+		fitModeSig:        ui.NewSignal(true),
+		flipHSig:          ui.NewSignal(false),
+		flipVSig:          ui.NewSignal(false),
+		showThumbnailsSig: ui.NewSignal(true),
+		thumbTickSig:      ui.NewSignal(uint64(0)),
+		annotateModeSig:   ui.NewSignal(false),
+		activeToolSig:     ui.NewSignal(imageviewer.ToolArrow),
+		activeColorSig:    ui.NewSignal(imageviewer.PaletteColors[0]),
+		activeStrokeSig:   ui.NewSignal(float32(4)),
+		annCountSig:       ui.NewSignal(0),
+		redoCountSig:      ui.NewSignal(0),
+		compareModeSig:    ui.NewSignal(false),
+		dragOverSig:       ui.NewSignal(false),
+		canvasCursorSig:   ui.NewSignal(s.CursorDefault),
 	}
 	c.thumbs = imageviewer.NewThumbnailCache(
 		imageviewer.DefaultThumbnailCapacity,
 		imageviewer.DefaultThumbnailMaxSide,
 		imageviewer.DefaultThumbnailWorkers,
-		c.Refresh,
+		c.onThumbnailReady,
 	)
 	if len(deps.InitialPaths) > 0 {
 		c.OpenPaths(deps.InitialPaths)
 	}
 	return c
+}
+
+func (c *Controller) onThumbnailReady() {
+	c.runOnUI(func() {
+		c.thumbTickSig.Update(func(v uint64) uint64 { return v + 1 })
+	})
+}
+
+func (c *Controller) runOnUI(fn func()) {
+	c.sigMu.Lock()
+	ctx := c.uiCtx
+	if ctx == nil {
+		c.mu.Lock()
+		stopped := c.stop
+		c.mu.Unlock()
+		if !stopped {
+			fn()
+		}
+		c.sigMu.Unlock()
+		return
+	}
+	c.sigMu.Unlock()
+	ctx.Post(func() {
+		c.mu.Lock()
+		stopped := c.stop
+		c.mu.Unlock()
+		if stopped {
+			return
+		}
+		fn()
+	})
+}
+
+func (c *Controller) repaintCanvas() {
+	if c.viewportEl.Valid() {
+		c.viewportEl.Repaint()
+	}
+}
+
+func (c *Controller) startFrameLoop() {
+	if c.frameLoop != nil && !c.frameLoop.Running() {
+		c.frameLoop.Start()
+	}
 }
 
 // BindWindow attaches a mygo.Window to handle maximize state, always-on-top, and OS file drops.
@@ -201,8 +310,11 @@ func (c *Controller) BindWindow(w *mygo.Window) {
 	c.updateWindowTitle()
 }
 
-// Refresh forces a repaint of the viewer window.
+// Refresh forces a repaint of the viewer canvas and window.
 func (c *Controller) Refresh() {
+	c.runOnUI(func() {
+		c.repaintCanvas()
+	})
 	mygoui.Invalidate(c.currentWindow())
 }
 
@@ -214,6 +326,9 @@ func (c *Controller) Cleanup() {
 	c.current = nil
 	c.compareB = nil
 	c.mu.Unlock()
+	if c.frameLoop != nil {
+		c.frameLoop.Stop()
+	}
 	if c.thumbs != nil {
 		c.thumbs.Close()
 	}
@@ -244,10 +359,9 @@ func (c *Controller) setMaximized(v bool) {
 	c.mu.Lock()
 	changed := c.maximized != v
 	c.maximized = v
-	win := c.win
 	c.mu.Unlock()
 	if changed {
-		mygoui.Invalidate(win)
+		c.runOnUI(func() { c.maximizedSig.Set(v) })
 	}
 }
 
@@ -314,50 +428,124 @@ func (c *Controller) openSinglePath(path string, keepCompare bool) {
 	if cleaned == "" {
 		return
 	}
-	prev := c.currentImage()
 	_, idx, _, _ := c.nav.Open(cleaned)
-	siblings, _ := c.nav.Siblings()
-
+	siblings, activeIdx := c.nav.Siblings()
 	c.cache.Pin(cleaned)
-	// Fast synchronous cache hit or immediate decode
-	img, err := c.cache.Get(cleaned)
+
+	// Fast 0ms path if already cached.
+	if cached, hit := c.cache.Peek(cleaned); hit && cached != nil {
+		c.commitLoadedImage(cached, nil, siblings, activeIdx, keepCompare, 0)
+		return
+	}
+
+	// Cache miss: decode asynchronously so the UI thread NEVER stalls!
 	c.mu.Lock()
 	c.loadSeq++
-	if err != nil {
-		c.loadErr = err.Error()
-	} else {
-		c.current = img
-		c.loadErr = ""
-	}
+	seq := c.loadSeq
 	if !keepCompare {
 		c.compareMode = false
 		c.compareB = nil
 	}
 	c.mu.Unlock()
 
-	if prev != nil && prev != img {
-		prev.DropPixelated()
-		prev.DropRawRGBA()
-	}
-	c.resetViewportForNewImage()
-	c.thumbEnsureVisible = true
-	if err == nil && len(siblings) > 1 && idx >= 0 {
-		c.cache.PreloadAround(siblings, idx)
-	}
-	c.maybeFreeOSMemory()
-	c.updateWindowTitle()
-	c.Refresh()
+	c.runOnUI(func() {
+		c.loadingSig.Set(true)
+		c.loadErrSig.Set("")
+		c.siblingsSig.Set(siblings)
+		c.activeIdxSig.Set(activeIdx)
+		if !keepCompare {
+			c.compareModeSig.Set(false)
+		}
+	})
+
+	go func() {
+		img, err := c.cache.Get(cleaned)
+		c.mu.Lock()
+		stale := c.stop || c.loadSeq != seq
+		c.mu.Unlock()
+		if stale {
+			return
+		}
+		c.commitLoadedImage(img, err, siblings, idx, keepCompare, seq)
+	}()
+}
+
+func (c *Controller) commitLoadedImage(
+	img *imageviewer.DecodedImage,
+	err error,
+	siblings []string,
+	idx int,
+	keepCompare bool,
+	expectedSeq uint64,
+) {
+	c.runOnUI(func() {
+		c.mu.Lock()
+		if c.stop || (expectedSeq != 0 && c.loadSeq != expectedSeq) {
+			c.mu.Unlock()
+			return
+		}
+		prev := c.current
+		if expectedSeq == 0 {
+			c.loadSeq++
+		}
+		if err != nil {
+			c.loadErr = err.Error()
+		} else {
+			c.current = img
+			c.loadErr = ""
+		}
+		if !keepCompare {
+			c.compareMode = false
+			c.compareB = nil
+		}
+		loadErr := c.loadErr
+		cur := c.current
+		c.mu.Unlock()
+
+		if prev != nil && prev != img {
+			prev.DropPixelated()
+			prev.DropRawRGBA()
+		}
+
+		c.resetViewportForNewImageOnUI()
+		c.loadingSig.Set(false)
+		c.loadErrSig.Set(loadErr)
+		c.currentSig.Set(cur)
+		c.siblingsSig.Set(siblings)
+		c.activeIdxSig.Set(idx)
+		if !keepCompare {
+			c.compareModeSig.Set(false)
+		}
+		c.ensureActiveThumbVisible(siblings, idx)
+		c.syncZoomBadgeOnUI()
+		c.syncCanvasCursor()
+
+		if err == nil && len(siblings) > 1 && idx >= 0 {
+			c.cache.PreloadAround(siblings, idx)
+		}
+		c.maybeFreeOSMemory()
+		c.updateWindowTitle()
+		c.repaintCanvas()
+		if cur != nil && cur.IsAnimated() {
+			c.startFrameLoop()
+		}
+	})
 }
 
 func (c *Controller) openComparePair(pathA, pathB string) {
 	c.openSinglePath(pathA, true)
 	c.loadCompareImageB(pathB)
-	c.annotateMode = false
-	c.draftAnn = nil
-	c.compareMode = true
-	c.compareSplit = 0.5
-	c.updateWindowTitle()
-	c.Refresh()
+	c.runOnUI(func() {
+		c.annotateMode = false
+		c.draftAnn = nil
+		c.compareMode = true
+		c.compareSplit = 0.5
+		c.annotateModeSig.Set(false)
+		c.compareModeSig.Set(true)
+		c.syncCanvasCursor()
+		c.updateWindowTitle()
+		c.repaintCanvas()
+	})
 }
 
 func (c *Controller) loadCompareImageB(pathB string) {
@@ -365,15 +553,30 @@ func (c *Controller) loadCompareImageB(pathB string) {
 	if cleaned == "" {
 		return
 	}
-	imgB, err := c.cache.Get(cleaned)
-	if err != nil {
-		c.toasts.Error(c.currentWindow(), "无法载入对比图 B："+err.Error())
+	if cached, hit := c.cache.Peek(cleaned); hit && cached != nil {
+		c.mu.Lock()
+		c.compareB = cached
+		c.mu.Unlock()
+		c.Refresh()
 		return
 	}
-	c.mu.Lock()
-	c.compareB = imgB
-	c.mu.Unlock()
-	c.Refresh()
+	go func() {
+		imgB, err := c.cache.Get(cleaned)
+		c.mu.Lock()
+		stopped := c.stop
+		c.mu.Unlock()
+		if stopped {
+			return
+		}
+		if err != nil {
+			c.toasts.Error(c.currentWindow(), "无法载入对比图 B："+err.Error())
+			return
+		}
+		c.mu.Lock()
+		c.compareB = imgB
+		c.mu.Unlock()
+		c.Refresh()
+	}()
 }
 
 func (c *Controller) stepSibling(delta int) {
@@ -390,59 +593,47 @@ func (c *Controller) jumpToIndex(targetIdx int) {
 		return
 	}
 	if cur := c.currentImage(); cur != nil && cur.Path == nextPath {
-		c.thumbEnsureVisible = true
-		c.Refresh()
+		siblings, _ := c.nav.Siblings()
+		c.runOnUI(func() {
+			c.ensureActiveThumbVisible(siblings, idx)
+		})
 		return
 	}
 	c.loadSiblingAt(nextPath, idx)
 }
 
 func (c *Controller) loadSiblingAt(nextPath string, idx int) {
-	prev := c.currentImage()
 	siblings, _ := c.nav.Siblings()
 	c.cache.Pin(nextPath)
 
-	// Check 0ms preloaded cache first
-	if cached, hit := c.cache.Peek(nextPath); hit {
-		c.mu.Lock()
-		c.loadSeq++
-		c.current = cached
-		c.loadErr = ""
-		c.mu.Unlock()
-		if prev != nil && prev != cached {
-			prev.DropPixelated()
-			prev.DropRawRGBA()
-		}
-		c.resetViewportForNewImage()
-		c.thumbEnsureVisible = true
-		c.cache.PreloadAround(siblings, idx)
-		c.maybeFreeOSMemory()
-		c.updateWindowTitle()
-		c.Refresh()
+	// 0ms preloaded cache hit
+	if cached, hit := c.cache.Peek(nextPath); hit && cached != nil {
+		c.commitLoadedImage(cached, nil, siblings, idx, true, 0)
 		return
 	}
 
-	// Cache miss: decode now (still fast) and trigger preloads
-	img, err := c.cache.Get(nextPath)
+	// Cache miss: decode asynchronously off the UI thread!
 	c.mu.Lock()
 	c.loadSeq++
-	if err != nil {
-		c.loadErr = err.Error()
-	} else {
-		c.current = img
-		c.loadErr = ""
-	}
+	seq := c.loadSeq
 	c.mu.Unlock()
-	if prev != nil && prev != img {
-		prev.DropPixelated()
-		prev.DropRawRGBA()
-	}
-	c.resetViewportForNewImage()
-	c.thumbEnsureVisible = true
-	c.cache.PreloadAround(siblings, idx)
-	c.maybeFreeOSMemory()
-	c.updateWindowTitle()
-	c.Refresh()
+
+	c.runOnUI(func() {
+		c.loadingSig.Set(true)
+		c.activeIdxSig.Set(idx)
+		c.ensureActiveThumbVisible(siblings, idx)
+	})
+
+	go func() {
+		img, err := c.cache.Get(nextPath)
+		c.mu.Lock()
+		stale := c.stop || c.loadSeq != seq
+		c.mu.Unlock()
+		if stale {
+			return
+		}
+		c.commitLoadedImage(img, err, siblings, idx, true, seq)
+	}()
 }
 
 func (c *Controller) maybeFreeOSMemory() {
@@ -463,13 +654,17 @@ func (c *Controller) maybeFreeOSMemory() {
 
 func (c *Controller) toggleThumbnails() {
 	c.showThumbnails = !c.showThumbnails
-	if c.showThumbnails {
-		c.thumbEnsureVisible = true
-	}
-	c.Refresh()
+	show := c.showThumbnails
+	c.runOnUI(func() {
+		c.showThumbnailsSig.Set(show)
+		if show {
+			siblings, idx := c.nav.Siblings()
+			c.ensureActiveThumbVisible(siblings, idx)
+		}
+	})
 }
 
-func (c *Controller) resetViewportForNewImage() {
+func (c *Controller) resetViewportForNewImageOnUI() {
 	c.fitMode = true
 	c.zoom = 1.0
 	c.panX = 0
@@ -481,6 +676,26 @@ func (c *Controller) resetViewportForNewImage() {
 	c.draftAnn = nil
 	c.gifFrameIdx = 0
 	c.gifLastTick = time.Time{}
+	c.animInit = false
+	c.fitModeSig.Set(true)
+	c.flipHSig.Set(false)
+	c.flipVSig.Set(false)
+	c.syncAnnotationSignalsOnUI()
+}
+
+func (c *Controller) syncZoomBadgeOnUI() {
+	img := c.currentImage()
+	pct := 100
+	if img != nil {
+		pct = int(math.Round(float64(c.effectiveZoom(c.canvasRect, img)) * 100))
+	}
+	c.zoomPctSig.Set(pct)
+	c.fitModeSig.Set(c.fitMode)
+}
+
+func (c *Controller) syncAnnotationSignalsOnUI() {
+	c.annCountSig.Set(c.annotations.Len())
+	c.redoCountSig.Set(c.annotations.RedoLen())
 }
 
 func (c *Controller) toggleFitOrActual() {
@@ -497,14 +712,18 @@ func (c *Controller) toggleFitOrActual() {
 		c.panX = 0
 		c.panY = 0
 	}
-	c.Refresh()
+	c.syncZoomBadgeOnUI()
+	c.startFrameLoop()
+	c.repaintCanvas()
 }
 
 func (c *Controller) setFitMode() {
 	c.fitMode = true
 	c.panX = 0
 	c.panY = 0
-	c.Refresh()
+	c.syncZoomBadgeOnUI()
+	c.startFrameLoop()
+	c.repaintCanvas()
 }
 
 func (c *Controller) zoomByStep(factor float32) {
@@ -514,7 +733,6 @@ func (c *Controller) zoomByStep(factor float32) {
 	cx := c.canvasRect.W * 0.5
 	cy := c.canvasRect.H * 0.5
 	c.zoomAroundCanvasLocal(factor, cx, cy)
-	c.Refresh()
 }
 
 func (c *Controller) rotateBy(deg int) {
@@ -522,7 +740,9 @@ func (c *Controller) rotateBy(deg int) {
 		return
 	}
 	c.rotateDeg = (((c.rotateDeg + deg) % 360) + 360) % 360
-	c.Refresh()
+	c.syncZoomBadgeOnUI()
+	c.startFrameLoop()
+	c.repaintCanvas()
 }
 
 func (c *Controller) toggleFlipH() {
@@ -530,7 +750,8 @@ func (c *Controller) toggleFlipH() {
 		return
 	}
 	c.flipH = !c.flipH
-	c.Refresh()
+	c.flipHSig.Set(c.flipH)
+	c.repaintCanvas()
 }
 
 func (c *Controller) toggleFlipV() {
@@ -538,21 +759,36 @@ func (c *Controller) toggleFlipV() {
 		return
 	}
 	c.flipV = !c.flipV
-	c.Refresh()
+	c.flipVSig.Set(c.flipV)
+	c.repaintCanvas()
 }
 
 // ToggleAlwaysOnTop toggles window always-on-top state and notifies the native window.
 func (c *Controller) ToggleAlwaysOnTop() {
 	c.alwaysOnTop = !c.alwaysOnTop
+	onTop := c.alwaysOnTop
 	if win := c.currentWindow(); win != nil && !win.IsDestroyed() {
-		win.SetAlwaysOnTop(c.alwaysOnTop)
+		win.SetAlwaysOnTop(onTop)
 	}
-	if c.alwaysOnTop {
+	c.runOnUI(func() { c.alwaysOnTopSig.Set(onTop) })
+	if onTop {
 		c.toasts.Info(c.currentWindow(), "窗口已置顶")
 	} else {
 		c.toasts.Info(c.currentWindow(), "已取消置顶")
 	}
-	c.Refresh()
+}
+
+func (c *Controller) toggleTheme() {
+	c.darkTheme = !c.darkTheme
+	dark := c.darkTheme
+	c.runOnUI(func() {
+		c.darkThemeSig.Set(dark)
+		c.sigMu.Lock()
+		ctx := c.uiCtx
+		c.sigMu.Unlock()
+		applyViewerThemeToContext(ctx, dark)
+		c.repaintCanvas()
+	})
 }
 
 func (c *Controller) toggleAnnotateMode() {
@@ -566,10 +802,14 @@ func (c *Controller) toggleAnnotateMode() {
 		if c.activeTool == imageviewer.ToolNone {
 			c.activeTool = imageviewer.ToolArrow
 		}
+		c.compareModeSig.Set(false)
+		c.activeToolSig.Set(c.activeTool)
 	} else {
 		c.draftAnn = nil
 	}
-	c.Refresh()
+	c.annotateModeSig.Set(c.annotateMode)
+	c.syncCanvasCursor()
+	c.repaintCanvas()
 }
 
 func (c *Controller) toggleCompareMode() {
@@ -581,10 +821,10 @@ func (c *Controller) toggleCompareMode() {
 	if c.compareMode {
 		c.annotateMode = false
 		c.draftAnn = nil
+		c.annotateModeSig.Set(false)
 		if c.compareSplit <= 0.05 || c.compareSplit >= 0.95 {
 			c.compareSplit = 0.5
 		}
-		// If no Image B chosen yet and a next sibling exists, pre-fill B with the next sibling for instant compare!
 		if c.compareImage() == nil {
 			siblings, idx := c.nav.Siblings()
 			if len(siblings) > 1 && idx >= 0 {
@@ -595,7 +835,33 @@ func (c *Controller) toggleCompareMode() {
 			}
 		}
 	}
-	c.Refresh()
+	c.compareModeSig.Set(c.compareMode)
+	c.syncCanvasCursor()
+	c.repaintCanvas()
+}
+
+func (c *Controller) undoAnnotation() {
+	if c.annotations.Undo() {
+		c.syncAnnotationSignalsOnUI()
+		c.toasts.Info(c.currentWindow(), "已撤销上一步标注")
+		c.repaintCanvas()
+	}
+}
+
+func (c *Controller) redoAnnotation() {
+	if c.annotations.Redo() {
+		c.syncAnnotationSignalsOnUI()
+		c.toasts.Info(c.currentWindow(), "已重做标注")
+		c.repaintCanvas()
+	}
+}
+
+func (c *Controller) clearAnnotations() {
+	if c.annotations.Len() > 0 {
+		c.annotations.Clear()
+		c.syncAnnotationSignalsOnUI()
+		c.repaintCanvas()
+	}
 }
 
 func (c *Controller) compositeCurrentImage() *image.RGBA {
@@ -603,8 +869,19 @@ func (c *Controller) compositeCurrentImage() *image.RGBA {
 	if img == nil {
 		return nil
 	}
-	raw, err := img.EnsureRawRGBA()
-	if err != nil || raw == nil {
+	var raw *image.RGBA
+	if img.IsSVG && img.SVG != nil {
+		w := max(1, img.Width)
+		h := max(1, img.Height)
+		raw = img.SVG.Image(w, h, nil)
+	} else {
+		var err error
+		raw, err = img.EnsureRawRGBA()
+		if err != nil {
+			return nil
+		}
+	}
+	if raw == nil {
 		return nil
 	}
 	out := imageviewer.RenderAnnotated(raw, c.annotations.Clone())
@@ -635,6 +912,79 @@ func (c *Controller) copyCurrentImage() {
 	}
 }
 
+func (c *Controller) revealCurrentInFolder() {
+	img := c.currentImage()
+	if img == nil || strings.TrimSpace(img.Path) == "" {
+		return
+	}
+	path := img.Path
+	if c.deps.RevealItem != nil {
+		if err := c.deps.RevealItem(path); err != nil {
+			c.toasts.Error(c.currentWindow(), "打开所在目录失败："+err.Error())
+		}
+		return
+	}
+	go func() {
+		if err := mygo.Shell.RevealItem(path); err != nil {
+			mygo.Shell.ShowItemInFolder(path)
+		}
+	}()
+}
+
+// deleteCurrentToTrash moves the current image to the OS trash, evicts it from caches,
+// removes it from the folder navigator, and advances smoothly to the next sibling.
+func (c *Controller) deleteCurrentToTrash() {
+	img := c.currentImage()
+	if img == nil || strings.TrimSpace(img.Path) == "" {
+		return
+	}
+	target := img.Path
+	base := filepath.Base(target)
+
+	trashFn := c.deps.TrashItem
+	if trashFn == nil {
+		trashFn = mygo.Shell.TrashItem
+	}
+	if err := trashFn(target); err != nil {
+		c.toasts.Error(c.currentWindow(), "移至回收站失败："+err.Error())
+		return
+	}
+
+	c.cache.Evict(target)
+	if c.thumbs != nil {
+		c.thumbs.Evict(target)
+	}
+	nextPath, nextIdx, _, hasNext := c.nav.Remove(target)
+	c.toasts.Success(c.currentWindow(), "已移至回收站："+base)
+
+	if hasNext && nextPath != "" {
+		c.loadSiblingAt(nextPath, nextIdx)
+		return
+	}
+
+	// No remaining images in folder: clear to empty state cleanly.
+	c.mu.Lock()
+	c.loadSeq++
+	c.current = nil
+	c.compareB = nil
+	c.compareMode = false
+	c.annotateMode = false
+	c.loadErr = ""
+	c.mu.Unlock()
+	c.runOnUI(func() {
+		c.resetViewportForNewImageOnUI()
+		c.currentSig.Set(nil)
+		c.siblingsSig.Set(nil)
+		c.activeIdxSig.Set(-1)
+		c.compareModeSig.Set(false)
+		c.annotateModeSig.Set(false)
+		c.infoOpenSig.Set(false)
+		c.syncCanvasCursor()
+		c.updateWindowTitle()
+		c.repaintCanvas()
+	})
+}
+
 func (c *Controller) openFileDialog(forCompareB bool) {
 	go func() {
 		var paths []string
@@ -653,7 +1003,7 @@ func (c *Controller) openFileDialog(forCompareB bool) {
 				Filters: []mygo.FileFilter{
 					{
 						Name:       "图片文件",
-						Extensions: []string{"png", "jpg", "jpeg", "webp", "avif", "heic", "gif", "svg", "bmp", "ico", "tif", "tiff", "jfif"},
+						Extensions: []string{"png", "jpg", "jpeg", "webp", "avif", "heic", "heif", "gif", "svg", "bmp", "ico", "tif", "tiff", "jfif"},
 					},
 				},
 			})
@@ -663,8 +1013,11 @@ func (c *Controller) openFileDialog(forCompareB bool) {
 		}
 		if forCompareB {
 			c.loadCompareImageB(paths[0])
-			c.compareMode = true
-			c.Refresh()
+			c.runOnUI(func() {
+				c.compareMode = true
+				c.compareModeSig.Set(true)
+				c.repaintCanvas()
+			})
 			return
 		}
 		c.OpenPaths(paths)
@@ -682,9 +1035,13 @@ func (c *Controller) saveCopyDialog() {
 	if img != nil && img.Path != "" {
 		ext := filepath.Ext(img.Path)
 		stem := strings.TrimSuffix(filepath.Base(img.Path), ext)
-		suffix := "_copy.png"
+		outExt := ".png"
+		if strings.EqualFold(ext, ".jpg") || strings.EqualFold(ext, ".jpeg") {
+			outExt = ".jpg"
+		}
+		suffix := "_copy" + outExt
 		if c.annotations.Len() > 0 {
-			suffix = "_annotated.png"
+			suffix = "_annotated" + outExt
 		}
 		defaultName = filepath.Join(filepath.Dir(img.Path), stem+suffix)
 	}
@@ -701,21 +1058,30 @@ func (c *Controller) saveCopyDialog() {
 				DefaultPath: defaultName,
 				Filters: []mygo.FileFilter{
 					{Name: "PNG 图片", Extensions: []string{"png"}},
+					{Name: "JPEG 图片", Extensions: []string{"jpg", "jpeg"}},
 				},
 			})
 		}
 		if err != nil || strings.TrimSpace(dest) == "" {
 			return
 		}
-		if !strings.EqualFold(filepath.Ext(dest), ".png") {
+		ext := strings.ToLower(filepath.Ext(dest))
+		var encoded []byte
+		var encErr error
+		switch ext {
+		case ".jpg", ".jpeg":
+			encoded, encErr = imageviewer.EncodeJPEG(out, 92)
+		case ".png":
+			encoded, encErr = imageviewer.EncodePNG(out)
+		default:
 			dest += ".png"
+			encoded, encErr = imageviewer.EncodePNG(out)
 		}
-		pngBytes, encErr := imageviewer.EncodePNG(out)
 		if encErr != nil {
 			c.toasts.Error(c.currentWindow(), "编码失败："+encErr.Error())
 			return
 		}
-		if writeErr := os.WriteFile(dest, pngBytes, 0o644); writeErr != nil {
+		if writeErr := os.WriteFile(dest, encoded, 0o644); writeErr != nil {
 			c.toasts.Error(c.currentWindow(), "保存失败："+writeErr.Error())
 			return
 		}
@@ -746,8 +1112,10 @@ func (c *Controller) updateWindowTitle() {
 }
 
 func (c *Controller) refreshShellAssocStatus() {
-	c.assocStatus = imageviewer.QueryShellIntegration()
+	st := imageviewer.QueryShellIntegration()
+	c.assocStatus = st
 	c.assocLoaded = true
+	c.runOnUI(func() { c.assocStatusSig.Set(st) })
 }
 
 func (c *Controller) openExternalURL(u string) {
@@ -758,106 +1126,177 @@ func (c *Controller) openExternalURL(u string) {
 	go func() { _ = mygo.Shell.OpenExternal(u) }()
 }
 
-func (c *Controller) handleShortcuts(ctx *ui.Context) {
-	if ctx.Shortcut(ui.Ctrl, ui.KeyO) {
+func (c *Controller) buildViewportContextMenu(m *ui.Menu) {
+	img := c.currentImage()
+	hasImg := img != nil
+
+	m.Item("打开图片...").Shortcut(ui.Cmd, ui.KeyO).OnClick(func() {
 		c.openFileDialog(false)
-	}
-	if ctx.Shortcut(ui.Ctrl, ui.KeyS) {
-		c.saveCopyDialog()
-	}
-	if ctx.Shortcut(ui.Ctrl, ui.KeyC) {
-		c.copyCurrentImage()
-	}
-	if ctx.Shortcut(ui.Ctrl, ui.KeyZ) {
-		if c.annotations.Undo() {
-			c.toasts.Info(c.currentWindow(), "已撤销上一步标注")
-			c.Refresh()
+	})
+	m.Separator()
+
+	m.Item("复制图片").Shortcut(ui.Cmd, ui.KeyC).Disabled(!hasImg).OnClick(c.copyCurrentImage)
+	m.Item("另存为 PNG / JPEG...").Shortcut(ui.Cmd, ui.KeyS).Disabled(!hasImg).OnClick(c.saveCopyDialog)
+	m.Item("在文件夹中显示").Disabled(!hasImg || strings.TrimSpace(img.Path) == "").OnClick(c.revealCurrentInFolder)
+	m.Item("图片信息 / EXIF").Shortcut(0, ui.KeyI).Disabled(!hasImg).OnClick(func() {
+		c.infoOpen = !c.infoOpen
+		c.infoOpenSig.Set(c.infoOpen)
+	})
+
+	m.Separator()
+	m.Submenu("缩放", func(sub *ui.Menu) {
+		sub.Item("适应窗口").Shortcut(0, ui.Key0).Disabled(!hasImg).OnClick(c.setFitMode)
+		sub.Item("原始像素 (1:1)").Shortcut(0, ui.Key1).Disabled(!hasImg).OnClick(c.toggleFitOrActual)
+		sub.Item("放大").Shortcut(ui.Cmd, ui.KeyEqual).Disabled(!hasImg).OnClick(func() { c.zoomByStep(1.25) })
+		sub.Item("缩小").Shortcut(ui.Cmd, ui.KeyMinus).Disabled(!hasImg).OnClick(func() { c.zoomByStep(0.8) })
+	})
+	m.Submenu("旋转与翻转", func(sub *ui.Menu) {
+		sub.Item("顺时针旋转 90°").Shortcut(0, ui.KeyR).Disabled(!hasImg).OnClick(func() { c.rotateBy(90) })
+		sub.Item("逆时针旋转 90°").Shortcut(ui.Shift, ui.KeyR).Disabled(!hasImg).OnClick(func() { c.rotateBy(-90) })
+		sub.Item("水平翻转").Checked(c.flipH).Disabled(!hasImg).OnClick(c.toggleFlipH)
+		sub.Item("垂直翻转").Checked(c.flipV).Disabled(!hasImg).OnClick(c.toggleFlipV)
+	})
+
+	m.Separator()
+	m.Item("标注模式").Checked(c.annotateMode).Shortcut(0, ui.KeyA).Disabled(!hasImg).OnClick(c.toggleAnnotateMode)
+	m.Item("双图对比").Checked(c.compareMode).Shortcut(0, ui.KeyC).Disabled(!hasImg).OnClick(c.toggleCompareMode)
+	m.Item("窗口置顶").Checked(c.alwaysOnTop).Shortcut(0, ui.KeyT).OnClick(c.ToggleAlwaysOnTop)
+
+	m.Separator()
+	m.Item("移至回收站").Shortcut(0, ui.KeyDelete).Danger().Disabled(!hasImg || strings.TrimSpace(img.Path) == "").OnClick(c.deleteCurrentToTrash)
+}
+
+func (c *Controller) registerShortcuts() {
+	ui.Shortcut(ui.Cmd, ui.KeyO, func() { c.openFileDialog(false) })
+	ui.Shortcut(ui.Cmd, ui.KeyS, c.saveCopyDialog)
+	ui.Shortcut(ui.Cmd, ui.KeyC, c.copyCurrentImage)
+	ui.Shortcut(ui.Cmd, ui.KeyZ, c.undoAnnotation)
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ, c.redoAnnotation)
+	ui.Shortcut(ui.Cmd, ui.KeyY, c.redoAnnotation)
+	ui.Shortcut(ui.Cmd, ui.KeyEqual, func() { c.zoomByStep(1.25) })
+	ui.Shortcut(ui.Cmd, ui.KeyMinus, func() { c.zoomByStep(0.8) })
+	ui.Shortcut(ui.Cmd, ui.KeyBackspace, c.deleteCurrentToTrash)
+
+	ui.Shortcut(0, ui.KeyDelete, c.deleteCurrentToTrash)
+	ui.Shortcut(0, ui.KeyLeft, func() { c.stepSibling(-1) })
+	ui.Shortcut(0, ui.KeyBackspace, func() { c.stepSibling(-1) })
+	ui.Shortcut(0, ui.KeyRight, func() { c.stepSibling(1) })
+	ui.Shortcut(0, ui.KeySpace, func() { c.stepSibling(1) })
+	ui.Shortcut(0, ui.Key1, c.toggleFitOrActual)
+	ui.Shortcut(0, ui.Key0, c.setFitMode)
+	ui.Shortcut(0, ui.KeyEqual, func() { c.zoomByStep(1.25) })
+	ui.Shortcut(0, ui.KeyMinus, func() { c.zoomByStep(0.8) })
+	ui.Shortcut(ui.Shift, ui.KeyR, func() { c.rotateBy(-90) })
+	ui.Shortcut(0, ui.KeyR, func() { c.rotateBy(90) })
+	ui.Shortcut(0, ui.KeyT, c.ToggleAlwaysOnTop)
+	ui.Shortcut(0, ui.KeyB, c.toggleThumbnails)
+	ui.Shortcut(0, ui.KeyA, c.toggleAnnotateMode)
+	ui.Shortcut(0, ui.KeyC, c.toggleCompareMode)
+	ui.Shortcut(0, ui.KeyI, func() {
+		if c.currentImage() == nil {
+			return
 		}
-	}
-	if ctx.Shortcut(0, ui.KeyLeft) || ctx.Shortcut(0, ui.KeyBackspace) {
-		c.stepSibling(-1)
-	}
-	if ctx.Shortcut(0, ui.KeyRight) || ctx.Shortcut(0, ui.KeySpace) {
-		c.stepSibling(1)
-	}
-	if ctx.Shortcut(0, ui.Key1) {
-		c.toggleFitOrActual()
-	}
-	if ctx.Shortcut(0, ui.Key0) {
-		c.setFitMode()
-	}
-	if ctx.Shortcut(0, ui.KeyEqual) || ctx.Shortcut(ui.Ctrl, ui.KeyEqual) {
-		c.zoomByStep(1.25)
-	}
-	if ctx.Shortcut(0, ui.KeyMinus) || ctx.Shortcut(ui.Ctrl, ui.KeyMinus) {
-		c.zoomByStep(0.8)
-	}
-	if ctx.Shortcut(ui.Shift, ui.KeyR) {
-		c.rotateBy(-90)
-	} else if ctx.Shortcut(0, ui.KeyR) {
-		c.rotateBy(90)
-	}
-	if ctx.Shortcut(0, ui.KeyT) {
-		c.ToggleAlwaysOnTop()
-	}
-	if ctx.Shortcut(0, ui.KeyB) {
-		c.toggleThumbnails()
-	}
-	if ctx.Shortcut(0, ui.KeyA) {
-		c.toggleAnnotateMode()
-	}
-	if ctx.Shortcut(0, ui.KeyC) {
-		c.toggleCompareMode()
-	}
-	if ctx.Shortcut(0, ui.KeyEscape) {
+		c.infoOpen = !c.infoOpen
+		c.infoOpenSig.Set(c.infoOpen)
+	})
+	ui.Shortcut(0, ui.KeyEscape, func() {
 		switch {
+		case c.infoOpen:
+			c.infoOpen = false
+			c.infoOpenSig.Set(false)
 		case c.settingsOpen:
 			c.settingsOpen = false
+			c.settingsOpenSig.Set(false)
 		case c.annotateMode:
 			c.annotateMode = false
 			c.draftAnn = nil
+			c.annotateModeSig.Set(false)
+			c.syncCanvasCursor()
+			c.repaintCanvas()
 		case c.compareMode:
 			c.compareMode = false
+			c.compareModeSig.Set(false)
+			c.syncCanvasCursor()
+			c.repaintCanvas()
 		}
-	}
+	})
 }
 
-// Render builds a single UI frame of the Image Viewer.
-func (c *Controller) Render(ctx *ui.Context) {
-	tk, pal := applyViewerTheme(ctx, c.darkTheme)
-	c.handleShortcuts(ctx)
+// Render mounts the retained mygo 1.0 Image Viewer view (runs once per mount).
+// Signature matches ui.View(ctrl.Render) used by cmd/fancun-viewer and NewView.
+func (c *Controller) Render() {
+	ctx := ui.Current()
+	applyViewerThemeToContext(ctx, c.darkThemeSig.Peek())
 
-	root := ui.Column(ctx).Fill().Background(pal.canvasBg)
-	dragOver := root.FileDragOver()
-	if dropped := root.DroppedFiles(); len(dropped) > 0 {
-		c.HandleDroppedFiles(dropped)
+	c.sigMu.Lock()
+	c.uiCtx = ctx
+	c.sigMu.Unlock()
+
+	c.frameLoop = ui.OnFrame(c.stepFrameAnimation)
+	if cur := c.currentImage(); cur != nil && cur.IsAnimated() {
+		c.frameLoop.Start()
 	}
 
-	root.Children(func() {
-		c.renderTitleBar(ctx, tk, pal)
-		ui.Box(ctx).Height(1).FillWidth().Background(pal.border).Shrink(0)
-		c.renderViewport(ctx, pal, dragOver)
-		ui.Box(ctx).Height(1).FillWidth().Background(pal.border).Shrink(0)
-		if c.annotateMode {
-			c.renderAnnotationBar(ctx, pal)
-			ui.Box(ctx).Height(1).FillWidth().Background(pal.border).Shrink(0)
+	ui.OnCleanup(func() {
+		if c.frameLoop != nil {
+			c.frameLoop.Stop()
 		}
-		if c.filmstripVisible() {
-			c.renderFilmstrip(ctx, pal)
-			ui.Box(ctx).Height(1).FillWidth().Background(pal.border).Shrink(0)
+		c.sigMu.Lock()
+		if c.uiCtx == ctx {
+			c.uiCtx = nil
 		}
-		c.renderBottomBar(ctx, pal)
+		c.sigMu.Unlock()
 	})
 
-	c.toasts.FlushAndRender(ctx)
+	// Keep settingsOpen/infoOpen fields synced when popover closes via outside click/Escape.
+	ui.Watch(func() bool { return c.settingsOpenSig.Get() }, func(open, _ bool) {
+		c.settingsOpen = open
+		if open && !c.assocLoaded {
+			c.refreshShellAssocStatus()
+		}
+	})
+	ui.Watch(func() bool { return c.infoOpenSig.Get() }, func(open, _ bool) {
+		c.infoOpen = open
+	})
+
+	c.registerShortcuts()
+
+	ui.Column().
+		OnFileDragOver(func(over bool) { c.dragOverSig.Set(over) }).
+		OnFileDrop(c.HandleDroppedFiles).
+		Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Dynamic(func() s.Attr {
+				return s.Background(paletteFor(c.darkThemeSig.Get()).canvasBg)
+			}),
+		).
+		Children(func() {
+			c.buildTitleBar(ctx)
+			c.buildHairline()
+			c.buildViewportWithFloatingHUD()
+			c.buildFilmstrip()
+			c.toasts.Bind()
+		})
+}
+
+func (c *Controller) buildHairline() {
+	ui.Box().Style(
+		s.Height(1),
+		s.Width(s.Fill),
+		s.NoShrink(true),
+		s.Dynamic(func() s.Attr {
+			return s.Background(paletteFor(c.darkThemeSig.Get()).border)
+		}),
+	)
 }
 
 var (
-	viewerBrandSVG = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><circle cx="5.75" cy="6" r="1.25"/><path d="M14 10.5 10.75 7.25 4.5 13.5"/></svg>`))
-	winMinSVG      = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><line x1="1.5" y1="6" x2="10.5" y2="6"/></svg>`))
-	winMaxSVG      = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.75" y="1.75" width="8.5" height="8.5" rx="1"/></svg>`))
-	winRestSVG     = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15"><rect x="1.75" y="3.5" width="6.75" height="6.75" rx="0.9"/><path d="M3.75 3.5V2.25a.75.75 0 0 1 .75-.75h5a.75.75 0 0 1 .75.75v5a.75.75 0 0 1-.75.75H8.5"/></svg>`))
-	winCloseSVG    = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"><line x1="2.2" y1="2.2" x2="9.8" y2="9.8"/><line x1="9.8" y1="2.2" x2="2.2" y2="9.8"/></svg>`))
+	viewerBrandSVG    = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><circle cx="5.75" cy="6" r="1.25"/><path d="M14 10.5 10.75 7.25 4.5 13.5"/></svg>`))
+	winMinSVG         = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><line x1="1.5" y1="6" x2="10.5" y2="6"/></svg>`))
+	winMaxSVG         = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.75" y="1.75" width="8.5" height="8.5" rx="1"/></svg>`))
+	winRestSVG        = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15"><rect x="1.75" y="3.5" width="6.75" height="6.75" rx="0.9"/><path d="M3.75 3.5V2.25a.75.75 0 0 1 .75-.75h5a.75.75 0 0 1 .75.75v5a.75.75 0 0 1-.75.75H8.5"/></svg>`))
+	winCloseSVG       = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"><line x1="2.2" y1="2.2" x2="9.8" y2="9.8"/><line x1="9.8" y1="2.2" x2="2.2" y2="9.8"/></svg>`))
 	viewerBrandOnce   sync.Once
 	viewerBrandBitmap *ui.Bitmap
 )
@@ -869,659 +1308,920 @@ func getViewerBrandBitmap() *ui.Bitmap {
 	return viewerBrandBitmap
 }
 
-func (c *Controller) renderTitleBar(ctx *ui.Context, tk *theme.Tokens, pal *viewerPalette) {
-	img := c.currentImage()
-	_, idx, total := c.nav.Current()
-	isMax := c.isMaximized()
-	zoomPct := int(math.Round(float64(c.effectiveZoom(c.canvasRect, img)) * 100))
-
-	bar := ui.Row(ctx).
-		Height(34).
-		Padding(0, 0, 0, 10).
-		AlignItems(ui.Center).
-		Background(pal.chromeBg).
-		Shrink(0)
-
-	bar.Children(func() {
+func (c *Controller) buildTitleBar(ctx *ui.Context) {
+	ui.Row().Style(
+		s.Align(s.Center),
+		s.NoShrink(true),
+		s.Dynamic(func() s.Attr {
+			p := paletteFor(c.darkThemeSig.Get())
+			tb := ctx.TitleBar().Get()
+			h := float32(34)
+			if tb.Height > h {
+				h = tb.Height
+			}
+			padLeft := float32(10)
+			if tb.Left > 0 {
+				padLeft = tb.Left + 8
+			}
+			padRight := float32(0)
+			if runtime.GOOS == "darwin" || tb.Right > 0 {
+				padRight = max(float32(10), tb.Right)
+			}
+			return s.Of(
+				s.Height(h),
+				s.Padding(0, padRight, 0, padLeft),
+				s.Background(p.chromeBg),
+			)
+		}),
+	).Children(func() {
 		// Left: brand icon + filename + metadata pills
-		ui.Row(ctx).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-			ui.Box(ctx).
-				Width(20).Height(20).
-				AlignItems(ui.Center).Justify(ui.Center).
-				DragWindow().
-				Children(func() {
+		ui.Dynamic(func() {
+			p := paletteFor(c.darkThemeSig.Get())
+			img := c.currentSig.Get()
+			siblings := c.siblingsSig.Get()
+			idx := c.activeIdxSig.Get()
+			total := len(siblings)
+			zoomPct := c.zoomPctSig.Get()
+
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Box().DragWindow().Style(
+					s.Width(20), s.Height(20),
+					s.Align(s.Center), s.Justify(s.Center),
+				).Children(func() {
 					if bmp := getViewerBrandBitmap(); bmp != nil {
-						ui.Image(ctx, bmp).Size(18, 18).Fit(ui.Contain)
+						ui.Image(bmp).Fit(ui.Contain).Style(s.Width(18), s.Height(18))
 					} else {
-						ui.Icon(ctx, viewerBrandSVG).Size(15, 15).TextColor(pal.accent)
+						ui.Icon(viewerBrandSVG).Style(s.Width(15), s.Height(15), s.TextColor(p.accent))
 					}
 				})
 
-			name := "Fancun 看图"
-			if img != nil && img.Path != "" {
-				name = filepath.Base(img.Path)
-			}
-			ui.Text(ctx, name).
-				FontSize(12.5).
-				FontWeight(600).
-				TextColor(pal.text).
-				SingleLine().
-				Ellipsis("…").
-				MaxWidth(260).
-				DragWindow()
+				name := "Fancun 看图"
+				if img != nil && img.Path != "" {
+					name = filepath.Base(img.Path)
+				}
+				ui.Text(name).DragWindow().Style(
+					s.FontSize(12.5),
+					s.FontWeight(s.Semibold),
+					s.TextColor(p.text),
+					s.NoWrap(true),
+					s.Ellipsis("…"),
+					s.MaxWidth(260),
+				)
 
-			if img != nil {
-				if total > 0 && idx >= 0 {
-					metaPill(ctx, pal, fmt.Sprintf("%d / %d", idx+1, total), true)
+				if img != nil {
+					if total > 0 && idx >= 0 {
+						metaPill(p, fmt.Sprintf("%d / %d", idx+1, total), true)
+					}
+					metaPill(p, fmt.Sprintf("%d×%d", img.Width, img.Height), false)
+					if img.FileSize > 0 {
+						metaPill(p, imageviewer.FormatFileSize(img.FileSize), false)
+					}
+					metaPill(p, fmt.Sprintf("%d%%", zoomPct), true)
+					if img.Format != "" {
+						metaPill(p, img.Format, false)
+					}
 				}
-				metaPill(ctx, pal, fmt.Sprintf("%d×%d", img.Width, img.Height), false)
-				if img.FileSize > 0 {
-					metaPill(ctx, pal, imageviewer.FormatFileSize(img.FileSize), false)
-				}
-				metaPill(ctx, pal, fmt.Sprintf("%d%%", zoomPct), true)
-				if img.Format != "" {
-					metaPill(ctx, pal, img.Format, false)
-				}
-			}
+			})
 		})
 
-		// Draggable spacer
-		ui.Box(ctx).Grow(1).MinWidth(20).FillHeight().DragWindow()
+		// Draggable titlebar spacer
+		ui.Box().DragWindow().Style(s.Grow(1), s.MinWidth(20), s.Height(s.Fill))
 
-		// Right: Quick Pin Always-On-Top (T), Theme toggle, Settings popover, Win11 caption controls
-		ui.Row(ctx).FillHeight().AlignItems(ui.Center).Shrink(0).Children(func() {
-			// Pin Always-On-Top (T)
-			pinEl := ui.Row(ctx).
-				Height(24).
-				Padding(0, 8).
-				Gap(4).
-				Radius(5).
-				Margin(0, 4, 0, 0).
-				AlignItems(ui.Center).
-				Cursor(ui.CursorPointer)
-			pinColor := pal.textMuted
-			pinLabel := "置顶"
-			if c.alwaysOnTop {
-				pinEl.Background(pal.pinActiveBg)
-				pinEl.Border(1, pal.pinActiveText)
-				pinColor = pal.pinActiveText
-				pinLabel = "已置顶"
-			} else if pinEl.Hovered() {
-				pinEl.Background(pal.hoverBg)
-				pinColor = pal.text
-			}
-			pinEl.Children(func() {
-				icon := lucide.Pin()
-				ui.Icon(ctx, icon).Size(13, 13).TextColor(pinColor)
-				ui.Text(ctx, pinLabel).FontSize(11.5).FontWeight(boolWeight(c.alwaysOnTop, 600, 400)).TextColor(pinColor).SingleLine()
+		// Right: Info/EXIF popover, Pin Always-On-Top, Theme toggle, Settings popover, Win/Linux caption controls
+		ui.Row().Style(s.Height(s.Fill), s.Align(s.Center), s.Gap(2), s.NoShrink(true)).Children(func() {
+			// Info / EXIF popover trigger
+			infoBtn := ui.ButtonBase().
+				Label("图片信息").
+				Tooltip("图片信息与 EXIF (I)").
+				OnClick(func() {
+					if c.currentImage() == nil {
+						return
+					}
+					c.infoOpenSig.Set(!c.infoOpenSig.Peek())
+				}).
+				Style(
+					s.Width(28), s.Height(24), s.Radius(5),
+					s.Align(s.Center), s.Justify(s.Center),
+					s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					s.Dynamic(func() s.Attr {
+						p := paletteFor(c.darkThemeSig.Get())
+						if c.infoOpenSig.Get() {
+							return s.Of(s.Background(p.activeBg), s.TextColor(p.accent))
+						}
+						return s.Of(s.TextColor(p.textMuted), s.Hover(s.Background(p.hoverBg), s.TextColor(p.text)))
+					}),
+				)
+			infoBtn.Children(func() {
+				ui.Icon(lucide.Info()).Style(s.Width(14), s.Height(14))
 			})
-			if pinEl.Clicked() {
-				c.ToggleAlwaysOnTop()
-			}
+			ui.Popover(infoBtn, c.infoOpenSig, func(panel ui.Element) {
+				p := paletteFor(c.darkThemeSig.Peek())
+				panel.Style(
+					s.Width(320),
+					s.Padding(14),
+					s.Gap(8),
+					s.Radius(10),
+					s.Background(p.chromeBg),
+					s.BorderWidth(1),
+					s.BorderColor(p.border),
+					s.TextColor(p.text),
+					mygoui.PopupMotion(true),
+				)
+				c.buildInfoPopoverContent(p)
+			}, ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: 4})
 
-			// Dark / Light theme toggle
-			themeIcon := lucide.Sun()
-			themeLabel := "切换浅色背景"
-			if !c.darkTheme {
-				themeIcon = lucide.Moon()
-				themeLabel = "切换深色背景"
-			}
-			if titleIconBtn(ctx, pal, themeIcon, themeLabel, false).Clicked() {
-				c.darkTheme = !c.darkTheme
-			}
-
-			// Settings / Default Photo Viewer popover
-			settingsBtn := titleIconBtn(ctx, pal, lucide.Settings(), "默认看图设置", c.settingsOpen)
-			if settingsBtn.Clicked() {
-				c.settingsOpen = !c.settingsOpen
-				if c.settingsOpen {
-					c.refreshShellAssocStatus()
+			// Pin Always-On-Top (T)
+			ui.Dynamic(func() {
+				p := paletteFor(c.darkThemeSig.Get())
+				onTop := c.alwaysOnTopSig.Get()
+				pinColor := p.textMuted
+				pinLabel := "置顶"
+				btnStyle := s.Of(
+					s.Height(24),
+					s.Padding(0, 8),
+					s.Gap(4),
+					s.Radius(5),
+					s.Margin(0, 2, 0, 2),
+					s.Align(s.Center),
+					s.Cursor(s.CursorPointer),
+					s.NoShrink(true),
+				)
+				if onTop {
+					pinColor = p.pinActiveText
+					pinLabel = "已置顶"
+					btnStyle = s.Of(btnStyle, s.Background(p.pinActiveBg), s.BorderWidth(1), s.BorderColor(p.pinActiveText))
+				} else {
+					btnStyle = s.Of(btnStyle, s.Hover(s.Background(p.hoverBg)))
 				}
-			}
-			ui.PopoverBase(ctx, settingsBtn, &c.settingsOpen, func(panel ui.Element) {
-				panel.AttachTo(settingsBtn, ui.AnchorBottomRight, ui.AnchorTopRight).Margin(4, 0, 0, 0)
-				panel.Transition(motion.Toward(motion.Popup(), motion.Bottom))
-				panel.AttachedOrigin().
-					Width(340).
-					Padding(14).
-					Gap(10).
-					Radius(8).
-					Background(pal.chromeBg).
-					Border(1, pal.border).
-					TextColor(pal.text)
-				tk.Elevate(panel, theme.BoxShadowSecondary)
-				panel.Children(func() {
-					c.renderSettingsPopoverContent(ctx, pal)
+				weight := s.Weight(400)
+				if onTop {
+					weight = s.Semibold
+				}
+				ui.ButtonBase().OnClick(c.ToggleAlwaysOnTop).Style(btnStyle).Children(func() {
+					ui.Icon(lucide.Pin()).Style(s.Width(13), s.Height(13), s.TextColor(pinColor))
+					ui.Text(pinLabel).Style(s.FontSize(11.5), s.FontWeight(weight), s.TextColor(pinColor), s.NoWrap(true))
 				})
 			})
 
-			// Small divider before window controls
-			ui.Box(ctx).Width(1).Height(16).Margin(0, 4, 0, 6).Background(pal.border).Shrink(0)
-
-			// Minimize
-			if captionBtn(ctx, pal, winMinSVG, "最小化", false).Clicked() {
-				if win := c.currentWindow(); win != nil && !win.IsDestroyed() {
-					win.Minimize()
+			// Dark / Light theme toggle
+			ui.Dynamic(func() {
+				p := paletteFor(c.darkThemeSig.Get())
+				icon := lucide.Sun()
+				label := "切换浅色背景"
+				if !p.dark {
+					icon = lucide.Moon()
+					label = "切换深色背景"
 				}
-			}
+				titleIconBtn(p, icon, label, false, c.toggleTheme)
+			})
 
-			// Maximize / Restore (with Windows 11 Snap Layouts)
-			maxIcon, maxLabel := winMaxSVG, "最大化"
-			if isMax {
-				maxIcon, maxLabel = winRestSVG, "还原"
-			}
-			if captionBtn(ctx, pal, maxIcon, maxLabel, false).MaximizeButton().Clicked() {
-				if win := c.currentWindow(); win != nil && !win.IsDestroyed() {
-					if isMax {
-						win.Unmaximize()
-						c.setMaximized(false)
-					} else {
-						win.Maximize()
-						c.setMaximized(true)
+			// Settings / Default Photo Viewer popover
+			settingsBtn := ui.ButtonBase().
+				Label("默认看图设置").
+				Tooltip("默认看图设置").
+				OnClick(func() {
+					next := !c.settingsOpenSig.Peek()
+					if next {
+						c.refreshShellAssocStatus()
 					}
-				}
-			}
+					c.settingsOpenSig.Set(next)
+				}).
+				Style(
+					s.Width(28), s.Height(24), s.Radius(5),
+					s.Align(s.Center), s.Justify(s.Center),
+					s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					s.Dynamic(func() s.Attr {
+						p := paletteFor(c.darkThemeSig.Get())
+						if c.settingsOpenSig.Get() {
+							return s.Of(s.Background(p.activeBg), s.TextColor(p.accent))
+						}
+						return s.Of(s.TextColor(p.textMuted), s.Hover(s.Background(p.hoverBg), s.TextColor(p.text)))
+					}),
+				)
+			settingsBtn.Children(func() {
+				ui.Icon(lucide.Settings()).Style(s.Width(14), s.Height(14))
+			})
+			ui.Popover(settingsBtn, c.settingsOpenSig, func(panel ui.Element) {
+				p := paletteFor(c.darkThemeSig.Peek())
+				panel.Style(
+					s.Width(340),
+					s.Padding(14),
+					s.Gap(10),
+					s.Radius(10),
+					s.Background(p.chromeBg),
+					s.BorderWidth(1),
+					s.BorderColor(p.border),
+					s.TextColor(p.text),
+					mygoui.PopupMotion(true),
+				)
+				c.buildSettingsPopoverContent(p)
+			}, ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: 4})
 
-			// Close
-			if captionBtn(ctx, pal, winCloseSVG, "关闭", true).Clicked() {
-				if win := c.currentWindow(); win != nil && !win.IsDestroyed() {
-					win.Close()
-				}
-			}
+			// Show custom Windows/Linux caption controls only when macOS native traffic lights aren't active.
+			ui.Show(func() bool {
+				tb := ctx.TitleBar().Get()
+				return runtime.GOOS != "darwin" && tb.Left == 0 && tb.Right == 0
+			}, func() {
+				ui.Dynamic(func() {
+					p := paletteFor(c.darkThemeSig.Get())
+					isMax := c.maximizedSig.Get()
+
+					ui.Box().Style(s.Width(1), s.Height(16), s.Margin(0, 4, 0, 6), s.Background(p.border), s.NoShrink(true))
+
+					captionBtn(p, winMinSVG, "最小化", false, func() {
+						if win := c.currentWindow(); win != nil && !win.IsDestroyed() {
+							win.Minimize()
+						}
+					})
+
+					maxIcon, maxLabel := winMaxSVG, "最大化"
+					if isMax {
+						maxIcon, maxLabel = winRestSVG, "还原"
+					}
+					captionBtn(p, maxIcon, maxLabel, false, func() {
+						if win := c.currentWindow(); win != nil && !win.IsDestroyed() {
+							if isMax {
+								win.Unmaximize()
+								c.setMaximized(false)
+							} else {
+								win.Maximize()
+								c.setMaximized(true)
+							}
+						}
+					}).MaximizeButton()
+
+					captionBtn(p, winCloseSVG, "关闭", true, func() {
+						if win := c.currentWindow(); win != nil && !win.IsDestroyed() {
+							win.Close()
+						}
+					})
+				})
+			})
 		})
 	})
 }
 
-func (c *Controller) renderSettingsPopoverContent(ctx *ui.Context, pal *viewerPalette) {
-	if !c.assocLoaded {
-		c.refreshShellAssocStatus()
-	}
-	st := c.assocStatus
-
-	ui.Row(ctx).AlignItems(ui.Center).Children(func() {
-		ui.Text(ctx, "看图与系统默认应用").FontSize(13.5).FontWeight(700).TextColor(pal.text).Grow(1)
-		if titleIconBtn(ctx, pal, lucide.X(), "关闭", false).Clicked() {
-			c.settingsOpen = false
-		}
+func (c *Controller) buildInfoPopoverContent(p *viewerPalette) {
+	img := c.currentImage()
+	ui.Row().Style(s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+		ui.Text("图片信息与 EXIF").Style(s.FontSize(13.5), s.FontWeight(s.Bold), s.TextColor(p.text), s.Grow(1))
+		titleIconBtn(p, lucide.X(), "关闭", false, func() { c.infoOpenSig.Set(false) })
 	})
-	ui.Box(ctx).Height(1).FillWidth().Background(pal.border)
+	ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.border))
 
-	if !st.Supported {
-		ui.Text(ctx, "仅在 Windows 系统上支持注册资源管理器右键菜单与默认照片查看器。").
-			FontSize(12).TextColor(pal.textMuted)
+	if img == nil {
+		ui.Text("尚未打开图片").Style(s.FontSize(12), s.TextColor(p.textMuted))
 		return
 	}
 
-	// Row 1: Explorer Right-Click Menu
-	ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.surfaceBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
-		ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-			ui.Text(ctx, "图片右键菜单").FontSize(12.5).FontWeight(600).TextColor(pal.text).SingleLine()
-			ui.Text(ctx, "显示「使用 Fancun 看图打开」").FontSize(11).TextColor(pal.textMuted).SingleLine()
-		})
-		lbl, v := "启用", action.Primary
-		if st.ContextMenuRegistered {
-			lbl, v = "移除", action.Default
+	meta := imageviewer.ExtractImageMeta(img.Path, img)
+	infoRow := func(label, value string) {
+		if strings.TrimSpace(value) == "" {
+			return
 		}
-		if action.Button(ctx, lbl, action.ButtonProps{Size: theme.Small, Variant: v}).Clicked() {
-			var err error
+		ui.Row().Style(
+			s.Padding(5, 8),
+			s.Gap(8),
+			s.Radius(6),
+			s.Background(p.surfaceBg),
+			s.Width(s.Fill),
+			s.Align(s.Center),
+		).Children(func() {
+			ui.Text(label).Style(s.Width(72), s.FontSize(11.5), s.TextColor(p.textMuted), s.NoShrink(true), s.NoWrap(true))
+			ui.Text(value).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(p.text), s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.Ellipsis("…"))
+		})
+	}
+
+	dimVal := fmt.Sprintf("%d × %d", meta.Width, meta.Height)
+	if meta.Megapixels != "" {
+		dimVal += " (" + meta.Megapixels + ")"
+	}
+	fileName := filepath.Base(meta.Path)
+	if fileName == "." || fileName == "" {
+		fileName = "图片"
+	}
+	infoRow("文件名", fileName)
+	infoRow("分辨率", dimVal)
+	infoRow("宽高比", meta.AspectRatio)
+	infoRow("格式", meta.Format)
+	if meta.FileSize > 0 {
+		infoRow("文件大小", imageviewer.FormatFileSize(meta.FileSize))
+	}
+	if meta.FrameCount > 1 {
+		infoRow("动图帧数", fmt.Sprintf("%d 帧", meta.FrameCount))
+	}
+	if !meta.ModTime.IsZero() {
+		infoRow("修改时间", meta.ModTime.Format("2006-01-02 15:04:05"))
+	}
+	if meta.CameraMake != "" || meta.CameraModel != "" {
+		infoRow("拍摄设备", strings.TrimSpace(meta.CameraMake+" "+meta.CameraModel))
+	}
+	if meta.DateTime != "" {
+		infoRow("拍摄时间", meta.DateTime)
+	}
+	if meta.Software != "" {
+		infoRow("处理软件", meta.Software)
+	}
+	if meta.Orientation != "" {
+		infoRow("EXIF 方向", meta.Orientation)
+	}
+	infoRow("文件路径", meta.Path)
+}
+
+func (c *Controller) buildSettingsPopoverContent(p *viewerPalette) {
+	ui.Dynamic(func() {
+		st := c.assocStatusSig.Get()
+
+		ui.Row().Style(s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+			ui.Text("看图与系统默认应用").Style(s.FontSize(13.5), s.FontWeight(s.Bold), s.TextColor(p.text), s.Grow(1))
+			titleIconBtn(p, lucide.X(), "关闭", false, func() { c.settingsOpenSig.Set(false) })
+		})
+		ui.Box().Style(s.Height(1), s.Width(s.Fill), s.Background(p.border))
+
+		if !st.Supported {
+			ui.Text("仅在 Windows 系统上支持注册资源管理器右键菜单与默认照片查看器。").
+				Style(s.FontSize(12), s.TextColor(p.textMuted))
+			return
+		}
+
+		// Row 1: Explorer Right-Click Menu
+		ui.Row().Style(
+			s.Padding(8, 10), s.Gap(8), s.Radius(6),
+			s.Background(p.surfaceBg), s.BorderWidth(1), s.BorderColor(p.border),
+			s.Align(s.Center), s.Width(s.Fill),
+		).Children(func() {
+			ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Text("图片右键菜单").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.text), s.NoWrap(true))
+				ui.Text("显示「使用 Fancun 看图打开」").Style(s.FontSize(11), s.TextColor(p.textMuted), s.NoWrap(true))
+			})
+			lbl, v := "启用", mygoui.BtnPrimary
 			if st.ContextMenuRegistered {
-				err = imageviewer.UnregisterShellIntegration(true, false)
-			} else {
-				err = imageviewer.RegisterShellIntegration("", "", true, false)
+				lbl, v = "移除", mygoui.BtnDefault
 			}
-			c.refreshShellAssocStatus()
-			if err != nil {
-				c.toasts.Error(c.currentWindow(), "操作失败："+err.Error())
-			} else if c.assocStatus.ContextMenuRegistered {
-				c.toasts.Success(c.currentWindow(), "已启用图片右键菜单")
-			} else {
-				c.toasts.Info(c.currentWindow(), "已移除图片右键菜单")
-			}
-		}
-	})
-
-	// Row 2: Open With & Default Photo Viewer Registration
-	ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.surfaceBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
-		ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-			ui.Text(ctx, "默认看图 / 打开方式").FontSize(12.5).FontWeight(600).TextColor(pal.text).SingleLine()
-			ui.Text(ctx, "注册 PNG/JPG/WebP/AVIF/SVG 等").FontSize(11).TextColor(pal.textMuted).SingleLine()
-		})
-		lbl, v := "注册", action.Primary
-		if st.DefaultAppRegistered {
-			lbl, v = "移除", action.Default
-		}
-		if action.Button(ctx, lbl, action.ButtonProps{Size: theme.Small, Variant: v}).Clicked() {
-			var err error
-			if st.DefaultAppRegistered {
-				err = imageviewer.UnregisterShellIntegration(false, true)
-			} else {
-				err = imageviewer.RegisterShellIntegration("", "", false, true)
-			}
-			c.refreshShellAssocStatus()
-			if err != nil {
-				c.toasts.Error(c.currentWindow(), "操作失败："+err.Error())
-			} else if c.assocStatus.DefaultAppRegistered {
-				c.toasts.Success(c.currentWindow(), "已注册到 Windows 默认应用列表")
-			} else {
-				c.toasts.Info(c.currentWindow(), "已移除默认应用注册")
-			}
-		}
-	})
-
-	// Row 3: Open Windows Default Apps settings
-	if action.Button(ctx, "打开系统默认应用设置", action.ButtonProps{
-		Size:    theme.Small,
-		Variant: action.Default,
-	}).FillWidth().Clicked() {
-		if !st.DefaultAppRegistered {
-			_ = imageviewer.RegisterShellIntegration("", "", false, true)
-			c.refreshShellAssocStatus()
-		}
-		c.openExternalURL("ms-settings:defaultapps")
-	}
-}
-
-func (c *Controller) renderViewport(ctx *ui.Context, pal *viewerPalette, dragOver bool) {
-	img := c.currentImage()
-
-	// Determine contextual cursor for the canvas
-	cursor := ui.CursorDefault
-	if c.draggingDivider || (c.compareMode && c.canvasHovered && c.nearCompareDivider(c.hoverX)) {
-		cursor = ui.CursorResizeEW
-	} else if c.annotateMode && c.activeTool != imageviewer.ToolNone && img != nil {
-		cursor = ui.CursorCrosshair
-	} else if c.panning {
-		cursor = ui.CursorGrabbing
-	} else if img != nil {
-		cursor = ui.CursorGrab
-	}
-
-	viewport := ui.Box(ctx).
-		Grow(1).
-		FillWidth().
-		Clip().
-		Cursor(cursor).
-		HandleInput(c.handleCanvasInput).
-		Draw(func(p *ui.Painter, bounds ui.Rect) {
-			c.drawCanvas(p, bounds, pal)
-		})
-
-	viewport.Children(func() {
-		// Empty state when no image is loaded
-		if img == nil {
-			ui.Column(ctx).
-				Absolute().Top(0).Bottom(0).Left(0).Right(0).
-				AlignItems(ui.Center).
-				Justify(ui.Center).
-				Gap(12).
-				Children(func() {
-					ui.Box(ctx).
-						Width(64).Height(64).Radius(16).
-						Background(pal.surfaceBg).
-						Border(1, pal.border).
-						AlignItems(ui.Center).Justify(ui.Center).
-						Children(func() {
-							ui.Icon(ctx, lucide.Image()).Size(30, 30).TextColor(pal.accent)
-						})
-
-					ui.Text(ctx, "拖放图片到此处，或点击打开").
-						FontSize(15).FontWeight(600).TextColor(pal.text)
-
-					ui.Text(ctx, "支持 PNG / JPG / WebP / AVIF / GIF / SVG / BMP / ICO / TIFF · 拖放 2 张图片立即双图对比").
-						FontSize(12).TextColor(pal.textMuted)
-
-					if c.loadErr != "" {
-						ui.Text(ctx, "加载失败："+c.loadErr).FontSize(12).TextColor(ui.RGB(0xF8, 0x51, 0x49))
-					}
-
-					if action.Button(ctx, "打开图片", action.ButtonProps{
-						Variant: action.Primary,
-					}).Clicked() {
-						c.openFileDialog(false)
-					}
-				})
-		}
-
-		// File drag-over visual drop target feedback
-		if dragOver {
-			ui.Column(ctx).
-				Absolute().Top(12).Bottom(12).Left(12).Right(12).
-				Radius(12).
-				Background(ui.RGBA(0x2F, 0x81, 0xF7, 0.12)).
-				Border(2, pal.accent).
-				AlignItems(ui.Center).
-				Justify(ui.Center).
-				PassThrough().
-				Children(func() {
-					hint := "松开以打开图片 · 拖入 2 张图片进入双图卷帘对比"
-					if c.compareMode && img != nil {
-						hint = "松开以替换对比图 B（拖入 2 张可同时替换 A / B）"
-					}
-					ui.Box(ctx).Padding(10, 18).Radius(8).Background(pal.badgeBg).Border(1, pal.accent).Children(func() {
-						ui.Text(ctx, hint).FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
-					})
-				})
-		}
-	})
-}
-
-func (c *Controller) renderAnnotationBar(ctx *ui.Context, pal *viewerPalette) {
-	ui.Row(ctx).
-		Height(40).
-		Padding(0, 12).
-		Gap(8).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Background(pal.chromeBg).
-		Shrink(0).
-		Children(func() {
-			// Tool buttons
-			tools := []struct {
-				tool  imageviewer.AnnotationTool
-				icon  *ui.SVG
-				label string
-			}{
-				{imageviewer.ToolRect, lucide.Square(), "矩形"},
-				{imageviewer.ToolCircle, lucide.Circle(), "椭圆"},
-				{imageviewer.ToolArrow, lucide.ArrowUpRight(), "箭头"},
-				{imageviewer.ToolMosaic, lucide.Grid3X3(), "马赛克"},
-			}
-			for _, item := range tools {
-				item := item
-				if toolTextBtn(ctx, pal, item.icon, item.label, c.activeTool == item.tool).Clicked() {
-					c.activeTool = item.tool
-				}
-			}
-
-			barDivider(ctx, pal)
-
-			// Color dots
-			ui.Row(ctx).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-				for _, col := range imageviewer.PaletteColors {
-					col := col
-					selected := col == c.activeColor
-					dot := ui.Box(ctx).
-						Width(18).Height(18).Radius(9).
-						Background(ui.Color{R: col.R, G: col.G, B: col.B, A: col.A}).
-						Cursor(ui.CursorPointer)
-					if selected {
-						dot.Border(2, pal.accent)
+			mygoui.Button(lbl, mygoui.ButtonProps{
+				Size:    mygoui.SizeSmall,
+				Variant: v,
+				OnClick: func() {
+					var err error
+					if st.ContextMenuRegistered {
+						err = imageviewer.UnregisterShellIntegration(true, false)
 					} else {
-						dot.Border(1, pal.border)
+						err = imageviewer.RegisterShellIntegration("", "", true, false)
 					}
-					if dot.Clicked() {
-						c.activeColor = col
+					c.refreshShellAssocStatus()
+					if err != nil {
+						c.toasts.Error(c.currentWindow(), "操作失败："+err.Error())
+					} else if c.assocStatus.ContextMenuRegistered {
+						c.toasts.Success(c.currentWindow(), "已启用图片右键菜单")
+					} else {
+						c.toasts.Info(c.currentWindow(), "已移除图片右键菜单")
 					}
-				}
+				},
 			})
+		})
 
-			barDivider(ctx, pal)
-
-			// Stroke thickness presets
-			ui.Row(ctx).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-				for _, sw := range imageviewer.StrokeWidthPresets {
-					sw := sw
-					active := c.activeStroke == sw
-					el := ui.Box(ctx).
-						Width(26).Height(24).Radius(5).
-						AlignItems(ui.Center).Justify(ui.Center).
-						Cursor(ui.CursorPointer)
-					if active {
-						el.Background(pal.activeBg).Border(1, pal.accent)
-					} else if el.Hovered() {
-						el.Background(pal.hoverBg)
+		// Row 2: Open With & Default Photo Viewer Registration
+		ui.Row().Style(
+			s.Padding(8, 10), s.Gap(8), s.Radius(6),
+			s.Background(p.surfaceBg), s.BorderWidth(1), s.BorderColor(p.border),
+			s.Align(s.Center), s.Width(s.Fill),
+		).Children(func() {
+			ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Text("默认看图 / 打开方式").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(p.text), s.NoWrap(true))
+				ui.Text("注册 PNG/JPG/WebP/AVIF/HEIC/SVG 等").Style(s.FontSize(11), s.TextColor(p.textMuted), s.NoWrap(true))
+			})
+			lbl, v := "注册", mygoui.BtnPrimary
+			if st.DefaultAppRegistered {
+				lbl, v = "移除", mygoui.BtnDefault
+			}
+			mygoui.Button(lbl, mygoui.ButtonProps{
+				Size:    mygoui.SizeSmall,
+				Variant: v,
+				OnClick: func() {
+					var err error
+					if st.DefaultAppRegistered {
+						err = imageviewer.UnregisterShellIntegration(false, true)
+					} else {
+						err = imageviewer.RegisterShellIntegration("", "", false, true)
 					}
-					el.Children(func() {
-						dotSize := sw + 3
-						ui.Box(ctx).Width(dotSize).Height(dotSize).Radius(dotSize * 0.5).Background(pal.text)
+					c.refreshShellAssocStatus()
+					if err != nil {
+						c.toasts.Error(c.currentWindow(), "操作失败："+err.Error())
+					} else if c.assocStatus.DefaultAppRegistered {
+						c.toasts.Success(c.currentWindow(), "已注册到 Windows 默认应用列表")
+					} else {
+						c.toasts.Info(c.currentWindow(), "已移除默认应用注册")
+					}
+				},
+			})
+		})
+
+		// Row 3: Open Windows Default Apps settings
+		mygoui.Button("打开系统默认应用设置", mygoui.ButtonProps{
+			Size:    mygoui.SizeSmall,
+			Variant: mygoui.BtnDefault,
+			OnClick: func() {
+				if !st.DefaultAppRegistered {
+					_ = imageviewer.RegisterShellIntegration("", "", false, true)
+					c.refreshShellAssocStatus()
+				}
+				c.openExternalURL("ms-settings:defaultapps")
+			},
+		}).Style(s.Width(s.Fill))
+	})
+}
+
+func (c *Controller) buildViewportWithFloatingHUD() {
+	ui.ZStack().Style(
+		s.Grow(1),
+		s.Width(s.Fill),
+		s.MinHeight(0),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		// Layer 1: GPU image canvas
+		c.viewportEl = ui.Box().
+			Style(
+				s.Width(s.Fill),
+				s.Height(s.Fill),
+				s.Overflow(s.Clip),
+				s.Dynamic(func() s.Attr {
+					return s.Cursor(c.canvasCursorSig.Get())
+				}),
+			).
+			OnScroll(c.handleCanvasScroll).
+			OnPinch(c.handleCanvasPinch).
+			OnPointer(c.handleCanvasPointer).
+			OnPointerMove(func(x, y float32) {
+				c.hoverX, c.hoverY = x, y
+				c.canvasHovered = true
+				c.syncCanvasCursor()
+			}).
+			OnHover(func(in bool) {
+				c.canvasHovered = in
+				c.syncCanvasCursor()
+			}).
+			ContextMenu(c.buildViewportContextMenu).
+			Draw(c.drawCanvas)
+
+		// Layer 2: Empty state when no image is loaded and not loading
+		ui.Show(func() bool {
+			return c.currentSig.Get() == nil && !c.loadingSig.Get()
+		}, func() {
+			ui.Dynamic(func() {
+				p := paletteFor(c.darkThemeSig.Get())
+				errMsg := c.loadErrSig.Get()
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Height(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Gap(12),
+					s.Padding(0, 0, 56, 0),
+				).Children(func() {
+					ui.Box().Style(
+						s.Width(64), s.Height(64), s.Radius(16),
+						s.Background(p.surfaceBg),
+						s.BorderWidth(1), s.BorderColor(p.border),
+						s.Align(s.Center), s.Justify(s.Center),
+					).Children(func() {
+						ui.Icon(lucide.Image()).Style(s.Width(30), s.Height(30), s.TextColor(p.accent))
 					})
-					if el.Clicked() {
-						c.activeStroke = sw
+
+					ui.Text("拖放图片到此处，或点击打开").
+						Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(p.text))
+
+					ui.Text("支持 PNG / JPG / WebP / AVIF / HEIC / GIF / SVG / BMP / ICO / TIFF · 拖放 2 张图片立即双图对比").
+						Style(s.FontSize(12), s.TextColor(p.textMuted))
+
+					if errMsg != "" {
+						ui.Text("加载失败："+errMsg).Style(s.FontSize(12), s.TextColor(s.RGB(0xF8, 0x51, 0x49)))
 					}
-				}
+
+					mygoui.Button("打开图片", mygoui.ButtonProps{
+						Variant: mygoui.BtnPrimary,
+						OnClick: func() { c.openFileDialog(false) },
+					})
+				})
 			})
-
-			barDivider(ctx, pal)
-
-			// Undo & Clear
-			hasAnn := c.annotations.Len() > 0
-			undoBtn := toolTextBtn(ctx, pal, lucide.Undo2(), fmt.Sprintf("撤销 (%d)", c.annotations.Len()), false)
-			if undoBtn.Clicked() && hasAnn {
-				c.annotations.Undo()
-			}
-			if toolTextBtn(ctx, pal, lucide.Trash2(), "清空", false).Clicked() && hasAnn {
-				c.annotations.Clear()
-			}
-
-			barDivider(ctx, pal)
-
-			if toolTextBtn(ctx, pal, lucide.Copy(), "复制图片", false).Clicked() {
-				c.copyCurrentImage()
-			}
-			if toolTextBtn(ctx, pal, lucide.Save(), "保存副本", false).Clicked() {
-				c.saveCopyDialog()
-			}
-			if toolTextBtn(ctx, pal, lucide.Check(), "完成", true).Clicked() {
-				c.annotateMode = false
-				c.draftAnn = nil
-			}
 		})
-}
 
-func (c *Controller) renderBottomBar(ctx *ui.Context, pal *viewerPalette) {
-	img := c.currentImage()
-	hasImg := img != nil
-	_, _, total := c.nav.Current()
-	canNav := total > 1
+		// Layer 3: Subtle Liquid Glass loading pill during async cache-miss decode
+		ui.Show(c.loadingSig, func() {
+			ui.Column().
+				PassThrough(true).
+				Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center)).
+				Children(func() {
+					ui.Row().
+						Material(glass.Glass{Style: glass.Clear}).
+						Style(
+							s.Padding(8, 14),
+							s.Gap(8),
+							s.Radius(14),
+							s.Align(s.Center),
+						).
+						Children(func() {
+							mygoui.Spinner(16, s.Palette.Accent)
+							ui.Text("正在解码图片...").Style(
+								s.FontSize(12),
+								s.FontWeight(s.Medium),
+								s.Dynamic(func() s.Attr {
+									return s.TextColor(paletteFor(c.darkThemeSig.Get()).text)
+								}),
+								s.NoWrap(true),
+							)
+						})
+				})
+		})
 
-	ui.Row(ctx).
-		Height(42).
-		Padding(0, 12).
-		Gap(6).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Background(pal.chromeBg).
-		Shrink(0).
-		Children(func() {
-			// Prev / Next
-			if barIconBtn(ctx, pal, lucide.ChevronLeft(), "上一张", false, !canNav).Clicked() && canNav {
-				c.stepSibling(-1)
-			}
-			if barIconBtn(ctx, pal, lucide.ChevronRight(), "下一张", false, !canNav).Clicked() && canNav {
-				c.stepSibling(1)
-			}
-
-			barDivider(ctx, pal)
-
-			// Zoom out / Fit <-> 1:1 / Zoom in
-			if barIconBtn(ctx, pal, lucide.ZoomOut(), "缩小", false, !hasImg).Clicked() && hasImg {
-				c.zoomByStep(0.8)
-			}
-			fitLabel := "1:1"
-			if !c.fitMode {
-				fitLabel = "适应"
-			}
-			if toolTextBtn(ctx, pal, nil, fitLabel, !c.fitMode).Clicked() && hasImg {
-				c.toggleFitOrActual()
-			}
-			if barIconBtn(ctx, pal, lucide.ZoomIn(), "放大", false, !hasImg).Clicked() && hasImg {
-				c.zoomByStep(1.25)
-			}
-
-			barDivider(ctx, pal)
-
-			// Rotate & Flip
-			if barIconBtn(ctx, pal, lucide.RotateCcw(), "逆时针旋转 90°", false, !hasImg).Clicked() && hasImg {
-				c.rotateBy(-90)
-			}
-			if barIconBtn(ctx, pal, lucide.RotateCw(), "顺时针旋转 90°", false, !hasImg).Clicked() && hasImg {
-				c.rotateBy(90)
-			}
-			if barIconBtn(ctx, pal, lucide.FlipHorizontal2(), "水平翻转", c.flipH, !hasImg).Clicked() && hasImg {
-				c.toggleFlipH()
-			}
-			if barIconBtn(ctx, pal, lucide.FlipVertical2(), "垂直翻转", c.flipV, !hasImg).Clicked() && hasImg {
-				c.toggleFlipV()
-			}
-
-			barDivider(ctx, pal)
-
-			// Filmstrip Thumbnails toggle (B)
-			if toolTextBtn(ctx, pal, lucide.Images(), "缩略图", c.showThumbnails).Clicked() {
-				c.toggleThumbnails()
-			}
-
-			// Annotate Mode (A)
-			if toolTextBtn(ctx, pal, lucide.Pencil(), "标注", c.annotateMode).Clicked() {
-				c.toggleAnnotateMode()
-			}
-
-			// Dual-Image Curtain Compare Mode (C)
-			if toolTextBtn(ctx, pal, lucide.Columns2(), "对比", c.compareMode).Clicked() {
-				c.toggleCompareMode()
-			}
-			if c.compareMode {
-				if toolTextBtn(ctx, pal, lucide.FolderOpen(), "选择图 B", false).Clicked() {
-					c.openFileDialog(true)
+		// Layer 4: File drag-over drop target feedback
+		ui.Show(c.dragOverSig, func() {
+			ui.Dynamic(func() {
+				p := paletteFor(c.darkThemeSig.Get())
+				hint := "松开以打开图片 · 拖入 2 张图片进入双图卷帘对比"
+				if c.compareModeSig.Get() && c.currentSig.Get() != nil {
+					hint = "松开以替换对比图 B（拖入 2 张可同时替换 A / B）"
 				}
-			}
-
-			barDivider(ctx, pal)
-
-			// Copy & Save Copy & Open
-			if barIconBtn(ctx, pal, lucide.Copy(), "复制图片", false, !hasImg).Clicked() && hasImg {
-				c.copyCurrentImage()
-			}
-			if barIconBtn(ctx, pal, lucide.Save(), "保存副本", false, !hasImg).Clicked() && hasImg {
-				c.saveCopyDialog()
-			}
-			if barIconBtn(ctx, pal, lucide.FolderOpen(), "打开图片", false, false).Clicked() {
-				c.openFileDialog(false)
-			}
+				ui.Column().
+					PassThrough(true).
+					Style(
+						s.Width(s.Fill),
+						s.Height(s.Fill),
+						s.Padding(12),
+					).
+					Children(func() {
+						ui.Column().
+							PassThrough(true).
+							Style(
+								s.Width(s.Fill),
+								s.Height(s.Fill),
+								s.Radius(12),
+								s.Background(s.RGBA(0x2F, 0x81, 0xF7, 0.12)),
+								s.BorderWidth(2),
+								s.BorderColor(p.accent),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+							).
+							Children(func() {
+								ui.Box().
+									Material(glass.Glass{Style: glass.Clear}).
+									Style(s.Padding(10, 18), s.Radius(10), s.BorderWidth(1), s.BorderColor(p.accent)).
+									Children(func() {
+										ui.Text(hint).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(p.text), s.NoWrap(true))
+									})
+							})
+					})
+			})
 		})
+
+		// Layer 5: Floating Liquid Glass HUD Dock (annotation toolbar + main action toolbar)
+		ui.Column().
+			PassThrough(true).
+			Style(
+				s.Width(s.Fill),
+				s.Height(s.Fill),
+				s.Align(s.Center),
+				s.Justify(s.End),
+				s.Padding(0, 12, 12, 12),
+				s.Gap(8),
+			).
+			Children(func() {
+				ui.Show(c.annotateModeSig, func() {
+					c.buildFloatingAnnotationHUD()
+				})
+				c.buildFloatingBottomHUD()
+			})
+	})
 }
 
-func metaPill(ctx *ui.Context, pal *viewerPalette, text string, highlight bool) {
-	bg := pal.surfaceBg
-	fg := pal.textMuted
+func (c *Controller) buildFloatingAnnotationHUD() {
+	ui.Dynamic(func() {
+		p := paletteFor(c.darkThemeSig.Get())
+		activeTool := c.activeToolSig.Get()
+		activeColor := c.activeColorSig.Get()
+		activeStroke := c.activeStrokeSig.Get()
+		annCount := c.annCountSig.Get()
+		redoCount := c.redoCountSig.Get()
+
+		g := glass.NewGroup(glass.Group{
+			Style:  glass.Clear,
+			Tint:   p.glassTint,
+			Radius: 14,
+		})
+		g.Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			g.Pane(
+				ui.Row().Style(
+					s.Height(38),
+					s.Padding(0, 10),
+					s.Gap(6),
+					s.Radius(14),
+					s.Align(s.Center),
+					s.BorderWidth(1),
+					s.BorderColor(p.border.Alpha(0.65)),
+				).Children(func() {
+					tools := []struct {
+						tool  imageviewer.AnnotationTool
+						icon  *ui.SVG
+						label string
+					}{
+						{imageviewer.ToolRect, lucide.Square(), "矩形"},
+						{imageviewer.ToolCircle, lucide.Circle(), "椭圆"},
+						{imageviewer.ToolArrow, lucide.ArrowUpRight(), "箭头"},
+						{imageviewer.ToolMosaic, lucide.Grid3X3(), "马赛克"},
+						{imageviewer.ToolBlur, lucide.Sparkles(), "模糊"},
+					}
+					for _, item := range tools {
+						it := item
+						toolTextBtn(p, it.icon, it.label, activeTool == it.tool, func() {
+							c.activeTool = it.tool
+							c.activeToolSig.Set(it.tool)
+							c.syncCanvasCursor()
+						})
+					}
+
+					barDivider(p)
+
+					// Color dots (using colorFromRGBA - never zero struct Color literal!)
+					ui.Row().Style(s.Gap(5), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+						for _, col := range imageviewer.PaletteColors {
+							col := col
+							selected := col == activeColor
+							bdrW := float32(1)
+							bdrCol := p.border
+							if selected {
+								bdrW = 2
+								bdrCol = p.accent
+							}
+							ui.ButtonBase().
+								OnClick(func() {
+									c.activeColor = col
+									c.activeColorSig.Set(col)
+								}).
+								Style(
+									s.Width(18), s.Height(18), s.Radius(9),
+									s.Background(colorFromRGBA(col)),
+									s.BorderWidth(bdrW), s.BorderColor(bdrCol),
+									s.Cursor(s.CursorPointer),
+									s.NoShrink(true),
+								)
+						}
+					})
+
+					barDivider(p)
+
+					// Stroke thickness presets
+					ui.Row().Style(s.Gap(3), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+						for _, sw := range imageviewer.StrokeWidthPresets {
+							sw := sw
+							active := activeStroke == sw
+							st := s.Of(
+								s.Width(24), s.Height(24), s.Radius(5),
+								s.Align(s.Center), s.Justify(s.Center),
+								s.Cursor(s.CursorPointer),
+								s.NoShrink(true),
+							)
+							if active {
+								st = s.Of(st, s.Background(p.activeBg), s.BorderWidth(1), s.BorderColor(p.accent))
+							} else {
+								st = s.Of(st, s.Hover(s.Background(p.hoverBg)))
+							}
+							ui.ButtonBase().OnClick(func() {
+								c.activeStroke = sw
+								c.activeStrokeSig.Set(sw)
+							}).Style(st).Children(func() {
+								dotSize := sw + 3
+								ui.Box().Style(s.Width(dotSize), s.Height(dotSize), s.Radius(dotSize*0.5), s.Background(p.text))
+							})
+						}
+					})
+
+					barDivider(p)
+
+					// Undo, Redo & Clear
+					barIconBtn(p, lucide.Undo2(), fmt.Sprintf("撤销 (%d)", annCount), false, annCount == 0, c.undoAnnotation)
+					barIconBtn(p, lucide.Redo2(), fmt.Sprintf("重做 (%d)", redoCount), false, redoCount == 0, c.redoAnnotation)
+					barIconBtn(p, lucide.Trash2(), "清空标注", false, annCount == 0, c.clearAnnotations)
+
+					barDivider(p)
+
+					toolTextBtn(p, lucide.Check(), "完成", true, func() {
+						c.annotateMode = false
+						c.draftAnn = nil
+						c.annotateModeSig.Set(false)
+						c.syncCanvasCursor()
+						c.repaintCanvas()
+					})
+				}),
+			)
+		})
+	})
+}
+
+func (c *Controller) buildFloatingBottomHUD() {
+	ui.Dynamic(func() {
+		p := paletteFor(c.darkThemeSig.Get())
+		img := c.currentSig.Get()
+		hasImg := img != nil
+		siblings := c.siblingsSig.Get()
+		canNav := len(siblings) > 1
+		fitMode := c.fitModeSig.Get()
+		flipH := c.flipHSig.Get()
+		flipV := c.flipVSig.Get()
+		showThumbs := c.showThumbnailsSig.Get()
+		annotate := c.annotateModeSig.Get()
+		compare := c.compareModeSig.Get()
+
+		g := glass.NewGroup(glass.Group{
+			Style:  glass.Clear,
+			Tint:   p.glassTint,
+			Radius: 16,
+		})
+		g.Style(s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			// Primary floating Liquid Glass control bar
+			g.Pane(
+				ui.Row().Style(
+					s.Height(40),
+					s.Padding(0, 10),
+					s.Gap(4),
+					s.Radius(16),
+					s.Align(s.Center),
+					s.BorderWidth(1),
+					s.BorderColor(p.border.Alpha(0.65)),
+				).Children(func() {
+					// Prev / Next
+					barIconBtn(p, lucide.ChevronLeft(), "上一张", false, !canNav, func() { c.stepSibling(-1) })
+					barIconBtn(p, lucide.ChevronRight(), "下一张", false, !canNav, func() { c.stepSibling(1) })
+
+					barDivider(p)
+
+					// Zoom out / Fit <-> 1:1 / Zoom in
+					barIconBtn(p, lucide.ZoomOut(), "缩小", false, !hasImg, func() { c.zoomByStep(0.8) })
+					fitLabel := "1:1"
+					if !fitMode {
+						fitLabel = "适应"
+					}
+					toolTextBtn(p, nil, fitLabel, !fitMode, func() {
+						if hasImg {
+							c.toggleFitOrActual()
+						}
+					})
+					barIconBtn(p, lucide.ZoomIn(), "放大", false, !hasImg, func() { c.zoomByStep(1.25) })
+
+					barDivider(p)
+
+					// Rotate & Flip
+					barIconBtn(p, lucide.RotateCcw(), "逆时针旋转 90°", false, !hasImg, func() { c.rotateBy(-90) })
+					barIconBtn(p, lucide.RotateCw(), "顺时针旋转 90°", false, !hasImg, func() { c.rotateBy(90) })
+					barIconBtn(p, lucide.FlipHorizontal2(), "水平翻转", flipH, !hasImg, c.toggleFlipH)
+					barIconBtn(p, lucide.FlipVertical2(), "垂直翻转", flipV, !hasImg, c.toggleFlipV)
+
+					barDivider(p)
+
+					// Filmstrip Thumbnails (B), Annotate (A), Compare (C)
+					toolTextBtn(p, lucide.Images(), "缩略图", showThumbs, c.toggleThumbnails)
+					toolTextBtn(p, lucide.Pencil(), "标注", annotate, c.toggleAnnotateMode)
+					toolTextBtn(p, lucide.Columns2(), "对比", compare, c.toggleCompareMode)
+					if compare {
+						toolTextBtn(p, lucide.FolderOpen(), "选择图 B", false, func() { c.openFileDialog(true) })
+					}
+
+					barDivider(p)
+
+					// Copy, Save Copy (PNG/JPG), Open, Trash
+					barIconBtn(p, lucide.Copy(), "复制图片", false, !hasImg, c.copyCurrentImage)
+					barIconBtn(p, lucide.Save(), "保存副本", false, !hasImg, c.saveCopyDialog)
+					barIconBtn(p, lucide.FolderOpen(), "打开图片", false, false, func() { c.openFileDialog(false) })
+					barIconBtn(p, lucide.Trash2(), "移至回收站", false, !hasImg || strings.TrimSpace(img.Path) == "", c.deleteCurrentToTrash)
+				}),
+			)
+		})
+	})
+}
+
+func metaPill(p *viewerPalette, text string, highlight bool) {
+	fg := p.textMuted
 	if highlight {
-		fg = pal.text
+		fg = p.text
 	}
-	ui.Box(ctx).
-		Height(20).
-		Padding(0, 6).
-		Radius(4).
-		Background(bg).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Shrink(0).
-		DragWindow().
-		Children(func() {
-			ui.Text(ctx, text).Font("monospace").FontSize(11).TextColor(fg).SingleLine()
-		})
-}
-
-func barDivider(ctx *ui.Context, pal *viewerPalette) {
-	ui.Box(ctx).Width(1).Height(18).Margin(0, 2).Background(pal.border).Shrink(0)
-}
-
-func titleIconBtn(ctx *ui.Context, pal *viewerPalette, icon *ui.SVG, label string, active bool) ui.Element {
-	btn := ui.ButtonBase(ctx).
-		Width(28).Height(24).Radius(5).
-		Label(label).
-		AlignItems(ui.Center).Justify(ui.Center).
-		Shrink(0).
-		Cursor(ui.CursorPointer)
-	fg := pal.textMuted
-	if active {
-		btn.Background(pal.activeBg)
-		fg = pal.accent
-	} else if btn.Hovered() {
-		btn.Background(pal.hoverBg)
-		fg = pal.text
-	}
-	btn.Children(func() {
-		ui.Icon(ctx, icon).Size(14, 14).TextColor(fg)
+	ui.Box().DragWindow().Style(
+		s.Height(20),
+		s.Padding(0, 6),
+		s.Radius(4),
+		s.Background(p.surfaceBg),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Text(text).Style(
+			s.Font(mygoui.MonoFont),
+			s.FontSize(11),
+			s.TextColor(fg),
+			s.NoWrap(true),
+		)
 	})
-	return btn
 }
 
-func barIconBtn(ctx *ui.Context, pal *viewerPalette, icon *ui.SVG, label string, active, disabled bool) ui.Element {
-	btn := ui.ButtonBase(ctx).
-		Width(30).Height(28).Radius(6).
-		Label(label).
-		AlignItems(ui.Center).Justify(ui.Center).
-		Shrink(0)
-	fg := pal.text
-	if disabled {
-		fg = pal.border
+func barDivider(p *viewerPalette) {
+	ui.Box().Style(s.Width(1), s.Height(18), s.Margin(0, 2), s.Background(p.border), s.NoShrink(true))
+}
+
+func titleIconBtn(p *viewerPalette, icon *ui.SVG, label string, active bool, onClick func()) ui.Element {
+	st := s.Of(
+		s.Width(28), s.Height(24), s.Radius(5),
+		s.Align(s.Center), s.Justify(s.Center),
+		s.NoShrink(true),
+		s.Cursor(s.CursorPointer),
+	)
+	if active {
+		st = s.Of(st, s.Background(p.activeBg), s.TextColor(p.accent))
 	} else {
-		btn.Cursor(ui.CursorPointer)
-		if active {
-			btn.Background(pal.activeBg).Border(1, pal.accent)
-			fg = pal.accent
-		} else if btn.Hovered() {
-			btn.Background(pal.hoverBg)
-		}
+		st = s.Of(st, s.TextColor(p.textMuted), s.Hover(s.Background(p.hoverBg), s.TextColor(p.text)))
+	}
+	btn := ui.ButtonBase().Label(label).Tooltip(label).Style(st)
+	if onClick != nil {
+		btn.OnClick(onClick)
 	}
 	btn.Children(func() {
-		ui.Icon(ctx, icon).Size(15, 15).TextColor(fg)
+		ui.Icon(icon).Style(s.Width(14), s.Height(14))
 	})
 	return btn
 }
 
-func toolTextBtn(ctx *ui.Context, pal *viewerPalette, icon *ui.SVG, label string, active bool) ui.Element {
-	btn := ui.ButtonBase(ctx).
-		Height(28).
-		Padding(0, 9).
-		Gap(5).
-		Radius(6).
-		Label(label).
-		AlignItems(ui.Center).Justify(ui.Center).
-		Shrink(0).
-		Cursor(ui.CursorPointer)
-	fg := pal.text
+func barIconBtn(p *viewerPalette, icon *ui.SVG, label string, active, disabled bool, onClick func()) ui.Element {
+	st := s.Of(
+		s.Width(30), s.Height(28), s.Radius(8),
+		s.Align(s.Center), s.Justify(s.Center),
+		s.NoShrink(true),
+	)
+	if disabled {
+		st = s.Of(st, s.TextColor(p.border))
+	} else if active {
+		st = s.Of(st, s.Cursor(s.CursorPointer), s.Background(p.activeBg), s.BorderWidth(1), s.BorderColor(p.accent), s.TextColor(p.accent))
+	} else {
+		st = s.Of(st, s.Cursor(s.CursorPointer), s.TextColor(p.text), s.Hover(s.Background(p.hoverBg)))
+	}
+	btn := ui.ButtonBase().Disabled(disabled).Label(label).Tooltip(label).Style(st)
+	if onClick != nil && !disabled {
+		btn.OnClick(onClick)
+	}
+	btn.Children(func() {
+		ui.Icon(icon).Style(s.Width(15), s.Height(15))
+	})
+	return btn
+}
+
+func toolTextBtn(p *viewerPalette, icon *ui.SVG, label string, active bool, onClick func()) ui.Element {
+	st := s.Of(
+		s.Height(28),
+		s.Padding(0, 9),
+		s.Gap(5),
+		s.Radius(8),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.NoShrink(true),
+		s.Cursor(s.CursorPointer),
+	)
+	weight := s.Weight(400)
 	if active {
-		btn.Background(pal.activeBg).Border(1, pal.accent)
-		fg = pal.accent
-	} else if btn.Hovered() {
-		btn.Background(pal.hoverBg)
+		weight = s.Semibold
+		st = s.Of(st, s.Background(p.activeBg), s.BorderWidth(1), s.BorderColor(p.accent), s.TextColor(p.accent))
+	} else {
+		st = s.Of(st, s.TextColor(p.text), s.Hover(s.Background(p.hoverBg)))
+	}
+	btn := ui.ButtonBase().Label(label).Style(st)
+	if onClick != nil {
+		btn.OnClick(onClick)
 	}
 	btn.Children(func() {
 		if icon != nil {
-			ui.Icon(ctx, icon).Size(14, 14).TextColor(fg)
+			ui.Icon(icon).Style(s.Width(14), s.Height(14))
 		}
-		ui.Text(ctx, label).FontSize(12).FontWeight(boolWeight(active, 600, 400)).TextColor(fg).SingleLine()
+		ui.Text(label).Style(s.FontSize(12), s.FontWeight(weight), s.NoWrap(true))
 	})
 	return btn
 }
 
-func captionBtn(ctx *ui.Context, pal *viewerPalette, icon *ui.SVG, label string, danger bool) ui.Element {
-	btn := ui.ButtonBase(ctx).
-		Width(44).
-		FillHeight().
-		Label(label).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Shrink(0)
-	fg := pal.text
-	if btn.Hovered() {
-		if danger {
-			btn.Background(ui.RGB(0xE8, 0x11, 0x23))
-			fg = ui.RGB(0xFF, 0xFF, 0xFF)
-		} else {
-			btn.Background(pal.hoverBg)
-		}
+func captionBtn(p *viewerPalette, icon *ui.SVG, label string, danger bool, onClick func()) ui.Element {
+	st := s.Of(
+		s.Width(44),
+		s.Height(s.Fill),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.NoShrink(true),
+		s.TextColor(p.text),
+	)
+	if danger {
+		st = s.Of(st, s.Hover(s.Background(s.RGB(0xE8, 0x11, 0x23)), s.TextColor(s.RGB(0xFF, 0xFF, 0xFF))))
+	} else {
+		st = s.Of(st, s.Hover(s.Background(p.hoverBg)))
+	}
+	btn := ui.ButtonBase().Label(label).Style(st)
+	if onClick != nil {
+		btn.OnClick(onClick)
 	}
 	btn.Children(func() {
-		ui.Icon(ctx, icon).Size(11, 11).TextColor(fg)
+		ui.Icon(icon).Style(s.Width(11), s.Height(11))
 	})
 	return btn
-}
-
-func boolWeight(cond bool, whenTrue, whenFalse int) int {
-	if cond {
-		return whenTrue
-	}
-	return whenFalse
 }

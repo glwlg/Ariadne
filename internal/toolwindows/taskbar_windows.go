@@ -38,33 +38,22 @@ const (
 	networkMiniWinEventSkipOwnProc   = 0x0002
 	networkMiniWMQuit                = 0x0012
 
-	twGwlStyle       = ^uintptr(15) // -16
 	twGwlExStyle     = ^uintptr(19) // -20
 	twGwlpHwndParent = ^uintptr(7)  // -8
 
 	twHwndTopmost   = ^uintptr(0) // -1
 	twHwndNoTopmost = ^uintptr(1) // -2
 
-	twWsVisible          uint = 0x10000000
-	twWsPopup            uint = 0x80000000
-	twWsCaption          uint = 0x00C00000
-	twWsSysMenu          uint = 0x00080000
-	twWsThickFrame       uint = 0x00040000
-	twWsMinimizeBox      uint = 0x00020000
-	twWsMaximizeBox      uint = 0x00010000
-	twWsOverlappedWindow uint = 0x00CF0000
-
 	twWsExTopmost    uint = 0x00000008
 	twWsExToolWindow uint = 0x00000080
 	twWsExAppWindow  uint = 0x00040000
 	twWsExNoActivate uint = 0x08000000
 
-	twSwpNoSize        uint = 0x0001
-	twSwpNoMove        uint = 0x0002
-	twSwpNoActivate    uint = 0x0010
-	twSwpFrameChanged  uint = 0x0020
-	twSwpShowWindow    uint = 0x0040
-	twSwpNoOwnerZOrder uint = 0x0200
+	twSwpNoSize       uint = 0x0001
+	twSwpNoMove       uint = 0x0002
+	twSwpNoActivate   uint = 0x0010
+	twSwpFrameChanged uint = 0x0020
+	twSwpShowWindow   uint = 0x0040
 )
 
 type networkMiniTaskbarWatchPoint struct {
@@ -154,31 +143,6 @@ func isOrdinaryWindowAlive(window *mygo.Window) bool {
 	return isValidWindowHWND(hwnd)
 }
 
-func enableOrdinaryWindowTaskbarToggle(window *mygo.Window) {
-	hwnd := windowHWND(window)
-	if !isValidWindowHWND(hwnd) {
-		return
-	}
-	frameChanged := false
-
-	style, _, _ := procGetWindowLongPtrWToolWindows.Call(hwnd, twGwlStyle)
-	targetStyle := ordinaryWindowTaskbarStyle(style)
-	if targetStyle != style {
-		procSetWindowLongPtrWToolWindows.Call(hwnd, twGwlStyle, targetStyle)
-		frameChanged = true
-	}
-
-	exStyle, _, _ := procGetWindowLongPtrWToolWindows.Call(hwnd, twGwlExStyle)
-	targetExStyle := ordinaryWindowTaskbarExStyle(exStyle)
-	if targetExStyle != exStyle {
-		procSetWindowLongPtrWToolWindows.Call(hwnd, twGwlExStyle, targetExStyle)
-		frameChanged = true
-	}
-
-	procSetWindowLongPtrWToolWindows.Call(hwnd, twGwlpHwndParent, 0)
-	procSetWindowPosToolWindows.Call(hwnd, twHwndNoTopmost, 0, 0, 0, 0, uintptr(ordinaryWindowTaskbarSetWindowPosFlags(frameChanged)))
-}
-
 func releaseOrdinaryWindowIcons() {}
 
 func setOrdinaryWindowIcon(window *mygo.Window, icon []byte) {
@@ -186,24 +150,6 @@ func setOrdinaryWindowIcon(window *mygo.Window, icon []byte) {
 		return
 	}
 	_ = window.SetIcon(icon)
-}
-
-func ordinaryWindowTaskbarStyle(style uintptr) uintptr {
-	return (style &^ uintptr(twWsPopup)) | uintptr(twWsOverlappedWindow|twWsVisible)
-}
-
-func ordinaryWindowTaskbarExStyle(exStyle uintptr) uintptr {
-	exStyle |= uintptr(twWsExAppWindow)
-	exStyle &^= uintptr(twWsExToolWindow | twWsExNoActivate | twWsExTopmost)
-	return exStyle
-}
-
-func ordinaryWindowTaskbarSetWindowPosFlags(frameChanged bool) uint {
-	flags := twSwpNoMove | twSwpNoSize | twSwpNoOwnerZOrder | twSwpShowWindow
-	if frameChanged {
-		flags |= twSwpFrameChanged
-	}
-	return flags
 }
 
 func setNetworkMiniTaskbarLayer(window *mygo.Window, show bool) {

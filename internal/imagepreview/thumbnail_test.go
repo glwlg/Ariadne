@@ -15,8 +15,11 @@ func TestCreatePNGThumbnailFromImageSupportsNRGBAAndRGBAAndSkipsSmallImages(t *t
 	}
 
 	nrgba := image.NewNRGBA(image.Rect(10, 20, 1010, 520))
-	nrgba.SetNRGBA(10, 20, color.NRGBA{R: 12, G: 34, B: 56, A: 200})
-	nrgba.SetNRGBA(1009, 519, color.NRGBA{R: 200, G: 100, B: 50, A: 255})
+	for y := 20; y < 520; y++ {
+		for x := 10; x < 1010; x++ {
+			nrgba.SetNRGBA(x, y, color.NRGBA{R: 12, G: 34, B: 56, A: 200})
+		}
+	}
 	thumbBytes, w, h, ok, err := CreatePNGThumbnailFromImage(nrgba, 200)
 	if err != nil || !ok || w != 200 || h != 100 {
 		t.Fatalf("unexpected NRGBA thumbnail result: ok=%t size=%dx%d err=%v", ok, w, h, err)
@@ -25,14 +28,17 @@ func TestCreatePNGThumbnailFromImageSupportsNRGBAAndRGBAAndSkipsSmallImages(t *t
 	if err != nil {
 		t.Fatalf("decode NRGBA thumbnail: %v", err)
 	}
-	if got := color.NRGBAModel.Convert(decoded.At(0, 0)).(color.NRGBA); got != (color.NRGBA{R: 12, G: 34, B: 56, A: 200}) {
+	got := color.NRGBAModel.Convert(decoded.At(0, 0)).(color.NRGBA)
+	if absDiffU8(got.R, 12) > 1 || absDiffU8(got.G, 34) > 1 || absDiffU8(got.B, 56) > 1 || absDiffU8(got.A, 200) > 1 {
 		t.Fatalf("unexpected NRGBA pixel: %#v", got)
 	}
 
 	rgba := image.NewRGBA(image.Rect(0, 0, 1000, 500))
-	rgba.SetRGBA(0, 0, color.RGBA{R: 50, G: 100, B: 128, A: 128})
-	rgba.SetRGBA(2, 2, color.RGBA{R: 0, G: 0, B: 0, A: 0})
-	rgba.SetRGBA(4, 4, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	for y := 0; y < 500; y++ {
+		for x := 0; x < 1000; x++ {
+			rgba.SetRGBA(x, y, color.RGBA{R: 50, G: 100, B: 128, A: 128})
+		}
+	}
 	thumbRGBA, w2, h2, ok, err := CreatePNGThumbnailFromImage(rgba, 200)
 	if err != nil || !ok || w2 != 200 || h2 != 100 {
 		t.Fatalf("unexpected RGBA thumbnail result: ok=%t size=%dx%d err=%v", ok, w2, h2, err)
@@ -42,8 +48,36 @@ func TestCreatePNGThumbnailFromImageSupportsNRGBAAndRGBAAndSkipsSmallImages(t *t
 		t.Fatalf("decode RGBA thumbnail: %v", err)
 	}
 	wantPremul := color.NRGBAModel.Convert(color.RGBA{R: 50, G: 100, B: 128, A: 128}).(color.NRGBA)
-	if got := color.NRGBAModel.Convert(decodedRGBA.At(0, 0)).(color.NRGBA); got != wantPremul {
-		t.Fatalf("unexpected premultiplied RGBA pixel: got=%#v want=%#v", got, wantPremul)
+	gotRGBA := color.NRGBAModel.Convert(decodedRGBA.At(0, 0)).(color.NRGBA)
+	if absDiffU8(gotRGBA.R, wantPremul.R) > 2 || absDiffU8(gotRGBA.G, wantPremul.G) > 2 || absDiffU8(gotRGBA.B, wantPremul.B) > 2 || absDiffU8(gotRGBA.A, wantPremul.A) > 2 {
+		t.Fatalf("unexpected premultiplied RGBA pixel: got=%#v want=%#v", gotRGBA, wantPremul)
+	}
+}
+
+func TestCreatePNGThumbnailBiLinearSmoothsCheckerboard(t *testing.T) {
+	// Alternating black/white 1px stripes downscaled 2x should average to mid-gray with BiLinear,
+	// rather than aliasing to pure 0 or 255 as nearest-neighbor does.
+	img := image.NewNRGBA(image.Rect(0, 0, 400, 400))
+	for y := 0; y < 400; y++ {
+		for x := 0; x < 400; x++ {
+			if (x+y)%2 == 0 {
+				img.SetNRGBA(x, y, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+			} else {
+				img.SetNRGBA(x, y, color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+			}
+		}
+	}
+	thumb, w, h, ok, err := CreatePNGThumbnailFromImage(img, 200)
+	if err != nil || !ok || w != 200 || h != 200 {
+		t.Fatalf("unexpected checkerboard thumbnail: ok=%t %dx%d err=%v", ok, w, h, err)
+	}
+	dec, err := png.Decode(bytes.NewReader(thumb))
+	if err != nil {
+		t.Fatal(err)
+	}
+	px := color.NRGBAModel.Convert(dec.At(100, 100)).(color.NRGBA)
+	if px.R < 90 || px.R > 165 {
+		t.Fatalf("expected BiLinear downscale of 1px checkerboard to blend near mid-gray, got %#v", px)
 	}
 }
 
@@ -66,4 +100,11 @@ func TestCreatePNGThumbnailMatchesCreatePNGThumbnailFromImage(t *testing.T) {
 	if !bytes.Equal(fromBytes, fromImage) {
 		t.Fatalf("expected identical PNG bytes between byte and in-memory thumbnail paths")
 	}
+}
+
+func absDiffU8(a, b uint8) uint8 {
+	if a >= b {
+		return a - b
+	}
+	return b - a
 }

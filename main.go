@@ -13,6 +13,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fancun/internal/aiclient"
@@ -75,9 +76,6 @@ import (
 //go:embed assets/logo.png
 var appIcon []byte
 
-//go:embed assets/logo.png
-var trayIcon []byte
-
 var appVersion = "dev"
 
 func main() {
@@ -113,11 +111,19 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && strings.EqualFold(os.Args[1], "--apply-hosts") {
+		if err := hosts.RunElevatedApplyCLI(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "Fancun apply-hosts: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) > 1 && strings.EqualFold(os.Args[1], "--redact-copy") {
 		ocrSvc := ocr.NewService(nil, nil)
 		ocr.RegisterAIClient(ocrSvc, aiclient.NewOpenAICompatibleImageOCR())
 		applyOCRAIRuntime(ocrSvc, settings.NewService().GetSettings().AI)
 		tmpSvc := workdocs.NewService(workDocsOCRAdapter{ocr: ocrSvc})
+		defer tmpSvc.Close()
 		matcher := func(text string) []captureoverlay.SensitiveSpan {
 			spans := tmpSvc.FindSensitiveSpans(text)
 			out := make([]captureoverlay.SensitiveSpan, 0, len(spans))
@@ -126,7 +132,6 @@ func main() {
 			}
 			return out
 		}
-		tmpSvc.Close()
 		summary, err := workdocs.RunCLIFileRedactCopy("", workDocsOCRAdapter{ocr: ocrSvc}, func(img []byte) ([]byte, int, error) {
 			return captureoverlay.RedactImageBytesWithOCR(img, ocrSvc, matcher)
 		}, os.Args[2:])
@@ -164,6 +169,14 @@ func main() {
 			fmt.Fprintf(os.Stderr, "Fancun workdocs mcp: %v\n", err)
 			os.Exit(1)
 		}
+		return
+	}
+
+	mygo.App.SetName("Fancun")
+	mygo.App.SetVersion(appVersion)
+	mygo.App.SetLocale("zh-Hans")
+	if !mygo.App.RequestSingleInstanceLock() {
+		fmt.Fprintln(os.Stderr, "Fancun single-instance lock already held; exiting")
 		return
 	}
 
@@ -244,17 +257,94 @@ func main() {
 	workDocsService.SetImageRedactor(func(img []byte) ([]byte, int, error) {
 		return captureoverlay.RedactImageBytesWithOCR(img, ocrService, unifiedSpanMatcher)
 	})
-	// One-time gentle migration of legacy screenshot-only RedactKeywords into the unified dictionary.
-	for _, kw := range settingsService.GetSettings().Screenshot.RedactKeywords {
-		if strings.TrimSpace(kw) != "" {
-			_, _ = workDocsService.AddRedactionEntryWithOptions(kw, workdocs.CatTerm, "", "personal", true)
+	// One-time safe migration of legacy screenshot-only RedactKeywords into the unified
+	// dictionary (never overwrites existing entries, then clears the legacy field).
+	if curCfg := settingsService.GetSettings(); len(curCfg.Screenshot.RedactKeywords) > 0 {
+		for _, kw := range curCfg.Screenshot.RedactKeywords {
+			if strings.TrimSpace(kw) != "" {
+				_, _, _ = workDocsService.AddRedactionEntryIfMissing(kw, workdocs.CatTerm, "personal", true)
+			}
+		}
+		curCfg.Screenshot.RedactKeywords = nil
+		settingsService.UpdateSettings(curCfg)
+	}
+	var quickDropMu sync.Mutex
+	var quickDropCtrl *workdocsui.QuickDropController
+	notifyQuickDrop := func(ok bool, title, detail, outPath string) {
+		quickDropMu.Lock()
+		ctrl := quickDropCtrl
+		quickDropMu.Unlock()
+		if ctrl != nil {
+			ctrl.Notify(ok, title, detail, outPath)
 		}
 	}
-	stopRedactIPC := workDocsService.StartRedactCopyIPCServer(func(ok bool, summary string) {
-		if !ok {
-			log.Printf("workdocs redact-copy blocked: %s", summary)
+	setQuickDropVisible := func(show bool) {
+		quickDropMu.Lock()
+		existing := quickDropCtrl
+		quickDropMu.Unlock()
+		if !show {
+			if existing != nil {
+				existing.Close()
+			}
+			return
 		}
-	})
+		if existing != nil {
+			return
+		}
+		ctrl := workdocsui.OpenQuickDropCorner(workdocsui.QuickDropDeps{
+			Service: workDocsService,
+			TriggerScreenshot: func() {
+				go func() { _ = captureOverlayService.Open() }()
+			},
+			RevealInExplorer: platform.RevealInExplorer,
+			OnDisablePersist: func() {
+				cfg := workDocsService.SafeDeskConfig()
+				if cfg.QuickDropVisible {
+					cfg.QuickDropVisible = false
+					_ = workDocsService.UpdateSafeDeskConfig(cfg)
+				}
+			},
+			OnClose: func() {
+				quickDropMu.Lock()
+				quickDropCtrl = nil
+				quickDropMu.Unlock()
+			},
+		})
+		quickDropMu.Lock()
+		quickDropCtrl = ctrl
+		quickDropMu.Unlock()
+	}
+
+	stopRedactIPC := workDocsService.StartRedactCopyIPCServerWithProgress(
+		func(paths []string) {
+			quickDropMu.Lock()
+			ctrl := quickDropCtrl
+			quickDropMu.Unlock()
+			if ctrl != nil && len(paths) > 0 {
+				label := filepath.Base(paths[0])
+				if len(paths) > 1 {
+					label = fmt.Sprintf("%s 等 %d 个文件", label, len(paths))
+				}
+				ctrl.ShowProcessing("redact", label)
+			}
+		},
+		func(ev workdocs.RedactProgress) {
+			quickDropMu.Lock()
+			ctrl := quickDropCtrl
+			quickDropMu.Unlock()
+			if ctrl != nil {
+				ctrl.UpdateProgress(ev)
+			}
+		},
+		func(ok bool, summary string) {
+			if !ok {
+				log.Printf("workdocs redact-copy blocked: %s", summary)
+				notifyQuickDrop(false, "右键脱敏已拦截", summary, "")
+				return
+			}
+			notifyQuickDrop(true, "脱敏完成 · 直接 Ctrl+V 上传", summary, "")
+		},
+	)
 	defer stopRedactIPC()
 	safeHotkeyMgr := workdocs.StartSafeHotkeyManager(workDocsService.SafeDeskConfig(), workdocs.SafeHotkeyCallbacks{
 		OnSafePaste: func() {
@@ -264,10 +354,12 @@ func main() {
 			}
 			res, err := workDocsService.SafePasteText(txt)
 			if err != nil {
+				notifyQuickDrop(false, "剪贴板脱敏失败", err.Error(), "")
 				return
 			}
 			if err := workdocs.WriteSystemClipboardText(res.RedactedText); err == nil {
 				_ = workdocs.SimulatePasteKeystroke()
+				notifyQuickDrop(true, fmt.Sprintf("安全粘贴 · 已脱敏 %d 处", res.HitCount), "已自动替换为脱敏占位符", "")
 			}
 		},
 		OnSafeRestore: func() {
@@ -277,30 +369,40 @@ func main() {
 			}
 			res, err := workDocsService.SafeRestoreText(txt)
 			if err != nil {
+				notifyQuickDrop(false, "剪贴板还原失败", err.Error(), "")
 				return
 			}
 			if err := workdocs.WriteSystemClipboardText(res.RestoredText); err == nil {
 				_ = workdocs.SimulatePasteKeystroke()
+				notifyQuickDrop(true, fmt.Sprintf("一键还原 · 已恢复 %d 处", res.RestoredCount), "高危密钥令牌已保持拦截", "")
 			}
 		},
 	})
 	defer safeHotkeyMgr.Close()
+	var safeDeskSyncReady atomic.Bool
+	var syncingAutoRedact atomic.Bool
 	workDocsService.SetOnSafeDeskConfigChanged(func(cfg workdocs.SafeDeskConfig) {
 		safeHotkeyMgr.UpdateConfig(cfg)
 		if cfg.OCR.Enabled && cfg.OCR.BaseURL != "" {
-			if cfg.OCR.APIKey != "" {
-				_ = os.Setenv("FANCUN_OCR_API_KEY", cfg.OCR.APIKey)
-			}
 			ocrService.ApplyAIOCRPolicy(ocr.AIOCRPolicy{
 				Enabled:  cfg.OCR.Enabled,
 				Provider: firstNonEmpty(cfg.OCR.Provider, "openai-compatible"),
 				BaseURL:  cfg.OCR.BaseURL,
 				Model:    cfg.OCR.Model,
+				APIKey:   cfg.OCR.APIKey,
 			})
+		}
+		if safeDeskSyncReady.Load() && syncingAutoRedact.CompareAndSwap(false, true) {
+			defer syncingAutoRedact.Store(false)
+			cur := settingsService.GetSettings()
+			if cur.Screenshot.AutoRedact != cfg.ScreenshotAutoRedact {
+				cur.Screenshot.AutoRedact = cfg.ScreenshotAutoRedact
+				settingsService.UpdateSettings(cur)
+			}
 		}
 	})
 	imageIndexService := imageindex.NewService(captureService, clipboardService, ocrService)
-	searchService := search.NewService(fileSearchService, appService, launcherService, captureService, imageIndexService, workflowService, pluginService)
+	searchService := search.NewService(fileSearchService, appService, launcherService, captureService, clipboardService, imageIndexService, workflowService, pluginService)
 	initialHotkeys := settingsService.GetSettings().Hotkeys
 	shellManager := shell.NewManager(
 		initialHotkeys.ToggleWindow,
@@ -402,13 +504,34 @@ func main() {
 		}
 	}
 	shellManager.SetSecondInstanceHandler(handleLaunchArgs)
-
-	mygo.App.SetName("Fancun")
-	mygo.App.SetVersion(appVersion)
-	mygo.App.SetLocale("zh-Hans")
-	if !shellManager.ConfigureSingleInstance() {
-		log.Println("Fancun single-instance lock already held; exiting")
-		return
+	shellManager.AttachSingleInstance()
+	mygo.App.OnOpenFiles(func(paths []string) {
+		handleLaunchArgs(paths, "")
+	})
+	if runtime.GOOS == "darwin" {
+		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
+			{
+				Label: "Fancun",
+				Submenu: []*mygo.MenuItem{
+					{Role: mygo.RoleAbout},
+					mygo.Separator(),
+					{
+						Label:       "偏好设置…",
+						Accelerator: "Cmd+,",
+						Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+							toolWindowService.OpenFromShell("settings")
+						},
+					},
+					mygo.Separator(),
+					{Role: mygo.RoleHide},
+					{Role: mygo.RoleHideOthers},
+					mygo.Separator(),
+					{Role: mygo.RoleQuit},
+				},
+			},
+			{Role: mygo.RoleEditMenu},
+			{Role: mygo.RoleWindowMenu},
+		}))
 	}
 	// Stay resident in the system tray when all windows are closed or hidden.
 	mygo.App.OnWindowAllClosed(func() {})
@@ -463,6 +586,7 @@ func main() {
 		if !mygo.App.IsReady() {
 			return false
 		}
+		clipboardService.SuppressWatcherText(text)
 		mygo.Clipboard.WriteText(text)
 		return true
 	}
@@ -477,6 +601,7 @@ func main() {
 			imageIndexService.RemoveBySource(imageindex.SourceClipboardHistory, id)
 		}
 	})
+	pinnedImageService.SetWindowCloser(pinnedui.CloseWindowByID)
 	pinnedImageService.SetWindowOpener(func(pin pinnedimage.PinnedImage) error {
 		pinnedui.OpenWindow(pinnedui.Deps{
 			Pinned:   pinnedImageService,
@@ -606,6 +731,7 @@ func main() {
 				Settings:    settingsService,
 				Secrets:     secretsService,
 				Plugins:     pluginService,
+				Launchers:   launcherService,
 				FileSearch:  fileSearchService,
 				ToolWindows: toolWindowService,
 				Platform:    platformService,
@@ -613,6 +739,10 @@ func main() {
 				AppUpdate:   appUpdateService,
 				OCR:         ocrService,
 				CopyText:    writeClipboardText,
+				OpenWorkDocsDict: func() {
+					workdocsui.RequestOpenSettingsTab("dict")
+					toolWindowService.OpenFromShell("work-docs")
+				},
 			})
 			return content, bind, refresh, cleanup, true
 		case "api-testing":
@@ -643,8 +773,6 @@ func main() {
 			content, bind, refresh, cleanup := imageviewerui.NewView(imageviewerui.Deps{})
 			return content, bind, refresh, cleanup, true
 		case "work-docs":
-			var mainQDWin *mygo.Window
-			var mainQDMu sync.Mutex
 			content, bind, refresh, cleanup := workdocsui.NewView(workdocsui.Deps{
 				Service:       workDocsService,
 				CopyText:      writeClipboardText,
@@ -657,37 +785,9 @@ func main() {
 						}
 					}()
 				},
-				QueryHotkeyStatuses: safeHotkeyMgr.Statuses,
-				ToggleQuickDrop: func(show bool) {
-					mainQDMu.Lock()
-					existing := mainQDWin
-					mainQDMu.Unlock()
-					if !show {
-						if existing != nil {
-							existing.Close()
-						}
-						return
-					}
-					if existing != nil {
-						existing.Focus()
-						return
-					}
-					w := workdocsui.OpenQuickDropWindow(workdocsui.QuickDropDeps{
-						Service: workDocsService,
-						TriggerScreenshot: func() {
-							go func() { _ = captureOverlayService.Open() }()
-						},
-						RevealInExplorer: platform.RevealInExplorer,
-						OnClose: func() {
-							mainQDMu.Lock()
-							mainQDWin = nil
-							mainQDMu.Unlock()
-						},
-					})
-					mainQDMu.Lock()
-					mainQDWin = w
-					mainQDMu.Unlock()
-				},
+				ManageScreenshotHotkey: false,
+				QueryHotkeyStatuses:    safeHotkeyMgr.Statuses,
+				ToggleQuickDrop:        setQuickDropVisible,
 				OpenInNotepad: func(path string) {
 					if _, err := notepadService.OpenFile(path); err != nil {
 						log.Printf("workdocs open in notepad %s: %v", path, err)
@@ -727,6 +827,14 @@ func main() {
 			log.Printf("apply autostart: %v", err)
 		}
 		applyCaptureOverlayRuntime(captureOverlayService, next.Screenshot)
+		if syncingAutoRedact.CompareAndSwap(false, true) {
+			sd := workDocsService.SafeDeskConfig()
+			if sd.ScreenshotAutoRedact != next.Screenshot.AutoRedact {
+				sd.ScreenshotAutoRedact = next.Screenshot.AutoRedact
+				_ = workDocsService.UpdateSafeDeskConfig(sd)
+			}
+			syncingAutoRedact.Store(false)
+		}
 		applyOCRAIRuntime(ocrService, next.AI)
 		applyRetentionPolicies(captureService, clipboardService, imageIndexService, next.History)
 		clipboardService.ApplyWatcherSettings(next.History.PrivacyMode, next.History.ClipboardEnabled)
@@ -736,6 +844,11 @@ func main() {
 	initialSettings := settingsService.GetSettings()
 	applyFileSearchRuntime(fileSearchService, initialSettings.Search)
 	applyCaptureOverlayRuntime(captureOverlayService, initialSettings.Screenshot)
+	if sd := workDocsService.SafeDeskConfig(); sd.ScreenshotAutoRedact != initialSettings.Screenshot.AutoRedact {
+		sd.ScreenshotAutoRedact = initialSettings.Screenshot.AutoRedact
+		_ = workDocsService.UpdateSafeDeskConfig(sd)
+	}
+	safeDeskSyncReady.Store(true)
 	applyOCRAIRuntime(ocrService, initialSettings.AI)
 
 	mygo.App.WhenReady(func() {
@@ -743,14 +856,22 @@ func main() {
 		captureOverlayService.Attach()
 		pinnedImageService.Attach()
 		toolWindowService.Attach()
-		shellManager.Attach(trayIcon)
+		shellManager.Attach(appIcon)
 		handleLaunchArgs(os.Args[1:], "")
+		if workDocsService.SafeDeskConfig().QuickDropVisible {
+			setQuickDropVisible(true)
+		}
 		go func() {
 			if st := notepad.QueryShellIntegration(); st.Supported && (st.ContextMenuRegistered || st.DefaultAppRegistered) {
 				_ = notepad.RegisterShellIntegration("", "", st.ContextMenuRegistered, st.DefaultAppRegistered)
 			}
 			if st := imageviewer.QueryShellIntegration(); st.Supported && (st.ContextMenuRegistered || st.DefaultAppRegistered) {
 				_ = imageviewer.RegisterShellIntegration("", "", st.ContextMenuRegistered, st.DefaultAppRegistered)
+			}
+			if runtime.GOOS == "windows" && workDocsService.SafeDeskConfig().ContextMenuEnabled {
+				if err := workdocs.RegisterSafeContextMenu("", ""); err != nil {
+					log.Printf("auto-register workdocs context menu: %v", err)
+				}
 			}
 		}()
 		if err := shellManager.ApplyAutostart(initialSettings.General.RunOnStartup); err != nil {
@@ -770,7 +891,7 @@ func main() {
 				}
 			}
 		}()
-		deferStartupMaintenance(func() {
+		deferStartupMaintenance(maintenanceCtx, func() {
 			latest := settingsService.GetSettings()
 			applyOCRAIRuntime(ocrService, latest.AI)
 			clipboardService.ApplyWatcherSettings(latest.History.PrivacyMode, latest.History.ClipboardEnabled)
@@ -843,10 +964,16 @@ func appLogStatus(status applog.Status) platform.LogStatus {
 	}
 }
 
-func deferStartupMaintenance(fn func()) {
+func deferStartupMaintenance(ctx context.Context, fn func()) {
 	go func() {
-		time.Sleep(1500 * time.Millisecond)
-		fn()
+		timer := time.NewTimer(1500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			fn()
+		}
 	}()
 }
 
@@ -1066,11 +1193,19 @@ func launchStandaloneImageViewerWithPath(path string) bool {
 	if err != nil || strings.TrimSpace(exe) == "" {
 		return false
 	}
-	viewerPath := filepath.Join(filepath.Dir(exe), "fancun-viewer.exe")
+	viewerName := "fancun-viewer"
+	if runtime.GOOS == "windows" {
+		viewerName = "fancun-viewer.exe"
+	}
+	viewerPath := filepath.Join(filepath.Dir(exe), viewerName)
 	info, err := os.Stat(viewerPath)
 	if err != nil || info.IsDir() {
 		return false
 	}
 	cmd := exec.Command(viewerPath, path)
-	return cmd.Start() == nil
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	go func() { _ = cmd.Wait() }()
+	return true
 }

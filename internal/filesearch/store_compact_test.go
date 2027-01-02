@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -216,6 +217,90 @@ func TestLineFileIndexAppendedCacheIsBounded(t *testing.T) {
 	}
 	if len(lineIndex.appended) > lineIndexAppendedCacheLimit {
 		t.Fatalf("appended cache exceeded limit %d: got %d", lineIndexAppendedCacheLimit, len(lineIndex.appended))
+	}
+}
+
+func TestCompactFileIndexConcurrentSearchFinalizeRaceFree(t *testing.T) {
+	index := buildCompactFileIndexFixture(t, 2000)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results := index.Search("工作日历", 10)
+			if len(results) == 0 {
+				t.Errorf("expected concurrent search results")
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestMemoryAndLineFileIndexHandleRemovedEntries(t *testing.T) {
+	root := testRootVolume()
+	ghostPath := filepath.Join(root, "项目", "ghost-report.txt")
+	keepPath := filepath.Join(root, "项目", "keep-report.txt")
+
+	// 1. memoryIndex removes deleted entry and allows re-creation.
+	mem := newMemoryIndex([]rawResult{
+		{Name: "ghost-report.txt", Path: ghostPath},
+		{Name: "keep-report.txt", Path: keepPath},
+	}, []string{root})
+	delta, err := mem.AppendRawResults([]rawResult{{Name: "ghost-report.txt", Path: ghostPath, Removed: true}})
+	if err != nil || delta != -1 {
+		t.Fatalf("expected memoryIndex removal delta=-1 err=nil, got delta=%d err=%v", delta, err)
+	}
+	if hasRawPath(mem.Search("ghost-report", 10), ghostPath) {
+		t.Fatal("deleted file remained as ghost in memoryIndex")
+	}
+	if mem.Count() != 1 {
+		t.Fatalf("expected memoryIndex count=1 after delete, got %d", mem.Count())
+	}
+
+	// 2. lineFileIndex hides deleted entry immediately AND after reload from disk.
+	compact := newCompactFileIndex([]string{root})
+	_ = compact.AddNode(root, fileIndexNode{Ref: 1, Parent: 0, Name: "项目", IsDirectory: true})
+	_ = compact.AddNode(root, fileIndexNode{Ref: 2, Parent: 1, Name: "ghost-report.txt"})
+	_ = compact.AddNode(root, fileIndexNode{Ref: 3, Parent: 1, Name: "keep-report.txt"})
+	tsvPath := filepath.Join(t.TempDir(), "file-index.tsv")
+	lineIdx, err := writeLineFileIndex(tsvPath, compact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasRawPath(lineIdx.Search("ghost-report", 10), ghostPath) {
+		t.Fatal("expected ghost-report before delete")
+	}
+
+	delta, err = lineIdx.AppendRawResults([]rawResult{{Name: "ghost-report.txt", Path: ghostPath, Removed: true}})
+	if err != nil || delta != -1 {
+		t.Fatalf("expected lineFileIndex removal delta=-1 err=nil, got delta=%d err=%v", delta, err)
+	}
+	if hasRawPath(lineIdx.Search("ghost-report", 10), ghostPath) {
+		t.Fatal("deleted file remained as ghost in lineFileIndex")
+	}
+	if !hasRawPath(lineIdx.Search("keep-report", 10), keepPath) {
+		t.Fatal("unrelated file should remain searchable in lineFileIndex")
+	}
+
+	// Reopen from TSV: tombstone must persist.
+	reopened, err := openLineFileIndex(tsvPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasRawPath(reopened.Search("ghost-report", 10), ghostPath) {
+		t.Fatal("deleted file reappeared as ghost after reopening lineFileIndex")
+	}
+	if !hasRawPath(reopened.Search("keep-report", 10), keepPath) {
+		t.Fatal("live file missing after reopening lineFileIndex")
+	}
+
+	// Recreating the file makes it searchable again.
+	delta, err = reopened.AppendRawResults([]rawResult{{Name: "ghost-report.txt", Path: ghostPath}})
+	if err != nil || delta != 1 {
+		t.Fatalf("expected recreated file delta=1 err=nil, got delta=%d err=%v", delta, err)
+	}
+	if !hasRawPath(reopened.Search("ghost-report", 10), ghostPath) {
+		t.Fatal("recreated file should be searchable again")
 	}
 }
 

@@ -27,6 +27,7 @@ type lineFileIndex struct {
 	appended      map[string]struct{}
 	appendedOrder []string
 	appendedHead  int
+	removed       map[string]struct{}
 }
 
 func defaultLineIndexPath() string {
@@ -107,14 +108,14 @@ func openLineFileIndexContext(ctx context.Context, path string) (*lineFileIndex,
 		return nil, err
 	}
 	defer file.Close()
-	count, volumes, err := scanLineFileIndexMetadataContext(ctx, file)
+	count, volumes, removed, err := scanLineFileIndexMetadataContext(ctx, file)
 	if err != nil {
 		return nil, err
 	}
 	if count == 0 {
 		return nil, errors.New("file index cache has no entries")
 	}
-	return &lineFileIndex{path: path, count: count, volumes: volumes}, nil
+	return &lineFileIndex{path: path, count: count, volumes: volumes, removed: removed}, nil
 }
 
 func writeLineFileIndex(path string, source *compactFileIndex, policies ...FileSearchPolicy) (*lineFileIndex, error) {
@@ -122,6 +123,8 @@ func writeLineFileIndex(path string, source *compactFileIndex, policies ...FileS
 		return nil, errors.New("file index source is empty")
 	}
 	source.Finalize()
+	source.mu.RLock()
+	defer source.mu.RUnlock()
 	var filter fileSearchFilter
 	if len(policies) > 0 {
 		filter = newFileSearchFilter(policies[0])
@@ -173,7 +176,7 @@ func writeLineFileIndex(path string, source *compactFileIndex, policies ...FileS
 		_ = os.Remove(tempPath)
 		return nil, err
 	}
-	return &lineFileIndex{path: path, count: count, volumes: source.Volumes()}, nil
+	return &lineFileIndex{path: path, count: count, volumes: append([]string(nil), source.volumes...)}, nil
 }
 
 func (idx *lineFileIndex) AppendRawResults(entries []rawResult) (int, error) {
@@ -190,40 +193,58 @@ func (idx *lineFileIndex) AppendRawResults(entries []rawResult) (int, error) {
 		return 0, err
 	}
 	writer := bufio.NewWriterSize(file, 32*1024)
-	added := 0
+	delta := 0
 	if idx.appended == nil {
 		idx.appended = map[string]struct{}{}
 	}
+	if idx.removed == nil {
+		idx.removed = map[string]struct{}{}
+	}
 	for _, entry := range entries {
-		if entry.Removed {
-			continue
-		}
 		cleaned, ok := normalizeLineFileRawResult(entry)
 		if !ok {
 			continue
 		}
 		key := strings.ToLower(cleaned.Path)
+		if entry.Removed {
+			if _, alreadyRemoved := idx.removed[key]; alreadyRemoved {
+				continue
+			}
+			idx.removed[key] = struct{}{}
+			delete(idx.appended, key)
+			cleaned.Removed = true
+			if err := writeLineFileIndexEntry(writer, cleaned); err != nil {
+				_ = file.Close()
+				return delta, err
+			}
+			delta--
+			continue
+		}
+		delete(idx.removed, key)
 		if _, exists := idx.appended[key]; exists {
 			continue
 		}
 		idx.recordAppendedLocked(key)
 		if err := writeLineFileIndexEntry(writer, cleaned); err != nil {
 			_ = file.Close()
-			return added, err
+			return delta, err
 		}
-		added++
+		delta++
 		idx.addVolumeLocked(cleaned.Path)
 	}
 	flushErr := writer.Flush()
 	closeErr := file.Close()
 	if flushErr != nil {
-		return added, flushErr
+		return delta, flushErr
 	}
 	if closeErr != nil {
-		return added, closeErr
+		return delta, closeErr
 	}
-	idx.count += added
-	return added, nil
+	idx.count += delta
+	if idx.count < 0 {
+		idx.count = 0
+	}
+	return delta, nil
 }
 
 func normalizeLineFileRawResult(entry rawResult) (rawResult, bool) {
@@ -252,7 +273,11 @@ func writeLineFileIndexEntry(writer *bufio.Writer, entry rawResult) error {
 	if err := writer.WriteByte('\t'); err != nil {
 		return err
 	}
-	if entry.IsDirectory {
+	if entry.Removed {
+		if err := writer.WriteByte('-'); err != nil {
+			return err
+		}
+	} else if entry.IsDirectory {
 		if err := writer.WriteByte('1'); err != nil {
 			return err
 		}
@@ -303,11 +328,11 @@ func (idx *lineFileIndex) addVolumeLocked(path string) {
 }
 
 func scanLineFileIndexMetadata(reader io.Reader) (int, []string) {
-	count, volumes, _ := scanLineFileIndexMetadataContext(context.Background(), reader)
+	count, volumes, _, _ := scanLineFileIndexMetadataContext(context.Background(), reader)
 	return count, volumes
 }
 
-func scanLineFileIndexMetadataContext(ctx context.Context, reader io.Reader) (int, []string, error) {
+func scanLineFileIndexMetadataContext(ctx context.Context, reader io.Reader) (int, []string, map[string]struct{}, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -315,22 +340,33 @@ func scanLineFileIndexMetadataContext(ctx context.Context, reader io.Reader) (in
 	count := 0
 	seenVolumes := map[string]bool{}
 	volumes := []string{}
+	removed := map[string]struct{}{}
 	lines := 0
 	for {
 		if lines&(lineIndexCancelCheckInterval*2-1) == 0 {
 			if err := ctx.Err(); err != nil {
-				return 0, nil, err
+				return 0, nil, nil, err
 			}
 		}
 		line, err := buffered.ReadSlice('\n')
 		lines++
 		if len(line) > 0 {
 			line = bytes.TrimRight(line, "\r\n")
-			if volume, ok := lineFileIndexLineVolume(line); ok {
-				count++
-				if volume != "" && !seenVolumes[volume] {
-					seenVolumes[volume] = true
-					volumes = append(volumes, volume)
+			if volume, pathKey, isTombstone, ok := parseLineFileIndexMetadataLine(line); ok {
+				if isTombstone {
+					if _, already := removed[pathKey]; !already {
+						removed[pathKey] = struct{}{}
+						if count > 0 {
+							count--
+						}
+					}
+				} else {
+					delete(removed, pathKey)
+					count++
+					if volume != "" && !seenVolumes[volume] {
+						seenVolumes[volume] = true
+						volumes = append(volumes, volume)
+					}
 				}
 			}
 		}
@@ -344,36 +380,47 @@ func scanLineFileIndexMetadataContext(ctx context.Context, reader io.Reader) (in
 		break
 	}
 	sort.Strings(volumes)
-	return count, volumes, nil
+	if len(removed) == 0 {
+		removed = nil
+	}
+	return count, volumes, removed, nil
 }
 
-func lineFileIndexLineVolume(line []byte) (string, bool) {
+func parseLineFileIndexMetadataLine(line []byte) (volume string, pathKey string, isTombstone bool, ok bool) {
 	firstTab := bytes.IndexByte(line, '\t')
 	if firstTab <= 0 || firstTab+3 >= len(line) {
-		return "", false
+		return "", "", false, false
 	}
 	secondTab := bytes.IndexByte(line[firstTab+1:], '\t')
 	if secondTab <= 0 {
-		return "", false
+		return "", "", false, false
 	}
 	secondTab += firstTab + 1
+	flagBytes := line[firstTab+1 : secondTab]
 	pathBytes := line[secondTab+1:]
+	if len(pathBytes) == 0 {
+		return "", "", false, false
+	}
+	if len(flagBytes) > 0 && flagBytes[0] == '-' {
+		return "", strings.ToLower(string(pathBytes)), true, true
+	}
+	pathKey = strings.ToLower(string(pathBytes))
 	if len(pathBytes) >= 2 && pathBytes[1] == ':' {
 		drive := pathBytes[0]
 		if drive >= 'a' && drive <= 'z' {
 			drive -= 'a' - 'A'
 		}
 		if drive >= 'A' && drive <= 'Z' {
-			return string([]byte{drive, ':', '\\'}), true
+			return string([]byte{drive, ':', '\\'}), pathKey, false, true
 		}
 	}
 	if len(pathBytes) >= 4 && pathBytes[0] == '\\' && pathBytes[1] == '\\' {
-		volume := strings.ToUpper(filepath.VolumeName(string(pathBytes)))
-		if volume != "" {
-			return volume + `\`, true
+		vol := strings.ToUpper(filepath.VolumeName(string(pathBytes)))
+		if vol != "" {
+			return vol + `\`, pathKey, false, true
 		}
 	}
-	return "", true
+	return "", pathKey, false, true
 }
 
 func (idx *lineFileIndex) Search(query string, limit int) []rawResult {
@@ -420,7 +467,7 @@ func (idx *lineFileIndex) SearchContext(ctx context.Context, query string, limit
 			tokenBytes = append(tokenBytes, []byte(t))
 		}
 	}
-	candidates := scanLineFileIndexContext(ctx, file, []byte(matchQuery), []byte(normalized), tokenBytes, pathLike, limit*8)
+	candidates := scanLineFileIndexContext(ctx, file, []byte(matchQuery), []byte(normalized), tokenBytes, pathLike, limit*8, idx.removed)
 	if ctx.Err() != nil || len(candidates) == 0 {
 		return nil
 	}
@@ -467,7 +514,7 @@ func scanLineFileIndex(reader io.Reader, matchQuery []byte, normalized string, p
 			tokenBytes = append(tokenBytes, []byte(t))
 		}
 	}
-	return scanLineFileIndexContext(context.Background(), reader, matchQuery, []byte(normalized), tokenBytes, pathLike, maxCandidates)
+	return scanLineFileIndexContext(context.Background(), reader, matchQuery, []byte(normalized), tokenBytes, pathLike, maxCandidates, nil)
 }
 
 type lineCandidateSet struct {
@@ -478,12 +525,13 @@ type lineCandidateSet struct {
 	tokenASCII      []bool
 	pathLike        bool
 	maxCandidates   int
+	removed         map[string]struct{}
 	seen            map[string]bool
 	// 4 discrete score tiers from fileScoreLowerBytes: 0=exact(95), 1=prefix(88), 2=contains(72), 3=other(30)
 	buckets [4][]scoredRawResult
 }
 
-func scanLineFileIndexContext(ctx context.Context, reader io.Reader, matchQuery []byte, normalizedBytes []byte, tokens [][]byte, pathLike bool, maxCandidates int) []scoredRawResult {
+func scanLineFileIndexContext(ctx context.Context, reader io.Reader, matchQuery []byte, normalizedBytes []byte, tokens [][]byte, pathLike bool, maxCandidates int, removed map[string]struct{}) []scoredRawResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -506,6 +554,7 @@ func scanLineFileIndexContext(ctx context.Context, reader io.Reader, matchQuery 
 		tokenASCII:      tokASCII,
 		pathLike:        pathLike,
 		maxCandidates:   maxCandidates,
+		removed:         removed,
 		seen:            map[string]bool{},
 	}
 	lines := 0
@@ -549,7 +598,11 @@ func (s *lineCandidateSet) add(line []byte) bool {
 	}
 	secondTab += firstTab + 1
 	lowerNameBytes := line[:firstTab]
-	isDirectory := len(line[firstTab+1:secondTab]) > 0 && line[firstTab+1] == '1'
+	flagBytes := line[firstTab+1 : secondTab]
+	if len(flagBytes) > 0 && flagBytes[0] == '-' {
+		return false
+	}
+	isDirectory := len(flagBytes) > 0 && flagBytes[0] == '1'
 	pathBytes := line[secondTab+1:]
 	if len(pathBytes) == 0 {
 		return false
@@ -613,6 +666,11 @@ func (s *lineCandidateSet) add(line []byte) bool {
 	}
 	path := string(pathBytes)
 	key := strings.ToLower(path)
+	if len(s.removed) > 0 {
+		if _, deleted := s.removed[key]; deleted {
+			return false
+		}
+	}
 	if s.seen[key] {
 		return false
 	}

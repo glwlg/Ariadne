@@ -82,7 +82,7 @@ VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);`, &sqlitex.ExecOptions{
 			},
 		})
 	})
-	s.notifyChange()
+	s.notifyUIOnly()
 }
 
 // ComplianceLogs returns the most recent zero-plaintext compliance audit records.
@@ -162,7 +162,7 @@ func ComplianceChannelLabel(ch string) string {
 	case "hotkey_restore":
 		return "还原粘贴"
 	case "mirror":
-		return "安全镜像"
+		return "脱敏副本"
 	case "restore_zone":
 		return "AI还原区"
 	case "screenshot":

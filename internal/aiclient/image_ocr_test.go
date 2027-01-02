@@ -13,8 +13,8 @@ import (
 	"os"
 
 	"path/filepath"
-
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"fancun/internal/ocr"
@@ -132,9 +132,7 @@ func TestOpenAICompatibleImageOCRParsesStructuredOCRResponseWithoutAPIKey(t *tes
 			t.Fatalf("decode request: %v", err)
 		}
 		content := `{"text":"第一行\n第二行","images":[{"pages":[{"lines":[{"text":"第一行","score":0.98,"box":[10,20,110,40]},{"text":"第二行","confidence":0.87,"rect":{"x":12,"y":50,"width":128,"height":24}}]}]}]}`
-		_ = json.NewEncoder(w).Encode(chatCompletionResponse{Choices: []struct {
-			Message chatMessage `json:"message"`
-		}{{Message: chatMessage{Role: "assistant", Content: content}}}})
+		_ = json.NewEncoder(w).Encode(chatCompletionResponse{Choices: []chatCompletionChoice{{Message: chatMessage{Role: "assistant", Content: content}}}})
 	}))
 	defer server.Close()
 
@@ -305,9 +303,7 @@ func TestOpenAICompatibleImageOCRParsesPaddleSpottingCoordinates(t *testing.T) {
 			t.Fatalf("decode request: %v", err)
 		}
 		content := "FANCUN<|LOC_50|><|LOC_133|><|LOC_456|><|LOC_133|><|LOC_456|><|LOC_333|><|LOC_50|><|LOC_333|>\n12345<|LOC_56|><|LOC_483|><|LOC_388|><|LOC_483|><|LOC_388|><|LOC_690|><|LOC_56|><|LOC_690|>"
-		_ = json.NewEncoder(w).Encode(chatCompletionResponse{Choices: []struct {
-			Message chatMessage `json:"message"`
-		}{{Message: chatMessage{Role: "assistant", Content: content}}}})
+		_ = json.NewEncoder(w).Encode(chatCompletionResponse{Choices: []chatCompletionChoice{{Message: chatMessage{Role: "assistant", Content: content}}}})
 	}))
 	defer server.Close()
 
@@ -330,5 +326,139 @@ func TestOpenAICompatibleImageOCRParsesPaddleSpottingCoordinates(t *testing.T) {
 	}
 	if res.Lines[0].Rect.X != 26 || res.Lines[0].Rect.Y != 27 || res.Lines[0].Rect.Width != 211 || res.Lines[0].Rect.Height != 40 {
 		t.Fatalf("unexpected pixel rect for line 0: %+v", res.Lines[0].Rect)
+	}
+}
+
+func TestOpenAICompatibleImageOCRAutoTilesOnTruncatedLength(t *testing.T) {
+	imagePath := writeTestPNG(t, 600, 400)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		var req visionChatCompletionRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		if req.MaxTokens != paddleSpottingMaxTokens {
+			t.Fatalf("expected MaxTokens=%d for spotting, got %d", paddleSpottingMaxTokens, req.MaxTokens)
+		}
+		if n == 1 {
+			// Full image hits max_tokens -> triggers automatic 2-strip horizontal split!
+			_ = json.NewEncoder(w).Encode(chatCompletionResponse{
+				Choices: []chatCompletionChoice{{
+					Message:      chatMessage{Role: "assistant", Content: "TOP<|LOC_10|><|LOC_10|><|LOC_200|><|LOC_10|><|LOC_200|><|LOC_100|><|LOC_10|><|LOC_100|>"},
+					FinishReason: "length",
+				}},
+			})
+			return
+		}
+		// Each strip succeeds cleanly with finish_reason="stop".
+		content := fmt.Sprintf("STRIP_%d<|LOC_50|><|LOC_200|><|LOC_400|><|LOC_200|><|LOC_400|><|LOC_350|><|LOC_50|><|LOC_350|>", n)
+		_ = json.NewEncoder(w).Encode(chatCompletionResponse{
+			Choices: []chatCompletionChoice{{
+				Message:      chatMessage{Role: "assistant", Content: content},
+				FinishReason: "stop",
+			}},
+		})
+	}))
+	defer server.Close()
+
+	client := &OpenAICompatibleImageOCR{HTTPClient: server.Client(), APIKeyEnv: []string{"FANCUN_TEST_EMPTY_OCR_KEY"}}
+	res, err := client.RecognizeImageOCR(context.Background(), ocr.AIOCRJob{
+		Provider:    "openai-compatible",
+		BaseURL:     server.URL + "/v1",
+		Model:       "PaddleOCR",
+		ImagePath:   imagePath,
+		NeedRegions: true,
+	})
+	if err != nil {
+		t.Fatalf("auto-tiled RecognizeImageOCR failed: %v", err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("expected 1 full + 2 strip calls = 3, got %d", calls.Load())
+	}
+	if len(res.Lines) != 2 {
+		t.Fatalf("expected 2 merged lines from top+bottom strips, got %#v", res.Lines)
+	}
+	// Top strip line has Y around 20% of 232px (~46); bottom strip starts at Y=168 -> remapped Y around 214!
+	if res.Lines[0].Rect.Y >= 120 || res.Lines[1].Rect.Y < 180 {
+		t.Fatalf("expected remapped Y coordinates across top & bottom strips, got top=%+v bot=%+v", res.Lines[0].Rect, res.Lines[1].Rect)
+	}
+}
+
+func TestOpenAICompatibleImageOCRFailsClosedWhenStillTruncatedAtMaxDepth(t *testing.T) {
+	imagePath := writeTestPNG(t, 600, 600)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(chatCompletionResponse{
+			Choices: []chatCompletionChoice{{
+				Message:      chatMessage{Role: "assistant", Content: "X<|LOC_10|><|LOC_10|><|LOC_50|><|LOC_10|><|LOC_50|><|LOC_50|><|LOC_10|><|LOC_50|>"},
+				FinishReason: "length",
+			}},
+		})
+	}))
+	defer server.Close()
+
+	client := &OpenAICompatibleImageOCR{HTTPClient: server.Client(), APIKeyEnv: []string{"FANCUN_TEST_EMPTY_OCR_KEY"}}
+	if _, err := client.RecognizeImageOCR(context.Background(), ocr.AIOCRJob{
+		Provider:    "openai-compatible",
+		BaseURL:     server.URL + "/v1",
+		Model:       "PaddleOCR",
+		ImagePath:   imagePath,
+		NeedRegions: true,
+	}); err == nil {
+		t.Fatalf("expected Fail-Closed error when OCR still hits max_tokens at max split depth")
+	}
+}
+
+func TestCleanAPIKeyPreservesHashCharacter(t *testing.T) {
+	cases := map[string]string{
+		"sk-abc#123#xyz":                    "sk-abc#123#xyz",
+		`"sk-quoted#secret" # trailing`:     "sk-quoted#secret",
+		`OPENAI_API_KEY="sk-val#42" # note`: "sk-val#42",
+	}
+	for input, want := range cases {
+		if got := cleanAPIKey(input); got != want {
+			t.Fatalf("cleanAPIKey(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestParseImageOCRContentRescalesResizedBBoxToOriginalDimensions(t *testing.T) {
+	raw := `{"text":"Hello","lines":[{"text":"Hello","bbox":[100,50,300,150]}]}`
+	text, lines := parseImageOCRContentWithScale(raw, 1000, 500, 2000, 1000)
+	if text != "Hello" || len(lines) != 1 {
+		t.Fatalf("unexpected parse result: text=%q lines=%+v", text, lines)
+	}
+	if lines[0].Rect.X != 200 || lines[0].Rect.Y != 100 || lines[0].Rect.Width != 400 || lines[0].Rect.Height != 200 {
+		t.Fatalf("expected bbox rescaled 2x to original 2000x1000, got %+v", lines[0].Rect)
+	}
+}
+
+func TestOpenAICompatibleImageOCRRetriesTransientHTTP503(t *testing.T) {
+	imagePath := writeTestPNG(t, 120, 80)
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(chatCompletionResponse{
+			Choices: []chatCompletionChoice{{Message: chatMessage{Role: "assistant", Content: "recovered text"}}},
+		})
+	}))
+	defer server.Close()
+
+	client := &OpenAICompatibleImageOCR{HTTPClient: server.Client(), APIKeyEnv: []string{"FANCUN_TEST_EMPTY_OCR_KEY"}}
+	res, err := client.RecognizeImageOCR(context.Background(), ocr.AIOCRJob{
+		Provider:  "openai-compatible",
+		BaseURL:   server.URL + "/v1",
+		Model:     "test-ocr",
+		ImagePath: imagePath,
+	})
+	if err != nil {
+		t.Fatalf("expected retry on 503 to succeed, got %v", err)
+	}
+	if attempts.Load() != 2 || res.Text != "recovered text" {
+		t.Fatalf("expected 2 attempts and recovered text, got attempts=%d res=%+v", attempts.Load(), res)
 	}
 }

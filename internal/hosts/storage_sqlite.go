@@ -7,13 +7,14 @@ import (
 	"zombiezen.com/go/sqlite/sqlitex"
 )
 
-type hostsBackup struct {
-	ID            int64
-	CreatedAt     int64
-	CreatedAtText string
-	HostsPath     string
-	Content       string
-	Reason        string
+// Backup represents a point-in-time snapshot of the system hosts file stored in SQLite.
+type Backup struct {
+	ID            int64  `json:"id"`
+	CreatedAt     int64  `json:"createdAt"`
+	CreatedAtText string `json:"createdAtText"`
+	HostsPath     string `json:"hostsPath"`
+	Content       string `json:"content"`
+	Reason        string `json:"reason"`
 }
 
 func loadProfilesFromSQLite(path string) ([]Profile, bool, error) {
@@ -124,7 +125,7 @@ CREATE TABLE IF NOT EXISTS hosts_backups(
 `)
 }
 
-func saveHostsBackupToSQLite(path string, backup hostsBackup) (int64, error) {
+func saveHostsBackupToSQLite(path string, backup Backup) (int64, error) {
 	var insertedID int64
 	err := appdb.WithTx(path, "hosts", ensureHostsSchema, func(conn *sqlite.Conn) error {
 		if err := sqlitex.Execute(conn, `INSERT INTO hosts_backups(created_at, created_at_text, hosts_path, content, reason) VALUES (?1, ?2, ?3, ?4, ?5)`, &sqlitex.ExecOptions{
@@ -149,29 +150,75 @@ func deleteHostsBackupFromSQLite(path string, id int64) error {
 	})
 }
 
-func loadLatestHostsBackupFromSQLite(path string) (hostsBackup, bool, error) {
-	var backup hostsBackup
+func loadLatestHostsBackupFromSQLite(path string) (Backup, bool, error) {
+	var backup Backup
 	found := false
 	err := appdb.WithConn(path, "hosts", ensureHostsSchema, func(conn *sqlite.Conn) error {
 		return sqlitex.Execute(conn, `SELECT id, created_at, created_at_text, hosts_path, content, reason FROM hosts_backups ORDER BY id DESC LIMIT 1`, &sqlitex.ExecOptions{
 			ResultFunc: func(stmt *sqlite.Stmt) error {
-				backup = hostsBackup{
-					ID:            stmt.ColumnInt64(0),
-					CreatedAt:     stmt.ColumnInt64(1),
-					CreatedAtText: stmt.ColumnText(2),
-					HostsPath:     stmt.ColumnText(3),
-					Content:       stmt.ColumnText(4),
-					Reason:        stmt.ColumnText(5),
-				}
+				backup = scanBackup(stmt)
 				found = true
 				return nil
 			},
 		})
 	})
 	if err != nil {
-		return hostsBackup{}, false, err
+		return Backup{}, false, err
 	}
 	return backup, found, nil
+}
+
+func listHostsBackupsFromSQLite(path string, limit int) ([]Backup, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	backups := []Backup{}
+	err := appdb.WithConn(path, "hosts", ensureHostsSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `SELECT id, created_at, created_at_text, hosts_path, content, reason FROM hosts_backups ORDER BY id DESC LIMIT ?1`, &sqlitex.ExecOptions{
+			Args: []any{limit},
+			ResultFunc: func(stmt *sqlite.Stmt) error {
+				backups = append(backups, scanBackup(stmt))
+				return nil
+			},
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return backups, nil
+}
+
+func loadHostsBackupByIDFromSQLite(path string, id int64) (Backup, bool, error) {
+	if path == "" || id <= 0 {
+		return Backup{}, false, nil
+	}
+	var backup Backup
+	found := false
+	err := appdb.WithConn(path, "hosts", ensureHostsSchema, func(conn *sqlite.Conn) error {
+		return sqlitex.Execute(conn, `SELECT id, created_at, created_at_text, hosts_path, content, reason FROM hosts_backups WHERE id = ?1 LIMIT 1`, &sqlitex.ExecOptions{
+			Args: []any{id},
+			ResultFunc: func(stmt *sqlite.Stmt) error {
+				backup = scanBackup(stmt)
+				found = true
+				return nil
+			},
+		})
+	})
+	if err != nil {
+		return Backup{}, false, err
+	}
+	return backup, found, nil
+}
+
+func scanBackup(stmt *sqlite.Stmt) Backup {
+	return Backup{
+		ID:            stmt.ColumnInt64(0),
+		CreatedAt:     stmt.ColumnInt64(1),
+		CreatedAtText: stmt.ColumnText(2),
+		HostsPath:     stmt.ColumnText(3),
+		Content:       stmt.ColumnText(4),
+		Reason:        stmt.ColumnText(5),
+	}
 }
 
 func readProfiles(conn *sqlite.Conn) ([]Profile, bool, error) {

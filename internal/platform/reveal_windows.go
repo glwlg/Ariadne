@@ -87,5 +87,11 @@ func startExplorerWithCmdLine(target revealTarget) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CmdLine: buildExplorerCmdLine(target),
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }

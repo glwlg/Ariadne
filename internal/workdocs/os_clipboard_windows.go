@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -39,13 +40,50 @@ var (
 	procEmptyClipboardWD  = user32WD.NewProc("EmptyClipboard")
 	procSetClipboardWD    = user32WD.NewProc("SetClipboardData")
 	procGetClipboardWD    = user32WD.NewProc("GetClipboardData")
-	procSendInputWD       = user32WD.NewProc("SendInput")
-	procGetAsyncKeyWD     = user32WD.NewProc("GetAsyncKeyState")
-	procGlobalAllocWD     = kernel32WorkDocs.NewProc("GlobalAlloc")
-	procGlobalLockWD      = kernel32WorkDocs.NewProc("GlobalLock")
-	procGlobalUnlockWD    = kernel32WorkDocs.NewProc("GlobalUnlock")
-	procGlobalFreeWD      = kernel32WorkDocs.NewProc("GlobalFree")
+	procSendInputWD               = user32WD.NewProc("SendInput")
+	procGetAsyncKeyWD             = user32WD.NewProc("GetAsyncKeyState")
+	procRegisterClipboardFormatWD = user32WD.NewProc("RegisterClipboardFormatW")
+	procGlobalAllocWD             = kernel32WorkDocs.NewProc("GlobalAlloc")
+	procGlobalLockWD              = kernel32WorkDocs.NewProc("GlobalLock")
+	procGlobalUnlockWD            = kernel32WorkDocs.NewProc("GlobalUnlock")
+	procGlobalFreeWD              = kernel32WorkDocs.NewProc("GlobalFree")
+	procGlobalSizeWD              = kernel32WorkDocs.NewProc("GlobalSize")
+
+	clipPrivacyFmtOnce    sync.Once
+	clipFmtExcludeMonitor uintptr
+	clipFmtCanIncludeHist uintptr
+	clipFmtCanUploadCloud uintptr
 )
+
+func initClipboardPrivacyFormats() {
+	clipPrivacyFmtOnce.Do(func() {
+		if p, err := syscall.UTF16PtrFromString("ExcludeClipboardContentFromMonitorProcessing"); err == nil {
+			clipFmtExcludeMonitor, _, _ = procRegisterClipboardFormatWD.Call(uintptr(unsafe.Pointer(p)))
+			runtime.KeepAlive(p)
+		}
+		if p, err := syscall.UTF16PtrFromString("CanIncludeInClipboardHistory"); err == nil {
+			clipFmtCanIncludeHist, _, _ = procRegisterClipboardFormatWD.Call(uintptr(unsafe.Pointer(p)))
+			runtime.KeepAlive(p)
+		}
+		if p, err := syscall.UTF16PtrFromString("CanUploadToCloudClipboard"); err == nil {
+			clipFmtCanUploadCloud, _, _ = procRegisterClipboardFormatWD.Call(uintptr(unsafe.Pointer(p)))
+			runtime.KeepAlive(p)
+		}
+	})
+}
+
+func setClipboardDWORDZero(format uintptr) {
+	if format == 0 {
+		return
+	}
+	hMem, _, _ := procGlobalAllocWD.Call(gmemMoveable|gmemZeroInit, 4)
+	if hMem == 0 {
+		return
+	}
+	if r, _, _ := procSetClipboardWD.Call(format, hMem); r == 0 {
+		procGlobalFreeWD.Call(hMem)
+	}
+}
 
 // winDropFiles matches Win32 DROPFILES (20 bytes).
 type winDropFiles struct {
@@ -124,6 +162,8 @@ func WriteFilesToSystemClipboard(paths []string) error {
 		srcBytes := unsafe.Slice((*byte)(unsafe.Pointer(&utf16Buf[0])), len(utf16Buf)*2)
 		copy(dst[headerSize:], srcBytes)
 	}
+	runtime.KeepAlive(&hdr)
+	runtime.KeepAlive(utf16Buf)
 	procGlobalUnlockWD.Call(hMem)
 
 	if err := openClipboardWithRetry(); err != nil {
@@ -154,16 +194,28 @@ func ReadSystemClipboardText() (string, error) {
 	if hMem == 0 {
 		return "", nil
 	}
+	byteSize, _, _ := procGlobalSizeWD.Call(hMem)
+	words := int(byteSize / 2)
+	if words <= 0 {
+		return "", nil
+	}
+	const maxWords = 1 << 20
+	if words > maxWords {
+		words = maxWords
+	}
 	ptr, _, _ := procGlobalLockWD.Call(hMem)
 	if ptr == 0 {
 		return "", nil
 	}
 	defer procGlobalUnlockWD.Call(hMem)
-	return syscall.UTF16ToString(unsafe.Slice((*uint16)(ptrFromUintptr(ptr)), 1<<20)), nil
+	return syscall.UTF16ToString(unsafe.Slice((*uint16)(ptrFromUintptr(ptr)), words)), nil
 }
 
-// WriteSystemClipboardText writes plain UTF-16 text onto the Windows clipboard.
+// WriteSystemClipboardText writes plain UTF-16 text onto the Windows clipboard and
+// marks it excluded from Windows Clipboard History, Cloud Clipboard, and local
+// clipboard monitors so restored sensitive text is never persisted to clipboard history.
 func WriteSystemClipboardText(text string) error {
+	initClipboardPrivacyFormats()
 	encoded := append(utf16.Encode([]rune(text)), 0)
 	totalBytes := uintptr(len(encoded)) * 2
 
@@ -180,6 +232,7 @@ func WriteSystemClipboardText(text string) error {
 		return fmt.Errorf("GlobalLock: %w", err)
 	}
 	copy(unsafe.Slice((*byte)(ptrFromUintptr(ptr)), totalBytes), unsafe.Slice((*byte)(unsafe.Pointer(&encoded[0])), totalBytes))
+	runtime.KeepAlive(encoded)
 	procGlobalUnlockWD.Call(hMem)
 
 	if err := openClipboardWithRetry(); err != nil {
@@ -193,6 +246,9 @@ func WriteSystemClipboardText(text string) error {
 		procGlobalFreeWD.Call(hMem)
 		return fmt.Errorf("SetClipboardData(CF_UNICODETEXT): %w", setErr)
 	}
+	setClipboardDWORDZero(clipFmtExcludeMonitor)
+	setClipboardDWORDZero(clipFmtCanIncludeHist)
+	setClipboardDWORDZero(clipFmtCanUploadCloud)
 	return nil
 }
 
@@ -227,5 +283,6 @@ func SimulatePasteKeystroke() error {
 		uintptr(unsafe.Pointer(&inputs[0])),
 		unsafe.Sizeof(inputs[0]),
 	)
+	runtime.KeepAlive(inputs)
 	return nil
 }

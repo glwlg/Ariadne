@@ -690,8 +690,11 @@ func (s *Service) applyChangedPaths(raws []rawResult) {
 		s.indexErrors = append(s.indexErrors, err.Error())
 		return
 	}
-	if added > 0 {
+	if added != 0 {
 		s.indexedCount += added
+		if s.indexedCount < 0 {
+			s.indexedCount = 0
+		}
 		s.lastErr = ""
 	}
 }
@@ -814,6 +817,9 @@ func newMemoryIndex(entries []rawResult, volumes []string) *memoryIndex {
 	cleaned := make([]rawResult, 0, len(entries))
 	seen := map[string]bool{}
 	for _, entry := range entries {
+		if entry.Removed {
+			continue
+		}
 		entry.Name = strings.TrimSpace(entry.Name)
 		entry.Path = filepath.Clean(strings.TrimSpace(entry.Path))
 		if entry.Path == "." || entry.Path == "" {
@@ -926,21 +932,31 @@ func (s *memoryIndex) AppendRawResults(entries []rawResult) (int, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	seen := map[string]bool{}
-	for _, existing := range s.entries {
-		seen[strings.ToLower(filepath.Clean(existing.Path))] = true
+	indexByKey := make(map[string]int, len(s.entries))
+	for i, existing := range s.entries {
+		indexByKey[strings.ToLower(filepath.Clean(existing.Path))] = i
 	}
-	added := 0
+	removedKeys := map[string]bool{}
+	delta := 0
 	for _, entry := range entries {
 		entry, ok := normalizeLineFileRawResult(entry)
 		if !ok {
 			continue
 		}
 		key := strings.ToLower(filepath.Clean(entry.Path))
-		if seen[key] {
+		if entry.Removed {
+			if _, exists := indexByKey[key]; exists {
+				delete(indexByKey, key)
+				removedKeys[key] = true
+				delta--
+			}
 			continue
 		}
-		seen[key] = true
+		delete(removedKeys, key)
+		if _, exists := indexByKey[key]; exists {
+			continue
+		}
+		indexByKey[key] = len(s.entries)
 		s.entries = append(s.entries, entry)
 		volume := filepath.VolumeName(entry.Path)
 		if volume != "" {
@@ -956,9 +972,20 @@ func (s *memoryIndex) AppendRawResults(entries []rawResult) (int, error) {
 				s.volumes = append(s.volumes, volume)
 			}
 		}
-		added++
+		delta++
 	}
-	return added, nil
+	if len(removedKeys) > 0 {
+		kept := s.entries[:0]
+		for _, existing := range s.entries {
+			key := strings.ToLower(filepath.Clean(existing.Path))
+			if removedKeys[key] {
+				continue
+			}
+			kept = append(kept, existing)
+		}
+		s.entries = kept
+	}
+	return delta, nil
 }
 
 func fileToResult(raw rawResult, score float64) contracts.SearchResult {

@@ -317,11 +317,26 @@ func (s *Service) SetDefaultWordWrap(wrap bool) {
 
 func (s *Service) SetDefaultEOL(eol EOL) {
 	eol = NormalizeEOL(eol)
+	if eol == EOLMixed {
+		eol = EOLCRLF
+	}
 	s.mu.Lock()
 	if s.defaultEOL != eol {
 		s.defaultEOL = eol
 		s.metaDirty = true
 		s.scheduleAutoSaveLocked()
+	}
+	s.mu.Unlock()
+}
+
+// SetLargeFileThreshold overrides the size threshold (in bytes) above which OpenFile uses LargeDoc.
+// Values <= 0 restore LargeFileThresholdBytes.
+func (s *Service) SetLargeFileThreshold(bytes int64) {
+	s.mu.Lock()
+	if bytes <= 0 {
+		s.largeThreshold = LargeFileThresholdBytes
+	} else {
+		s.largeThreshold = bytes
 	}
 	s.mu.Unlock()
 }
@@ -1055,7 +1070,7 @@ func (s *Service) OpenFile(path string) (Tab, error) {
 		EOL:        eol,
 		Language:   lang,
 		ViewMode:   defaultViewModeForLanguage(lang),
-		WordWrap:   true,
+		WordWrap:   s.defaultWordWrap,
 		Dirty:      false,
 		Large:      false,
 		FileSize:   info.Size(),
@@ -1258,6 +1273,28 @@ func (s *Service) UpdateContent(id string, content string) (Tab, bool) {
 	return *tab, true
 }
 
+// SyncContent updates tab content and its explicit dirty flag (allowing undo back to saved
+// state in ui/editor.Buffer to clear Dirty cleanly without losing persistence).
+func (s *Service) SyncContent(id string, content string, dirty bool) (Tab, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.findTabIndexLocked(id)
+	if idx < 0 {
+		return Tab{}, false
+	}
+	tab := &s.tabs[idx]
+	normalized := NormalizeNewlinesToLF(content)
+	if tab.Content == normalized && tab.Dirty == dirty {
+		return *tab, false
+	}
+	tab.Content = normalized
+	tab.Dirty = dirty
+	tab.UpdatedAt = time.Now().UnixMilli()
+	s.dirtyTabs[id] = true
+	s.scheduleAutoSaveLocked()
+	return *tab, true
+}
+
 func (s *Service) UpdateCursor(id string, caretRune int, scrollY float32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1326,8 +1363,10 @@ func (s *Service) SaveTabAs(id string, path string) (Tab, error) {
 		tab := &s.tabs[idx]
 		tab.FilePath = cleanPath
 		tab.Title = filepath.Base(cleanPath)
+		tab.Encoding = doc.Encoding()
+		tab.EOL = doc.EOL()
 		tab.FileSize = doc.SizeBytes()
-		tab.Dirty = false
+		tab.Dirty = doc.Dirty()
 		tab.UpdatedAt = time.Now().UnixMilli()
 		s.recordRecentLocked(cleanPath)
 		s.persistAllLocked()
@@ -1338,10 +1377,7 @@ func (s *Service) SaveTabAs(id string, path string) (Tab, error) {
 	if err != nil {
 		return Tab{}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(cleanPath), 0o755); err != nil {
-		return Tab{}, err
-	}
-	if err := os.WriteFile(cleanPath, raw, 0o644); err != nil {
+	if err := writeFileAtomic(cleanPath, raw); err != nil {
 		return Tab{}, err
 	}
 
@@ -1388,25 +1424,15 @@ func (s *Service) SaveTabCopy(id string, path string) error {
 		if doc == nil {
 			return errors.New("大文件未打开")
 		}
-		// Copy large file via streaming without switching doc's backing path.
-		raw, err := os.ReadFile(tabCopy.FilePath)
-		if err != nil {
-			return err
-		}
-		if err := os.MkdirAll(filepath.Dir(cleanPath), 0o755); err != nil {
-			return err
-		}
-		return os.WriteFile(cleanPath, raw, 0o644)
+		// Stream large file copy directly from LargeDoc (including unsaved edits & encoding conversion).
+		return doc.SaveCopy(cleanPath)
 	}
 
 	raw, err := Encode(tabCopy.Content, tabCopy.Encoding, tabCopy.EOL)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(cleanPath), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(cleanPath, raw, 0o644)
+	return writeFileAtomic(cleanPath, raw)
 }
 
 // SaveAll saves every dirty disk-backed tab and returns how many were saved and how many unsaved new tabs were skipped.
@@ -1473,15 +1499,18 @@ func (s *Service) RenameTab(id string, newName string) (Tab, error) {
 		return Tab{}, errors.New("目标文件名已存在")
 	}
 
-	// Unmap before os.Rename so Windows allows renaming an open large file.
-	if doc := s.largeDocs[id]; doc != nil {
-		_ = doc.Close()
-		delete(s.largeDocs, id)
-	}
+	largeDoc := s.largeDocs[id]
 	s.mu.Unlock()
 
-	if err := os.Rename(tabCopy.FilePath, newPath); err != nil {
-		return Tab{}, err
+	if tabCopy.Large && largeDoc != nil {
+		// Rename safely via LargeDoc (unmaps for Windows, renames, remaps, and preserves all unsaved edits).
+		if err := largeDoc.Rename(newPath); err != nil {
+			return Tab{}, err
+		}
+	} else {
+		if err := os.Rename(tabCopy.FilePath, newPath); err != nil {
+			return Tab{}, err
+		}
 	}
 
 	s.mu.Lock()
@@ -1506,24 +1535,45 @@ func (s *Service) RenameTab(id string, newName string) (Tab, error) {
 func (s *Service) ConvertEncoding(id string, enc Encoding) (Tab, error) {
 	enc = NormalizeEncoding(enc)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	idx := s.findTabIndexLocked(id)
+	if idx < 0 {
+		s.mu.Unlock()
+		return Tab{}, errors.New("未找到标签页")
+	}
+	isLarge := s.tabs[idx].Large
+	s.mu.Unlock()
+
+	if isLarge {
+		doc := s.LargeDoc(id)
+		if doc != nil {
+			doc.SetTargetEncoding(enc)
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		idx = s.findTabIndexLocked(id)
+		if idx < 0 {
+			return Tab{}, errors.New("未找到标签页")
+		}
+		tab := &s.tabs[idx]
+		tab.Encoding = enc
+		if doc != nil {
+			tab.Dirty = doc.Dirty()
+		} else {
+			tab.Dirty = true
+		}
+		tab.UpdatedAt = time.Now().UnixMilli()
+		s.dirtyTabs[id] = true
+		s.scheduleAutoSaveLocked()
+		return *tab, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx = s.findTabIndexLocked(id)
 	if idx < 0 {
 		return Tab{}, errors.New("未找到标签页")
 	}
 	tab := &s.tabs[idx]
-	if tab.Large {
-		doc := s.largeDocs[id]
-		tab.Encoding = enc
-		tab.Dirty = true
-		tab.UpdatedAt = time.Now().UnixMilli()
-		s.dirtyTabs[id] = true
-		s.scheduleAutoSaveLocked()
-		if doc != nil {
-			doc.SetEncoding(enc)
-		}
-		return *tab, nil
-	}
 	if tab.Encoding == enc {
 		return *tab, nil
 	}
@@ -1551,7 +1601,7 @@ func (s *Service) ReloadWithEncoding(id string, enc Encoding) (Tab, error) {
 	if isLarge {
 		doc := s.LargeDoc(id)
 		if doc != nil {
-			doc.SetEncoding(enc)
+			doc.ReloadEncoding(enc)
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -1560,6 +1610,9 @@ func (s *Service) ReloadWithEncoding(id string, enc Encoding) (Tab, error) {
 			return Tab{}, errors.New("未找到标签页")
 		}
 		s.tabs[idx].Encoding = enc
+		if doc != nil {
+			s.tabs[idx].Dirty = doc.Dirty()
+		}
 		s.tabs[idx].UpdatedAt = time.Now().UnixMilli()
 		s.dirtyTabs[id] = true
 		s.scheduleAutoSaveLocked()
@@ -1682,6 +1735,9 @@ func (s *Service) FormatJSON(id string) (Tab, error) {
 		return Tab{}, errors.New("未找到标签页")
 	}
 	tab := &s.tabs[idx]
+	if tab.Large {
+		return *tab, errors.New("超大文件暂不支持整文件 JSON 格式化")
+	}
 	formatted, err := FormatJSONLossless(tab.Content)
 	if err != nil {
 		return *tab, err
@@ -1703,6 +1759,9 @@ func (s *Service) MinifyJSON(id string) (Tab, error) {
 		return Tab{}, errors.New("未找到标签页")
 	}
 	tab := &s.tabs[idx]
+	if tab.Large {
+		return *tab, errors.New("超大文件暂不支持整文件 JSON 压缩")
+	}
 	minified, err := MinifyJSONLossless(tab.Content)
 	if err != nil {
 		return *tab, err
@@ -1724,6 +1783,9 @@ func (s *Service) FormatSQL(id string) (Tab, error) {
 		return Tab{}, errors.New("未找到标签页")
 	}
 	tab := &s.tabs[idx]
+	if tab.Large {
+		return *tab, errors.New("超大文件暂不支持整文件 SQL 格式化")
+	}
 	formatted, err := FormatSQL(tab.Content)
 	if err != nil {
 		return *tab, err
@@ -1745,6 +1807,9 @@ func (s *Service) MinifySQL(id string) (Tab, error) {
 		return Tab{}, errors.New("未找到标签页")
 	}
 	tab := &s.tabs[idx]
+	if tab.Large {
+		return *tab, errors.New("超大文件暂不支持整文件 SQL 压缩")
+	}
 	minified, err := MinifySQL(tab.Content)
 	if err != nil {
 		return *tab, err
@@ -1766,6 +1831,9 @@ func (s *Service) FormatXML(id string) (Tab, error) {
 		return Tab{}, errors.New("未找到标签页")
 	}
 	tab := &s.tabs[idx]
+	if tab.Large {
+		return *tab, errors.New("超大文件暂不支持整文件 XML 格式化")
+	}
 	formatted, err := FormatXML(tab.Content)
 	if err != nil {
 		return *tab, err
@@ -1787,6 +1855,9 @@ func (s *Service) MinifyXML(id string) (Tab, error) {
 		return Tab{}, errors.New("未找到标签页")
 	}
 	tab := &s.tabs[idx]
+	if tab.Large {
+		return *tab, errors.New("超大文件暂不支持整文件 XML 压缩")
+	}
 	minified, err := MinifyXML(tab.Content)
 	if err != nil {
 		return *tab, err

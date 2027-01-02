@@ -851,8 +851,13 @@ func entryID(source string, sourceID string) string {
 }
 
 func defaultIndexPath() string {
-	base := os.Getenv("APPDATA")
-	if strings.TrimSpace(base) == "" {
+	base := strings.TrimSpace(os.Getenv("APPDATA"))
+	if base == "" {
+		if dir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
+			base = dir
+		}
+	}
+	if base == "" {
 		base = "."
 	}
 	return filepath.Join(base, "Fancun", "image_index.json")

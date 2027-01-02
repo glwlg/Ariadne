@@ -2,12 +2,16 @@ package clipboardhistory
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -512,6 +516,305 @@ func TestClipboardSQLiteIncrementalSyncPreservesEntriesAndTags(t *testing.T) {
 	empty := NewServiceWithPath(path)
 	if empty.Status().Count != 0 {
 		t.Fatalf("expected all deleted entries to stay deleted after reload, got %#v", empty.Status())
+	}
+}
+
+func TestTogglePinDuringDebounceWindowIsNeverOverwritten(t *testing.T) {
+	oldDelay := historySaveDebounceDelay
+	historySaveDebounceDelay = 80 * time.Millisecond
+	t.Cleanup(func() {
+		historySaveDebounceDelay = oldDelay
+	})
+
+	path := filepath.Join(t.TempDir(), "clipboard_history.json")
+	service := NewServiceWithPath(path)
+	values := []string{"baseline", "captured-entry"}
+	idx := 0
+	service.clipboardReader = func(_ string, source string) (Entry, error) {
+		val := values[min(idx, len(values)-1)]
+		idx++
+		return makeTextEntry(val, source), nil
+	}
+
+	service.pollClipboardOnce(false)
+	service.pollClipboardOnce(true)
+
+	entries := service.List("", 10)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 watched entry, got %#v", entries)
+	}
+	id := entries[0].ID
+
+	// Pin immediately while the 80ms debounced save from pollClipboard is still pending.
+	service.TogglePin(id)
+
+	// Wait past the debounce window so any stale scheduled flush would have fired.
+	time.Sleep(140 * time.Millisecond)
+
+	reloaded := NewServiceWithPath(path)
+	got := reloaded.Entry(id)
+	if got.ID != id || !got.Pinned {
+		t.Fatalf("expected pinned state to survive debounce flush and reload, got %#v", got)
+	}
+}
+
+func TestRegisterChangeHandlerWithCleanupUnregisters(t *testing.T) {
+	service := NewServiceWithPath(filepath.Join(t.TempDir(), "clipboard_history.json"))
+	var count atomic.Int32
+	cleanup := RegisterChangeHandlerWithCleanup(service, func() {
+		count.Add(1)
+	})
+
+	service.AddText("one", "test")
+	if count.Load() != 1 {
+		t.Fatalf("expected 1 notification, got %d", count.Load())
+	}
+
+	cleanup()
+	// Idempotent second call must not panic.
+	cleanup()
+
+	service.AddText("two", "test")
+	if count.Load() != 1 {
+		t.Fatalf("expected unregistered handler not to fire, got %d", count.Load())
+	}
+}
+
+func TestClipboardPreservesCodeIndentationAndRejectsBlankText(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clipboard_history.json")
+	service := NewServiceWithPath(path)
+
+	// Blank / whitespace-only text must be rejected.
+	service.AddText("   \t\r\n  ", "test")
+	if service.Status().Count != 0 {
+		t.Fatalf("whitespace-only text must be rejected, got %#v", service.List("", 10))
+	}
+
+	indented := "    func greet() {\n        println(\"hi\")\n    }\n"
+	service.AddText(indented, "test")
+	entries := service.List("", 10)
+	if len(entries) != 1 || entries[0].Text != indented {
+		t.Fatalf("expected exact indentation preserved, got %q", entries[0].Text)
+	}
+
+	reloaded := NewServiceWithPath(path)
+	got := reloaded.Entry(entries[0].ID)
+	if got.Text != indented {
+		t.Fatalf("expected indentation preserved across SQLite reload, got %q", got.Text)
+	}
+}
+
+func TestCopyTextSuppressesWatcherSelfEcho(t *testing.T) {
+	service := NewServiceWithPath(filepath.Join(t.TempDir(), "clipboard_history.json"))
+	var written string
+	service.textWriter = func(text string) error {
+		written = text
+		return nil
+	}
+
+	status := service.AddText("    echoed line", "manual")
+	id := status.Entries[0].ID
+	service.AddText("newer entry", "manual")
+
+	// Prime watcher with newer entry.
+	service.clipboardReader = func(_ string, source string) (Entry, error) {
+		return makeTextEntry("newer entry", source), nil
+	}
+	service.pollClipboardOnce(false)
+
+	var changes atomic.Int32
+	cleanup := RegisterChangeHandlerWithCleanup(service, func() { changes.Add(1) })
+	defer cleanup()
+
+	res := service.CopyText(id)
+	if !res.OK || written != "    echoed line" {
+		t.Fatalf("expected CopyText to succeed with exact raw text, res=%#v written=%q", res, written)
+	}
+
+	// Watcher polls back the exact text we just copied -> must be suppressed (no self-echo).
+	service.clipboardReader = func(_ string, source string) (Entry, error) {
+		return makeTextEntry(written, source), nil
+	}
+	service.pollClipboardOnce(true)
+	if changes.Load() != 0 {
+		t.Fatalf("expected watcher self-echo to be suppressed, got %d notifications", changes.Load())
+	}
+}
+
+func TestClipboardDeduplicationPreservesExistingTags(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clipboard_history.json")
+	service := NewServiceWithPath(path)
+
+	service.mu.Lock()
+	entry := makeTextEntry("reusable snippet", "manual")
+	entry.Tags = append(entry.Tags, "custom-tag", "important")
+	added := service.addEntryLocked(entry)
+	service.mu.Unlock()
+
+	// Re-add duplicate text without custom tags.
+	service.AddText("reusable snippet", "watcher")
+	got := service.Entry(added.ID)
+	if !slices.Contains(got.Tags, "custom-tag") || !slices.Contains(got.Tags, "important") {
+		t.Fatalf("expected existing tags to be preserved on deduplication, got %#v", got.Tags)
+	}
+}
+
+func TestTrimLockedProtectsPinnedEntriesAndSyncsStartupTrimToSQLite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "clipboard_history.json")
+	service := NewServiceWithPath(path)
+
+	// Add 4 entries and pin all of them while below maxEntries.
+	for i := range 4 {
+		text := fmt.Sprintf("pinned-%d", i)
+		service.AddText(text, "test")
+		matches := service.List(text, 10)
+		if len(matches) != 1 {
+			t.Fatalf("expected entry for %q, got %#v", text, matches)
+		}
+		service.TogglePin(matches[0].ID)
+	}
+
+	// Lower maxEntries below the number of pinned entries: trimLocked must not evict pinned items.
+	service.mu.Lock()
+	service.maxEntries = 3
+	removed := service.trimLocked()
+	service.mu.Unlock()
+	if len(removed) != 0 || service.Status().Count != 4 || service.Status().PinnedCount != 4 {
+		t.Fatalf("all-pinned entries must not be evicted by trimLocked, removed=%v status=%#v", removed, service.Status())
+	}
+
+	// Adding an unpinned entry evicts only the unpinned entry while all 4 pinned entries survive.
+	service.AddText("unpinned-extra", "test")
+	if service.Status().Count != 4 || service.Status().PinnedCount != 4 {
+		t.Fatalf("expected unpinned entry evicted and 4 pinned preserved, got %#v", service.Status())
+	}
+
+	// Startup trim syncs evicted rows to SQLite.
+	path2 := filepath.Join(t.TempDir(), "clipboard_startup_trim.json")
+	s2 := NewServiceWithPath(path2)
+	for i := range 5 {
+		s2.AddText(fmt.Sprintf("item-%d", i), "test")
+	}
+	// Reload with lower maxEntries (simulated by calling load on a fresh service).
+	s3 := &Service{
+		path:            path2,
+		imageDir:        defaultImageDir(path2),
+		thumbnailDir:    defaultThumbnailDir(defaultImageDir(path2)),
+		maxEntries:      2,
+		clipboardReader: readSystemClipboardEntry,
+	}
+	s3.load()
+	if s3.Status().Count != 2 {
+		t.Fatalf("expected startup trim to keep 2 entries, got %d", s3.Status().Count)
+	}
+	// Reloading from SQLite with default maxEntries must only see the 2 surviving rows.
+	s4 := NewServiceWithPath(path2)
+	if s4.Status().Count != 2 {
+		t.Fatalf("expected startup trim deletions synced to SQLite, got %d rows", s4.Status().Count)
+	}
+}
+
+func TestSQLClassifierRejectsPlainProseAndMatchesRealSQL(t *testing.T) {
+	notSQL := []string{
+		"token value from gateway",
+		"where are you from today",
+		"Select your preferred option from the list below",
+		"I copied this from clipboard",
+		"update your password soon",
+	}
+	for _, sample := range notSQL {
+		ct, _ := classifyText(sample)
+		if ct == "sql" {
+			t.Fatalf("false-positive SQL classification for %q", sample)
+		}
+	}
+
+	realSQL := []string{
+		"SELECT * FROM users WHERE id = 1",
+		"SELECT id, name\nFROM orders\nORDER BY created_at DESC",
+		"INSERT INTO audit_logs (event, ts) VALUES ('login', 123)",
+		"UPDATE users SET active = 0 WHERE id = 42",
+		"DELETE FROM sessions WHERE expired = 1",
+		"CREATE TABLE notes (id TEXT PRIMARY KEY, body TEXT)",
+		"WITH recent AS (SELECT id FROM items) SELECT * FROM recent",
+		"SELECT name FROM users",
+	}
+	for _, sample := range realSQL {
+		ct, _ := classifyText(sample)
+		if ct != "sql" {
+			t.Fatalf("expected SQL classification for %q, got %q", sample, ct)
+		}
+	}
+}
+
+func TestDIBToImageBitFieldsAndOverflowGuard(t *testing.T) {
+	// 1. BITMAPINFOHEADER (40 bytes) + biBitFields with RGBA masks (R=low byte, B=byte 2).
+	dib40 := make([]byte, 40+12+4)
+	binary.LittleEndian.PutUint32(dib40[0:4], 40)
+	binary.LittleEndian.PutUint32(dib40[4:8], 1)
+	binary.LittleEndian.PutUint32(dib40[8:12], 1)
+	binary.LittleEndian.PutUint16(dib40[12:14], 1)
+	binary.LittleEndian.PutUint16(dib40[14:16], 32)
+	binary.LittleEndian.PutUint32(dib40[16:20], biBitFields)
+	binary.LittleEndian.PutUint32(dib40[40:44], 0x000000FF) // R
+	binary.LittleEndian.PutUint32(dib40[44:48], 0x0000FF00) // G
+	binary.LittleEndian.PutUint32(dib40[48:52], 0x00FF0000) // B
+	// Pixel: R=0x12, G=0x34, B=0x56, X=0x00
+	binary.LittleEndian.PutUint32(dib40[52:56], 0x00563412)
+
+	img, err := dibToImage(dib40)
+	if err != nil {
+		t.Fatalf("dibToImage(biBitFields v1) failed: %v", err)
+	}
+	if got := img.RGBAAt(0, 0); got != (color.RGBA{R: 0x12, G: 0x34, B: 0x56, A: 0xFF}) {
+		t.Fatalf("unexpected RGBA bitfields pixel: got %#v", got)
+	}
+
+	// 2. BITMAPV5HEADER (124 bytes) + biBitFields with explicit alpha mask (top-down height = -1).
+	dibV5 := make([]byte, 124+4)
+	binary.LittleEndian.PutUint32(dibV5[0:4], 124)
+	binary.LittleEndian.PutUint32(dibV5[4:8], 1)
+	rawNegOne := int32(-1)
+	binary.LittleEndian.PutUint32(dibV5[8:12], uint32(rawNegOne))
+	binary.LittleEndian.PutUint16(dibV5[12:14], 1)
+	binary.LittleEndian.PutUint16(dibV5[14:16], 32)
+	binary.LittleEndian.PutUint32(dibV5[16:20], biBitFields)
+	binary.LittleEndian.PutUint32(dibV5[40:44], 0x000000FF) // R
+	binary.LittleEndian.PutUint32(dibV5[44:48], 0x0000FF00) // G
+	binary.LittleEndian.PutUint32(dibV5[48:52], 0x00FF0000) // B
+	binary.LittleEndian.PutUint32(dibV5[52:56], 0xFF000000) // A
+	binary.LittleEndian.PutUint32(dibV5[124:128], 0x80AABBCC)
+
+	imgV5, err := dibToImage(dibV5)
+	if err != nil {
+		t.Fatalf("dibToImage(V5 biBitFields) failed: %v", err)
+	}
+	if got := imgV5.RGBAAt(0, 0); got != (color.RGBA{R: 0xCC, G: 0xBB, B: 0xAA, A: 0x80}) {
+		t.Fatalf("unexpected V5 bitfields pixel: got %#v", got)
+	}
+
+	// 3. Overflow guard: huge width*height must fail safely without panic or overflow.
+	overflow := make([]byte, 64)
+	binary.LittleEndian.PutUint32(overflow[0:4], 40)
+	binary.LittleEndian.PutUint32(overflow[4:8], 0x40000000)
+	binary.LittleEndian.PutUint32(overflow[8:12], 0x40000000)
+	binary.LittleEndian.PutUint16(overflow[12:14], 1)
+	binary.LittleEndian.PutUint16(overflow[14:16], 32)
+	binary.LittleEndian.PutUint32(overflow[16:20], biRGB)
+	if _, err := dibToImage(overflow); err == nil {
+		t.Fatal("expected overflow dimensions to be rejected")
+	}
+
+	// 4. MinInt32 height must be rejected.
+	minHeight := make([]byte, 64)
+	binary.LittleEndian.PutUint32(minHeight[0:4], 40)
+	binary.LittleEndian.PutUint32(minHeight[4:8], 1)
+	minInt32 := int32(math.MinInt32)
+	binary.LittleEndian.PutUint32(minHeight[8:12], uint32(minInt32))
+	binary.LittleEndian.PutUint16(minHeight[12:14], 1)
+	binary.LittleEndian.PutUint16(minHeight[14:16], 32)
+	if _, err := dibToImage(minHeight); err == nil {
+		t.Fatal("expected MinInt32 height to be rejected")
 	}
 }
 

@@ -38,7 +38,20 @@ func newTestClipboardService(t *testing.T) *clipboardhistory.Service {
 	)
 }
 
-func TestNewViewReturnsContractAndCleanup(t *testing.T) {
+func assertNoReactiveIssues(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if issues := tt.Untracked(); len(issues) > 0 {
+		t.Fatalf("unexpected untracked reads: %v", issues)
+	}
+	if issues := tt.OwnedWrites(); len(issues) > 0 {
+		t.Fatalf("unexpected owned writes: %v", issues)
+	}
+	if issues := tt.DisposedMemos(); len(issues) > 0 {
+		t.Fatalf("unexpected disposed memos: %v", issues)
+	}
+}
+
+func TestNewViewReturnsContractAndCleanupUnregistersHandler(t *testing.T) {
 	svc := newTestClipboardService(t)
 	defer svc.StopWatcher()
 
@@ -60,6 +73,8 @@ func TestNewViewReturnsContractAndCleanup(t *testing.T) {
 	cleanup()
 	// Idempotent second cleanup must not panic.
 	cleanup()
+	// Mutations after cleanup must not panic or resurrect handler.
+	svc.AddText("after cleanup", "test")
 }
 
 func TestControllerKindFiltersCopyPreviewAndTwoStepConfirm(t *testing.T) {
@@ -116,13 +131,16 @@ func TestControllerKindFiltersCopyPreviewAndTwoStepConfirm(t *testing.T) {
 	if snap.selected.Text != "{\n  \"hello\": \"world\"\n}" {
 		t.Fatalf("unexpected selected text: %q", snap.selected.Text)
 	}
+	if c.previewBuf.Language() == nil || c.previewBuf.Language().Name != "JSON" {
+		t.Fatalf("expected JSON syntax language in preview editor, got %#v", c.previewBuf.Language())
+	}
 
 	c.copySelected()
 	if copiedText != "{\n  \"hello\": \"world\"\n}" {
 		t.Fatalf("expected copied text, got %q", copiedText)
 	}
 
-	// Filter: image + async bitmap preview
+	// Filter: image + direct PNG byte bitmap preview
 	c.setKindFilter(kindImage)
 	snap = c.snapshot()
 	if len(snap.entries) != 1 || snap.selected.Type != clipboardhistory.EntryImage {
@@ -136,7 +154,7 @@ func TestControllerKindFiltersCopyPreviewAndTwoStepConfirm(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if c.snapshot().previewBmp == nil {
-		t.Fatal("expected async image preview bitmap to load")
+		t.Fatal("expected async image preview bitmap to load directly from PNG bytes")
 	}
 	if bmp, ok := c.bitmaps.Get(snap.selected.ID); !ok || bmp == nil {
 		t.Fatalf("expected image preview cached in BitmapCache for %q", snap.selected.ID)
@@ -176,21 +194,49 @@ func TestControllerKindFiltersCopyPreviewAndTwoStepConfirm(t *testing.T) {
 		t.Fatalf("second delete click should remove remaining entry, got %d", len(svc.List("", 10)))
 	}
 
-	// Cleanup must clear bitmap cache
+	// Cleanup must clear bitmap caches
 	c.cleanup()
 	if _, ok := c.bitmaps.Get(imgID); ok {
 		t.Fatal("expected cleanup() to clear BitmapCache")
 	}
 }
 
+func TestSyntaxLanguageDetection(t *testing.T) {
+	cases := []struct {
+		name     string
+		entry    clipboardhistory.Entry
+		wantName string
+	}{
+		{"json", clipboardhistory.Entry{ContentType: "json", Text: `{"a":1}`}, "JSON"},
+		{"sql", clipboardhistory.Entry{ContentType: "sql", Text: "SELECT * FROM users WHERE id = 1"}, "SQL"},
+		{"url", clipboardhistory.Entry{ContentType: "url", Text: "https://example.com/path?k=1#sec"}, "URL"},
+		{"go-code", clipboardhistory.Entry{ContentType: "code", Text: "func main() {\n\tprintln(1)\n}"}, "Go"},
+		{"command", clipboardhistory.Entry{ContentType: "command", Text: "git status"}, "Shell"},
+	}
+	for _, tc := range cases {
+		lang := syntaxLangForEntry(tc.entry)
+		if lang == nil || lang.Name != tc.wantName {
+			t.Fatalf("%s: expected language %q, got %#v", tc.name, tc.wantName, lang)
+		}
+	}
+}
+
 func TestHeadlessRenderAndInteractions(t *testing.T) {
+	ui.TakeTurn(t)
+
 	svc := newTestClipboardService(t)
 	defer svc.StopWatcher()
 
-	stText := svc.AddText("line one\nline two", "manual")
+	stText := svc.AddText("# 标题示例\n\n- **高亮列表项**\n- 第二行内容", "manual")
 	textID := stText.Entries[0].ID
 	svc.TogglePin(textID)
-	svc.AddPNG(makeTestPNG(t, 64, 48), "manual")
+	stImg := svc.AddPNG(makeTestPNG(t, 64, 48), "manual")
+	var imgID string
+	for _, e := range stImg.Entries {
+		if e.Type == clipboardhistory.EntryImage {
+			imgID = e.ID
+		}
+	}
 
 	var copied string
 	c := newController(Deps{
@@ -203,11 +249,27 @@ func TestHeadlessRenderAndInteractions(t *testing.T) {
 	defer c.cleanup()
 	c.Refresh()
 
-	tt := ui.NewTester(c.render, 980, 680)
+	tt := ui.NewTester(c.buildView, 1020, 700)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
 	for _, want := range []string{"剪贴板历史", "采集当前剪贴板", "清空历史", "刷新", "记录总数", "2 条", "全部", "文本", "图片", "置顶"} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected %q in rendered clipboard view, got %q", want, tt.Texts())
 		}
+	}
+
+	// Wait briefly for virtualized list row thumbnail to decode directly from PNG bytes.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := c.thumbCache.Get(imgID); ok {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Frame()
+	if _, ok := c.thumbCache.Get(imgID); !ok {
+		t.Fatalf("expected image list thumbnail cached for %q", imgID)
 	}
 
 	// Click "文本" segmented filter
@@ -218,16 +280,34 @@ func TestHeadlessRenderAndInteractions(t *testing.T) {
 	if got := c.snapshot().kindFilter; got != kindText {
 		t.Fatalf("expected kindFilter=%q after clicking 文本, got %q", kindText, got)
 	}
-	if !tt.HasText("完整文本内容") || !tt.HasText("复制文本") {
-		t.Fatalf("expected text detail pane, got %q", tt.Texts())
+	if !tt.HasText("完整文本内容") || !tt.HasText("复制文本") || !tt.HasText("源码") || !tt.HasText("Markdown") {
+		t.Fatalf("expected text detail pane with Markdown toggle, got %q", tt.Texts())
 	}
+
+	// Toggle Markdown preview mode (ui/markdown.View)
+	if err := tt.Click("Markdown"); err != nil {
+		t.Fatalf("click Markdown toggle: %v", err)
+	}
+	tt.Frame()
+	if c.previewModeSig.Peek() != previewModeMarkdown {
+		t.Fatalf("expected previewModeMarkdown, got %d", c.previewModeSig.Peek())
+	}
+	if !tt.HasText("标题示例") || !tt.HasText("高亮列表项") {
+		t.Fatalf("expected rendered markdown content, got %q", tt.Texts())
+	}
+
+	// Switch back to source mode (ui/editor.View)
+	if err := tt.Click("源码"); err != nil {
+		t.Fatalf("click 源码 toggle: %v", err)
+	}
+	tt.Frame()
 
 	// Click "复制文本"
 	if err := tt.Click("复制文本"); err != nil {
 		t.Fatalf("click 复制文本: %v", err)
 	}
 	tt.Frame()
-	if copied != "line one\nline two" {
+	if copied != "# 标题示例\n\n- **高亮列表项**\n- 第二行内容" {
 		t.Fatalf("expected copied text, got %q", copied)
 	}
 	if !tt.HasText("文本已复制到剪贴板") {
@@ -247,4 +327,11 @@ func TestHeadlessRenderAndInteractions(t *testing.T) {
 			t.Fatalf("expected %q in image detail pane, got %q", want, tt.Texts())
 		}
 	}
+
+	// Dark mode & animation advance check
+	tt.SetDark(true)
+	tt.Advance(50 * time.Millisecond)
+	tt.Frame()
+
+	assertNoReactiveIssues(t, tt)
 }

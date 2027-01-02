@@ -5,11 +5,14 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"fancun/internal/capturehistory"
+	"fancun/internal/imageindex"
+	"fancun/internal/ocr"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -38,7 +41,37 @@ func newTestCaptureService(t *testing.T) *capturehistory.Service {
 	)
 }
 
-func TestNewViewReturnsContractAndCleanup(t *testing.T) {
+func assertZeroReactiveIssues(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if got := tt.Untracked(); len(got) > 0 {
+		t.Fatalf("unexpected Untracked signal reads: %v", got)
+	}
+	if got := tt.OwnedWrites(); len(got) > 0 {
+		t.Fatalf("unexpected OwnedWrites: %v", got)
+	}
+	if got := tt.DisposedMemos(); len(got) > 0 {
+		t.Fatalf("unexpected DisposedMemos: %v", got)
+	}
+}
+
+type fakeOCRForIndex struct {
+	textByID map[string]string
+}
+
+func (f fakeOCRForIndex) RecognizeCapture(captureID string) ocr.Result {
+	return ocr.Result{OK: true, Provider: "test-ocr", Text: f.textByID[captureID]}
+}
+
+func (f fakeOCRForIndex) RecognizeClipboardImage(string) ocr.Result {
+	return ocr.Result{OK: false}
+}
+
+func (f fakeOCRForIndex) Status() ocr.Status {
+	return ocr.Status{Available: true, Provider: "test-ocr"}
+}
+
+func TestNewViewReturnsContractAndObserverCleanup(t *testing.T) {
+	ui.TakeTurn(t)
 	svc := newTestCaptureService(t)
 	defer svc.Flush()
 
@@ -58,11 +91,13 @@ func TestNewViewReturnsContractAndCleanup(t *testing.T) {
 	bindWindow(nil)
 	refresh()
 	cleanup()
-	// Idempotent second cleanup must not panic.
+	// Idempotent second cleanup must not panic, and subsequent capture adds must not panic.
 	cleanup()
+	svc.AddPNG(makeTestPNG(t, 16, 16), 16, 16, "after-cleanup", "", nil)
 }
 
-func TestControllerFilterTagSourcePreviewAndTwoStepConfirm(t *testing.T) {
+func TestControllerFilterTagSourcePreviewOCRSearchAndBatchExport(t *testing.T) {
+	ui.TakeTurn(t)
 	svc := newTestCaptureService(t)
 	defer svc.Flush()
 
@@ -77,13 +112,27 @@ func TestControllerFilterTagSourcePreviewAndTwoStepConfirm(t *testing.T) {
 	if len(st2.Entries) != 2 {
 		t.Fatalf("expected 2 entries, got %d", len(st2.Entries))
 	}
+	id2 := st2.Entries[0].ID
 	svc.TogglePin(id1)
+
+	// Index OCR text for entry 2 to verify Capture History OCR search integration.
+	idxPath := filepath.Join(t.TempDir(), "image_index.json")
+	imgIdx := imageindex.NewServiceWithPath(idxPath, svc, nil, fakeOCRForIndex{
+		textByID: map[string]string{
+			id2: "季度财务报表汇总 QuarterlyRevenue",
+		},
+	})
+	idxEntry := imgIdx.IndexCapture(id2, true)
+	if !idxEntry.OK {
+		t.Fatalf("expected IndexCapture to succeed, got %+v", idxEntry)
+	}
 
 	var copied string
 	var opened []string
 	var overlayCalls int
 	c := newController(Deps{
-		Capture: svc,
+		Capture:    svc,
+		ImageIndex: imgIdx,
 		OpenCaptureOverlay: func() bool {
 			overlayCalls++
 			return true
@@ -106,6 +155,17 @@ func TestControllerFilterTagSourcePreviewAndTwoStepConfirm(t *testing.T) {
 	if snap.selected.ID == "" {
 		t.Fatal("expected first entry auto-selected")
 	}
+
+	// Search by OCR text inside screenshot via ImageIndex!
+	c.setQuery("QuarterlyRevenue")
+	snap = c.snapshot()
+	if len(snap.entries) != 1 || snap.entries[0].ID != id2 {
+		t.Fatalf("expected OCR search to match entry %q, got %+v", id2, snap.entries)
+	}
+	if !c.isOCRMatched(id2) {
+		t.Fatalf("expected isOCRMatched(%q)=true", id2)
+	}
+	c.setQuery("")
 
 	// Filter by pinned
 	c.setFilter(filterPinned)
@@ -140,13 +200,24 @@ func TestControllerFilterTagSourcePreviewAndTwoStepConfirm(t *testing.T) {
 	}
 	c.setTagSourceFilter("")
 
+	// Batch export to temp directory
+	exportDir := filepath.Join(t.TempDir(), "exported")
+	exported, failed := c.exportEntriesToDir([]string{id1, id2}, exportDir)
+	if exported != 2 || failed != 0 {
+		t.Fatalf("expected 2 exported 0 failed, got %d/%d", exported, failed)
+	}
+	dirEntries, err := os.ReadDir(exportDir)
+	if err != nil || len(dirEntries) != 2 {
+		t.Fatalf("expected 2 exported files on disk, err=%v count=%d", err, len(dirEntries))
+	}
+
 	// Trigger overlay callback
 	c.triggerNewCapture()
 	if overlayCalls != 1 {
 		t.Fatalf("expected 1 overlay call, got %d", overlayCalls)
 	}
 
-	// Async preview load should populate bitmap and cache
+	// Async direct-disk preview load should populate bitmap and cache
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if c.snapshot().previewBmp != nil {
@@ -191,14 +262,15 @@ func TestControllerFilterTagSourcePreviewAndTwoStepConfirm(t *testing.T) {
 		t.Fatalf("second delete click should remove entry, remaining=%d", len(svc.List("", 10)))
 	}
 
-	// Cleanup must clear bitmap cache
+	// Cleanup must clear bitmap caches
 	c.cleanup()
 	if _, ok := c.bitmaps.Get(selID); ok {
 		t.Fatal("expected cleanup() to clear BitmapCache")
 	}
 }
 
-func TestHeadlessRenderEmptyAndPopulated(t *testing.T) {
+func TestHeadlessRenderGridListMultiSelectAndZeroReactiveIssues(t *testing.T) {
+	ui.TakeTurn(t)
 	svc := newTestCaptureService(t)
 	defer svc.Flush()
 
@@ -215,7 +287,9 @@ func TestHeadlessRenderEmptyAndPopulated(t *testing.T) {
 	c.Refresh()
 
 	// Empty state render
-	tt := ui.NewTester(c.render, 980, 680)
+	tt := ui.NewTester(c.buildView, 1080, 720)
+	defer tt.Close()
+
 	if !tt.HasText("截图历史") || !tt.HasText("新建截图") || !tt.HasText("没有匹配的截图记录") {
 		t.Fatalf("expected empty capture view texts, got %q", tt.Texts())
 	}
@@ -232,22 +306,24 @@ func TestHeadlessRenderEmptyAndPopulated(t *testing.T) {
 		t.Fatalf("expected floating toast text after capture click, got %q", tt.Texts())
 	}
 
-	// Add an entry and re-render populated detail pane + OCR/QR result boxes
+	// Add an entry and re-render populated GridView + detail pane + OCR/QR result boxes
 	st := svc.AddPNG(makeTestPNG(t, 64, 48), 64, 48, "manual", "", []string{"doc"})
 	if len(st.Entries) != 1 {
 		t.Fatalf("expected 1 entry, got %d", len(st.Entries))
 	}
 	c.Refresh()
-	c.mu.Lock()
-	c.showOCRPanel = true
-	c.ocrMeta = "local · 12ms"
-	c.ocrText = "Hello OCR"
-	c.hasOCRText = true
-	c.showQRPanel = true
-	c.qrMeta = "QR_CODE"
-	c.qrText = "https://example.com"
-	c.hasQRText = true
-	c.mu.Unlock()
+	tt.Frame()
+
+	c.runOnUI(func() {
+		c.showOCRPanelSig.Set(true)
+		c.ocrMetaSig.Set("local · 12ms")
+		c.ocrTextSig.Set("Hello OCR")
+		c.hasOCRTextSig.Set(true)
+		c.showQRPanelSig.Set(true)
+		c.qrMetaSig.Set("QR_CODE")
+		c.qrTextSig.Set("https://example.com")
+		c.hasQRTextSig.Set(true)
+	})
 	tt.Frame()
 
 	for _, want := range []string{"截图总数", "1 张", "贴图", "复制图片", "OCR 识别", "二维码识别", "OCR 识别结果", "截图信息"} {
@@ -256,7 +332,33 @@ func TestHeadlessRenderEmptyAndPopulated(t *testing.T) {
 		}
 	}
 
-	// Verify right-pane action button has real visible area and responds to click
+	// Toggle to List view and Multi-Select mode
+	if err := tt.Click("列表"); err != nil {
+		t.Fatalf("click 列表: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("多选"); err != nil {
+		t.Fatalf("click 多选: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("批量删除") || !tt.HasText("全选") {
+		t.Fatalf("expected multi-select batch action bar, got %q", tt.Texts())
+	}
+
+	// Select all and exit multi-select
+	if err := tt.Click("全选"); err != nil {
+		t.Fatalf("click 全选: %v", err)
+	}
+	tt.Frame()
+	if c.checkedIDs.PeekLen() != 1 {
+		t.Fatalf("expected 1 checked ID after 全选, got %d", c.checkedIDs.PeekLen())
+	}
+	if err := tt.Click("完成"); err != nil {
+		t.Fatalf("click 完成: %v", err)
+	}
+	tt.Frame()
+
+	// Verify right-pane action button responds to two-step delete click
 	if err := tt.Click("删除"); err != nil {
 		t.Fatalf("click 删除 in detail pane: %v", err)
 	}
@@ -264,4 +366,6 @@ func TestHeadlessRenderEmptyAndPopulated(t *testing.T) {
 	if !tt.HasText("确认删除") {
 		t.Fatalf("expected two-step delete confirm button after click, got %q", tt.Texts())
 	}
+
+	assertZeroReactiveIssues(t, tt)
 }

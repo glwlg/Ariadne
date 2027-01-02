@@ -126,6 +126,7 @@ type Service struct {
 	toolRefreshers       map[string]func()
 	toolCleanups         map[string]func()
 	toolWindows          map[string]*mygo.Window
+	openMuMap            map[string]*sync.Mutex
 	restorableOpenViews  map[string]bool
 	windowSizes          map[string]WindowSizeState
 	windowSizeTimers     map[string]*time.Timer
@@ -179,6 +180,7 @@ func NewServiceWithOptions(networkMiniPath string, detector FullscreenDetector) 
 		toolRefreshers:       make(map[string]func()),
 		toolCleanups:         make(map[string]func()),
 		toolWindows:          make(map[string]*mygo.Window),
+		openMuMap:            make(map[string]*sync.Mutex),
 		restorableOpenViews:  make(map[string]bool),
 		windowSizes:          make(map[string]WindowSizeState),
 		windowSizeTimers:     make(map[string]*time.Timer),
@@ -874,7 +876,25 @@ func (s *Service) Stop() {
 	releaseOrdinaryWindowIcons()
 }
 
+func (s *Service) viewOpenMutex(view string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.openMuMap == nil {
+		s.openMuMap = make(map[string]*sync.Mutex)
+	}
+	mu, ok := s.openMuMap[view]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.openMuMap[view] = mu
+	}
+	return mu
+}
+
 func (s *Service) open(view string) error {
+	viewMu := s.viewOpenMutex(view)
+	viewMu.Lock()
+	defer viewMu.Unlock()
+
 	s.mu.RLock()
 	attached := s.attached
 	s.mu.RUnlock()
@@ -1127,7 +1147,6 @@ func ordinaryTaskbarToggleAllowed(view string) bool {
 func (s *Service) applyOrdinaryWindowPolicy(window *mygo.Window, view string) {
 	icon := s.windowIconForView(view)
 	applyOrdinaryWindowPolicyNow(window, view, icon)
-	s.refreshOrdinaryWindowPolicy(window, view, icon)
 }
 
 func applyOrdinaryWindowPolicyNow(window *mygo.Window, view string, icon []byte) {
@@ -1135,7 +1154,6 @@ func applyOrdinaryWindowPolicyNow(window *mygo.Window, view string, icon []byte)
 		return
 	}
 	windowidentity.ApplyAppIDOnly(window, view)
-	enableOrdinaryWindowTaskbarToggle(window)
 	setOrdinaryWindowIcon(window, icon)
 }
 
@@ -1150,39 +1168,6 @@ func (s *Service) windowIconSnapshot() []byte {
 		return nil
 	}
 	return append([]byte(nil), s.windowIcon...)
-}
-
-func (s *Service) refreshOrdinaryWindowPolicy(window *mygo.Window, view string, icon []byte) {
-	if window == nil {
-		return
-	}
-	s.mu.RLock()
-	stop := s.monitorStop
-	stopping := s.launcherStopping
-	s.mu.RUnlock()
-	if stopping {
-		return
-	}
-	icon = append([]byte(nil), icon...)
-	go func() {
-		for _, delay := range ordinaryWindowPolicyRetryDelays() {
-			timer := time.NewTimer(delay)
-			select {
-			case <-stop:
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-			if s.isLauncherStopping() || !isOrdinaryWindowAlive(window) {
-				return
-			}
-			applyOrdinaryWindowPolicyNow(window, view, icon)
-		}
-	}()
-}
-
-func ordinaryWindowPolicyRetryDelays() []time.Duration {
-	return []time.Duration{80 * time.Millisecond, 300 * time.Millisecond, 900 * time.Millisecond}
 }
 
 func toolPlacement(view string, width int, height int, screen *screenInfo, anchor string) (windowPlacementKind, int, int, *screenInfo) {
@@ -2200,14 +2185,35 @@ func currentScreens() ([]*screenInfo, *screenInfo) {
 	if !mygo.App.IsReady() {
 		return nil, nil
 	}
-	displays := mygo.Screen.Displays()
+	return screenInfosFromDisplays(mygo.Screen.Displays())
+}
+
+func screenInfosFromDisplays(displays []mygo.Display) ([]*screenInfo, *screenInfo) {
 	if len(displays) == 0 {
 		return nil, nil
 	}
+	// In MyGo's mixed-DPI virtual DIP space on Windows, each display's top-left origin
+	// is scaled by the minimum ScaleFactor across all connected monitors, while each
+	// monitor's own width, height, and work-area offset from its Bounds origin are
+	// scaled by that monitor's own ScaleFactor.
+	minScale := 0.0
+	for _, d := range displays {
+		sf := d.ScaleFactor
+		if sf <= 0 {
+			sf = 1
+		}
+		if minScale == 0 || sf < minScale {
+			minScale = sf
+		}
+	}
+	if minScale <= 0 {
+		minScale = 1
+	}
+
 	screens := make([]*screenInfo, 0, len(displays))
 	var primary *screenInfo
 	for _, d := range displays {
-		info := screenInfoFromDisplay(d)
+		info := screenInfoFromDisplayWithOriginScale(d, minScale)
 		screens = append(screens, info)
 		if info.IsPrimary && primary == nil {
 			primary = info
@@ -2224,13 +2230,32 @@ func screenInfoFromDisplay(d mygo.Display) *screenInfo {
 	if scale <= 0 {
 		scale = 1
 	}
-	scaleRect := func(r mygo.Rectangle) mygo.Rectangle {
-		return mygo.Rectangle{
-			X:      int(math.Round(float64(r.X) * scale)),
-			Y:      int(math.Round(float64(r.Y) * scale)),
-			Width:  int(math.Round(float64(r.Width) * scale)),
-			Height: int(math.Round(float64(r.Height) * scale)),
-		}
+	return screenInfoFromDisplayWithOriginScale(d, scale)
+}
+
+func screenInfoFromDisplayWithOriginScale(d mygo.Display, originScale float64) *screenInfo {
+	scale := d.ScaleFactor
+	if scale <= 0 {
+		scale = 1
+	}
+	if originScale <= 0 {
+		originScale = scale
+	}
+	physBounds := mygo.Rectangle{
+		X:      int(math.Round(float64(d.Bounds.X) * originScale)),
+		Y:      int(math.Round(float64(d.Bounds.Y) * originScale)),
+		Width:  int(math.Round(float64(d.Bounds.Width) * scale)),
+		Height: int(math.Round(float64(d.Bounds.Height) * scale)),
+	}
+	work := d.WorkArea
+	if work.Width <= 0 || work.Height <= 0 {
+		work = d.Bounds
+	}
+	physWork := mygo.Rectangle{
+		X:      physBounds.X + int(math.Round(float64(work.X-d.Bounds.X)*scale)),
+		Y:      physBounds.Y + int(math.Round(float64(work.Y-d.Bounds.Y)*scale)),
+		Width:  int(math.Round(float64(work.Width) * scale)),
+		Height: int(math.Round(float64(work.Height) * scale)),
 	}
 	return &screenInfo{
 		ID:               strconv.FormatInt(d.ID, 10),
@@ -2238,8 +2263,8 @@ func screenInfoFromDisplay(d mygo.Display) *screenInfo {
 		IsPrimary:        d.Primary,
 		Bounds:           d.Bounds,
 		WorkArea:         d.WorkArea,
-		PhysicalBounds:   scaleRect(d.Bounds),
-		PhysicalWorkArea: scaleRect(d.WorkArea),
+		PhysicalBounds:   physBounds,
+		PhysicalWorkArea: physWork,
 		ScaleFactor:      scale,
 	}
 }

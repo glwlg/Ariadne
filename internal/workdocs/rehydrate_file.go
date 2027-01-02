@@ -202,54 +202,8 @@ func (s *Service) rehydrateXMLContainers(data []byte, containerTag, textTag stri
 	if !mayContainTokenBytes(data) {
 		return data, 0, 0
 	}
-	openPrefix := "<" + containerTag
-	closeTag := "</" + containerTag + ">"
-	n := len(data)
-
-	type rangePair struct{ start, end int }
-	var stack []int
-	var leafContainers []rangePair
-	hadChildContainer := make(map[int]bool)
-
-	for i := 0; i < n; {
-		lt := bytes.IndexByte(data[i:], '<')
-		if lt < 0 {
-			break
-		}
-		pos := i + lt
-		if pos+len(closeTag) <= n && string(data[pos:pos+len(closeTag)]) == closeTag {
-			if len(stack) > 0 {
-				top := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if !hadChildContainer[top] {
-					leafContainers = append(leafContainers, rangePair{top, pos + len(closeTag)})
-				}
-			}
-			i = pos + len(closeTag)
-			continue
-		}
-		if pos+len(openPrefix) < n && string(data[pos:pos+len(openPrefix)]) == openPrefix {
-			next := data[pos+len(openPrefix)]
-			if next == '>' || next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '/' {
-				gt := bytes.IndexByte(data[pos:], '>')
-				if gt < 0 {
-					break
-				}
-				tagEnd := pos + gt
-				if tagEnd > pos && data[tagEnd-1] != '/' {
-					if len(stack) > 0 {
-						hadChildContainer[stack[len(stack)-1]] = true
-					}
-					stack = append(stack, pos)
-				}
-				i = tagEnd + 1
-				continue
-			}
-		}
-		i = pos + 1
-	}
-
-	if len(leafContainers) == 0 {
+	runGroups := collectXMLContainerRunGroups(data, containerTag, textTag)
+	if len(runGroups) == 0 {
 		return data, 0, 0
 	}
 
@@ -257,11 +211,7 @@ func (s *Service) rehydrateXMLContainers(data []byte, containerTag, textTag stri
 	totalRestored := 0
 	totalBlocked := 0
 
-	for _, c := range leafContainers {
-		if !mayContainTokenBytes(data[c.start:c.end]) {
-			continue
-		}
-		runs := scanXMLTextRuns(data, c.start, c.end, textTag)
+	for _, runs := range runGroups {
 		if len(runs) == 0 {
 			continue
 		}

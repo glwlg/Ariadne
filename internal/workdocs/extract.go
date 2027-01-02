@@ -50,13 +50,13 @@ func ClassifyDocKind(name string) (DocKind, string) {
 	}
 	ext := strings.ToLower(filepath.Ext(lower))
 	switch ext {
-	case ".docx", ".doc", ".rtf", ".odt":
+	case ".docx", ".doc", ".rtf", ".odt", ".epub":
 		return KindWord, ext
-	case ".xlsx", ".xls", ".xlsm":
+	case ".xlsx", ".xls", ".xlsm", ".xlsb", ".ods":
 		return KindExcel, ext
 	case ".csv", ".tsv":
 		return KindTable, ext
-	case ".pptx", ".ppt":
+	case ".pptx", ".ppt", ".odp":
 		return KindPPT, ext
 	case ".pdf":
 		return KindPDF, ext
@@ -127,7 +127,15 @@ func ExtractDocumentContent(path string, kind DocKind) ExtractedDoc {
 	case kind == Kind3D:
 		out = extract3DModel(path, info.Size())
 	case ext == ".rtf":
-		out = extractRTF(path)
+		if doc, res, ok := extractWithAnydoc(path); ok && res.OK && strings.TrimSpace(doc.Text) != "" {
+			out = doc
+		} else {
+			out = extractRTF(path)
+		}
+	case ext == ".doc" || ext == ".xls" || ext == ".xlsb" || ext == ".ppt" || ext == ".odt" || ext == ".ods" || ext == ".odp" || ext == ".epub":
+		if doc, res, ok := extractWithAnydoc(path); ok && res.OK {
+			out = doc
+		}
 	case ext == ".eml":
 		out = extractEML(path)
 	case ext == ".ofd":
@@ -147,7 +155,7 @@ func ExtractDocumentContent(path string, kind DocKind) ExtractedDoc {
 	case ext == ".pptx":
 		out = extractPPTX(path)
 	case ext == ".pdf":
-		out = extractPDF(path)
+		out = extractPDFHybrid(path)
 	case kind == KindImage:
 		return ExtractedDoc{}
 	}

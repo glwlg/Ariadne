@@ -3,6 +3,8 @@ package toolwindows
 import (
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,16 +106,91 @@ func TestAirPlayUsesIndependentOrdinaryToolWindow(t *testing.T) {
 	}
 }
 
-func TestOrdinaryWindowPolicyRetriesLateTaskbarRegistration(t *testing.T) {
-	delays := ordinaryWindowPolicyRetryDelays()
-	if len(delays) < 3 {
-		t.Fatalf("expected multiple taskbar policy retries for late HWND shell registration, got %d", len(delays))
+func TestScreenInfosFromDisplaysHandlesMixedDPIBounds(t *testing.T) {
+	// Primary: 1920x1080 @ 100% (scale=1.0), physical (0,0,1920,1080).
+	// Secondary to right: 3840x2160 @ 200% (scale=2.0), physical (1920,0,3840,2160),
+	// with 80px bottom taskbar -> physical work (1920,0,3840,2080).
+	// In MyGo's dipSpace (minScale = 1.0):
+	// secondary Bounds = (1920, 0, 1920, 1080), WorkArea = (1920, 0, 1920, 1040).
+	displays := []mygo.Display{
+		{
+			ID:          1,
+			Label:       "Primary",
+			Primary:     true,
+			Bounds:      mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
+			WorkArea:    mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1040},
+			ScaleFactor: 1.0,
+		},
+		{
+			ID:          2,
+			Label:       "HiDPI",
+			Primary:     false,
+			Bounds:      mygo.Rectangle{X: 1920, Y: 0, Width: 1920, Height: 1080},
+			WorkArea:    mygo.Rectangle{X: 1920, Y: 0, Width: 1920, Height: 1040},
+			ScaleFactor: 2.0,
+		},
 	}
-	if delays[0] > 100*time.Millisecond {
-		t.Fatalf("first retry should happen quickly after mount/show, got %s", delays[0])
+
+	screens, primary := screenInfosFromDisplays(displays)
+	if len(screens) != 2 || primary == nil || primary.ID != "1" {
+		t.Fatalf("unexpected screens result: len=%d primary=%#v", len(screens), primary)
 	}
-	if delays[len(delays)-1] < 800*time.Millisecond {
-		t.Fatalf("last retry should cover delayed WebView/taskbar registration, got %s", delays[len(delays)-1])
+	sec := screens[1]
+	wantPhysBounds := mygo.Rectangle{X: 1920, Y: 0, Width: 3840, Height: 2160}
+	wantPhysWork := mygo.Rectangle{X: 1920, Y: 0, Width: 3840, Height: 2080}
+	if sec.PhysicalBounds != wantPhysBounds {
+		t.Fatalf("mixed-DPI PhysicalBounds mismatch: got %+v, want %+v", sec.PhysicalBounds, wantPhysBounds)
+	}
+	if sec.PhysicalWorkArea != wantPhysWork {
+		t.Fatalf("mixed-DPI PhysicalWorkArea mismatch: got %+v, want %+v", sec.PhysicalWorkArea, wantPhysWork)
+	}
+
+	// Verify cursor in physical pixels (2400, 300) resolves to secondary monitor, NOT primary!
+	selected := selectNetworkMiniScreen(
+		networkMiniConfig{ScreenMode: "cursor"},
+		screens,
+		primary,
+		mygo.Point{X: 2400, Y: 300},
+		true,
+	)
+	if selected == nil || selected.ID != "2" {
+		t.Fatalf("expected cursor at physical (2400,300) to select HiDPI display, got %#v", selected)
+	}
+}
+
+func TestConcurrentOpenSerializesPerView(t *testing.T) {
+	service := NewServiceWithOptions("", nil)
+	service.mu.Lock()
+	service.attached = true
+	service.mu.Unlock()
+
+	var inFlight atomic.Int32
+	var maxConcurrent atomic.Int32
+	service.SetToolWindowContentFactory(func(view string) (mygo.Content, func(*mygo.Window), func(), func(), bool) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxConcurrent.Load()
+			if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+		inFlight.Add(-1)
+		return nil, nil, nil, nil, false
+	})
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = service.open("settings")
+		}()
+	}
+	wg.Wait()
+
+	if got := maxConcurrent.Load(); got != 1 {
+		t.Fatalf("expected concurrent open(settings) calls to serialize (maxConcurrent=1), got %d", got)
 	}
 }
 

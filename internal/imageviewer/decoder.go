@@ -11,6 +11,7 @@ import (
 	"image/gif"
 	_ "image/jpeg"
 	"image/png"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -19,6 +20,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/webp"
 )
 
 var (
@@ -52,8 +55,8 @@ func IsSupportedImage(path string) bool {
 	return ok
 }
 
-// DecodedImage holds the decoded GPU bitmaps, optional lazy RGBA pixels, animated GIF frames,
-// or native vector SVG along with file metadata.
+// DecodedImage holds the decoded GPU bitmaps, optional lazy RGBA pixels, animated GIF/APNG
+// streaming decoder/frames, or native vector SVG along with file metadata.
 type DecodedImage struct {
 	mu sync.Mutex
 
@@ -72,21 +75,104 @@ type DecodedImage struct {
 	PixelatedBitmap *ui.Bitmap
 	SVG             *ui.SVG
 
+	// Streaming animation state (ui.NewGIFDecoder / ui.NewAPNGDecoder) so long
+	// animations play with bounded memory instead of materializing 200+ full RGBA frames.
+	animDecoder   ui.VideoDecoder
+	animFrameDur  time.Duration
+	animFramesEst int
+	isAnimated    bool
+
+	// rawData is kept ONLY for in-memory decoded images without a disk Path.
 	rawData []byte
 }
 
 // IsAnimated reports whether this image contains multiple animation frames.
 func (d *DecodedImage) IsAnimated() bool {
-	return d != nil && len(d.Frames) > 1
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.isAnimated || d.animDecoder != nil || len(d.Frames) > 1
 }
 
-// FrameCount returns the number of frames (1 for static images, N for animated GIFs).
+// IsStreamingAnimated reports whether this animated image uses a streaming decoder
+// (StepAnimationFrame) rather than pre-materialized per-frame slices.
+func (d *DecodedImage) IsStreamingAnimated() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.animDecoder != nil
+}
+
+// CurrentFrameDelay returns the display duration of the currently active streaming frame.
+func (d *DecodedImage) CurrentFrameDelay() time.Duration {
+	if d == nil {
+		return 100 * time.Millisecond
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.animFrameDur >= 20*time.Millisecond {
+		return d.animFrameDur
+	}
+	if len(d.Delays) > 0 && d.Delays[0] >= 20*time.Millisecond {
+		return d.Delays[0]
+	}
+	return 100 * time.Millisecond
+}
+
+// StepAnimationFrame advances a streaming GIF/APNG animation by one frame, updating
+// Bitmap (and PixelatedBitmap if allocated) in place with bounded memory.
+// Returns the next frame's display duration and whether a frame was advanced.
+func (d *DecodedImage) StepAnimationFrame() (time.Duration, bool) {
+	if d == nil {
+		return 0, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.animDecoder == nil {
+		return 0, false
+	}
+	frame, err := d.animDecoder.Next()
+	if errors.Is(err, io.EOF) {
+		if rwErr := d.animDecoder.Rewind(); rwErr != nil {
+			return 0, false
+		}
+		frame, err = d.animDecoder.Next()
+	}
+	if err != nil || frame.Image == nil {
+		return 0, false
+	}
+	if d.Bitmap == nil {
+		d.Bitmap = ui.NewBitmap(frame.Image)
+	} else {
+		d.Bitmap.Update(frame.Image)
+	}
+	if d.PixelatedBitmap != nil {
+		d.PixelatedBitmap.Update(frame.Image)
+	}
+	dur := frame.Duration
+	if dur < 20*time.Millisecond {
+		dur = 100 * time.Millisecond
+	}
+	d.animFrameDur = dur
+	return dur, true
+}
+
+// FrameCount returns the number of frames (1 for static images, N for animated images).
 func (d *DecodedImage) FrameCount() int {
 	if d == nil {
 		return 0
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if len(d.Frames) > 0 {
 		return len(d.Frames)
+	}
+	if d.animFramesEst > 0 {
+		return d.animFramesEst
 	}
 	if d.Bitmap != nil || d.SVG != nil {
 		return 1
@@ -124,8 +210,12 @@ func (d *DecodedImage) BitmapForFrame(frameIdx int, pixelated bool) *ui.Bitmap {
 
 	if pixelated {
 		if d.PixelatedBitmap == nil {
-			if len(d.rawData) > 0 {
-				if bmp, err := ui.DecodeBitmap(d.rawData); err == nil && bmp != nil {
+			data := d.rawData
+			if len(data) == 0 && d.Path != "" && d.animDecoder == nil {
+				data, _ = os.ReadFile(d.Path)
+			}
+			if len(data) > 0 && d.animDecoder == nil {
+				if bmp, err := ui.DecodeBitmap(data); err == nil && bmp != nil {
 					d.PixelatedBitmap = bmp.Pixelated()
 				}
 			}
@@ -219,8 +309,25 @@ func (d *DecodedImage) ReleasePixels() {
 	framePix := d.FramePixelated
 	d.mu.Unlock()
 
+	if d.Bitmap != nil {
+		// Streaming animated bitmaps are mutated in place via Update(), so don't release.
+		if d.animDecoder != nil {
+			return
+		}
+	}
 	if bmp != nil {
-		bmp.ReleasePixels()
+		if d.Path != "" {
+			path := d.Path
+			bmp.ReleasePixelsWith(func() (image.Image, error) {
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					return nil, err
+				}
+				return decodeBytesToRGBA(raw, path)
+			})
+		} else {
+			bmp.ReleasePixels()
+		}
 	}
 	if pix != nil {
 		pix.ReleasePixels()
@@ -250,6 +357,7 @@ func (d *DecodedImage) Dispose() {
 	d.FrameBitmaps = nil
 	d.FramePixelated = nil
 	d.SVG = nil
+	d.animDecoder = nil
 	d.rawData = nil
 	d.mu.Unlock()
 }
@@ -291,8 +399,13 @@ func DecodeFile(path string) (*DecodedImage, error) {
 	if err != nil {
 		return nil, err
 	}
+	img.mu.Lock()
 	img.Path = cleaned
 	img.FileSize = int64(len(data))
+	// Disk-backed images never need to retain raw compressed bytes in RAM;
+	// EnsureRawRGBA and pixelated fallback re-read from disk lazily.
+	img.rawData = nil
+	img.mu.Unlock()
 	return img, nil
 }
 
@@ -329,9 +442,16 @@ func DecodeBytes(data []byte, pathHint string) (*DecodedImage, error) {
 		}, nil
 	}
 
-	// 2. GIF (including animated GIF frames & per-frame delays with proper disposal)
+	// 2. GIF (streaming ui.NewGIFDecoder for large/long animations, compact path for small GIFs)
 	if isGIFBytes(data) {
 		if decoded, err := decodeGIF(data, pathHint); err == nil {
+			return decoded, nil
+		}
+	}
+
+	// 2b. Animated PNG (APNG: PNG containing an acTL animation control chunk)
+	if isAPNGBytes(data) {
+		if decoded, err := decodeAPNG(data, pathHint); err == nil {
 			return decoded, nil
 		}
 	}
@@ -351,7 +471,7 @@ func DecodeBytes(data []byte, pathHint string) (*DecodedImage, error) {
 		}
 	}
 
-	// 5. Fast mygo/ui DecodeBitmap (PNG, JPEG with native EXIF auto-orientation, WebP, BMP, single-frame GIF)
+	// 5. Fast mygo/ui DecodeBitmap (PNG, JPEG with native EXIF auto-orientation, single-frame GIF up to 64MP)
 	// Avoids eager RawRGBA and PixelatedBitmap copies and enables Bitmap.ReleasePixels() after GPU upload.
 	if bmp, err := ui.DecodeBitmap(data); err == nil && bmp != nil {
 		w, h := bmp.Size()
@@ -365,6 +485,33 @@ func DecodeBytes(data []byte, pathHint string) (*DecodedImage, error) {
 			Bitmap:   bmp,
 			rawData:  data,
 		}, nil
+	}
+
+	// 5b. Scaled fallback for >64MP PNG/JPEG images that exceed ui.DecodeBitmap's 64MP guard.
+	if bmp, err := ui.DecodeBitmapScaled(data, 8192); err == nil && bmp != nil {
+		w, h := bmp.Size()
+		normFmt := detectFormatFromHeader(data, ext)
+		return &DecodedImage{
+			Path:     pathHint,
+			Width:    w,
+			Height:   h,
+			FileSize: int64(len(data)),
+			Format:   normFmt,
+			Bitmap:   bmp,
+			rawData:  data,
+		}, nil
+	}
+
+	// 5c. Go standard/x/image fallback (explicitly covers WebP & BMP dropped from mygo 1.0 DecodeBitmap).
+	if img, format, err := image.Decode(bytes.NewReader(data)); err == nil && img != nil {
+		rgba := ToRGBA(img)
+		normFmt := normalizeFormat(format, ext)
+		if normFmt == "JPEG" {
+			if orient := parseJPEGExifOrientation(data); orient > 1 {
+				rgba = applyOrientation(rgba, orient)
+			}
+		}
+		return buildStaticDecoded(rgba, normFmt, pathHint, data), nil
 	}
 
 	// 6. Windows Imaging Component (WIC) native fallback (AVIF, HEIC, WebP, TIFF, RAW, etc.)
@@ -510,10 +657,96 @@ func isGIFBytes(data []byte) bool {
 	return len(data) >= 6 && (bytes.HasPrefix(data, []byte("GIF87a")) || bytes.HasPrefix(data, []byte("GIF89a")))
 }
 
-func decodeGIF(data []byte, pathHint string) (*DecodedImage, error) {
-	g, err := gif.DecodeAll(bytes.NewReader(data))
+// isAPNGBytes reports whether PNG data contains an acTL chunk before the first IDAT chunk.
+func isAPNGBytes(data []byte) bool {
+	if len(data) < 33 || !bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return false
+	}
+	pos := 8
+	for pos+12 <= len(data) {
+		chunkLen := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+		chunkType := string(data[pos+4 : pos+8])
+		if chunkType == "acTL" {
+			return true
+		}
+		if chunkType == "IDAT" || chunkType == "IEND" {
+			return false
+		}
+		if chunkLen < 0 || pos+12+chunkLen > len(data) {
+			return false
+		}
+		pos += 12 + chunkLen
+	}
+	return false
+}
+
+func decodeAPNG(data []byte, pathHint string) (*DecodedImage, error) {
+	dec, err := ui.NewAPNGDecoder(data)
 	if err != nil {
 		return nil, err
+	}
+	first, err := dec.Next()
+	if err != nil || first.Image == nil {
+		return nil, errors.New("imageviewer: empty apng")
+	}
+	// Probe if there is a second frame to distinguish animated vs single-frame PNG.
+	_, err2 := dec.Next()
+	if errors.Is(err2, io.EOF) {
+		return nil, errors.New("imageviewer: static png")
+	}
+	if err := dec.Rewind(); err != nil {
+		return nil, err
+	}
+	first, err = dec.Next()
+	if err != nil || first.Image == nil {
+		return nil, err
+	}
+	b := first.Image.Bounds()
+	dur := first.Duration
+	if dur < 20*time.Millisecond {
+		dur = 100 * time.Millisecond
+	}
+	return &DecodedImage{
+		Path:          pathHint,
+		Width:         b.Dx(),
+		Height:        b.Dy(),
+		FileSize:      int64(len(data)),
+		Format:        "APNG",
+		Bitmap:        ui.NewBitmap(first.Image),
+		animDecoder:   dec,
+		animFrameDur:  dur,
+		animFramesEst: 2,
+		isAnimated:    true,
+		rawData:       data,
+	}, nil
+}
+
+// maxMaterializedGIFBytes caps total RGBA memory for eager frame materialization (8 MB).
+// Larger or longer GIFs (e.g., 200+ frames) automatically use mygo's streaming ui.NewGIFDecoder
+// so memory stays bounded to a single reusable GPU texture instead of OOMing.
+const (
+	maxMaterializedGIFFrames = 16
+	maxMaterializedGIFBytes  = 8 << 20
+)
+
+func decodeGIF(data []byte, pathHint string) (*DecodedImage, error) {
+	// Peek GIF config first to avoid eagerly decoding 200+ frames into RGBA buffers.
+	cfg, err := gif.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, errors.New("imageviewer: invalid gif header")
+	}
+	// Try streaming ui.NewGIFDecoder when file size or pixel dimensions indicate a multi-frame
+	// animation that would exceed our bounded eager-frame budget.
+	frameBytes := int64(cfg.Width) * int64(cfg.Height) * 4
+	if frameBytes > maxMaterializedGIFBytes/4 || len(data) > 512*1024 {
+		if streamed, sErr := decodeGIFStreaming(data, pathHint); sErr == nil {
+			return streamed, nil
+		}
+	}
+
+	g, err := gif.DecodeAll(bytes.NewReader(data))
+	if err != nil {
+		return decodeGIFStreaming(data, pathHint)
 	}
 	if len(g.Image) == 0 {
 		return nil, errors.New("imageviewer: empty gif")
@@ -542,6 +775,14 @@ func decodeGIF(data []byte, pathHint string) (*DecodedImage, error) {
 	}
 	if w <= 0 || h <= 0 {
 		return nil, errors.New("imageviewer: invalid gif dimensions")
+	}
+
+	// Stream any GIF with >16 frames or >8MB total RGBA footprint via ui.NewGIFDecoder.
+	if len(g.Image) > maxMaterializedGIFFrames || int64(w)*int64(h)*4*int64(len(g.Image)) > maxMaterializedGIFBytes {
+		if streamed, sErr := decodeGIFStreaming(data, pathHint); sErr == nil {
+			streamed.animFramesEst = len(g.Image)
+			return streamed, nil
+		}
 	}
 
 	canvas := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -597,6 +838,8 @@ func decodeGIF(data []byte, pathHint string) (*DecodedImage, error) {
 		rawData:  data,
 	}
 	if len(frames) > 1 {
+		res.isAnimated = true
+		res.animFramesEst = len(frames)
 		res.FrameBitmaps = make([]*ui.Bitmap, len(frames))
 		res.FrameBitmaps[0] = res.Bitmap
 		for i := 1; i < len(frames); i++ {
@@ -604,6 +847,56 @@ func decodeGIF(data []byte, pathHint string) (*DecodedImage, error) {
 		}
 	}
 	return res, nil
+}
+
+func decodeGIFStreaming(data []byte, pathHint string) (*DecodedImage, error) {
+	dec, err := ui.NewGIFDecoder(data)
+	if err != nil {
+		return nil, err
+	}
+	first, err := dec.Next()
+	if err != nil || first.Image == nil {
+		return nil, errors.New("imageviewer: empty gif stream")
+	}
+	b := first.Image.Bounds()
+	w, h := b.Dx(), b.Dy()
+	// Check if there is at least a second frame.
+	_, err2 := dec.Next()
+	if errors.Is(err2, io.EOF) {
+		return &DecodedImage{
+			Path:     pathHint,
+			Width:    w,
+			Height:   h,
+			FileSize: int64(len(data)),
+			Format:   "GIF",
+			Bitmap:   ui.NewBitmap(first.Image),
+			rawData:  data,
+		}, nil
+	}
+	if err := dec.Rewind(); err != nil {
+		return nil, err
+	}
+	first, err = dec.Next()
+	if err != nil || first.Image == nil {
+		return nil, err
+	}
+	dur := first.Duration
+	if dur < 20*time.Millisecond {
+		dur = 100 * time.Millisecond
+	}
+	return &DecodedImage{
+		Path:          pathHint,
+		Width:         w,
+		Height:        h,
+		FileSize:      int64(len(data)),
+		Format:        "GIF",
+		Bitmap:        ui.NewBitmap(first.Image),
+		animDecoder:   dec,
+		animFrameDur:  dur,
+		animFramesEst: 2,
+		isAnimated:    true,
+		rawData:       data,
+	}, nil
 }
 
 func cloneRGBA(src *image.RGBA) *image.RGBA {

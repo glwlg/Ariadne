@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 type fakeUpdater struct {
@@ -297,5 +298,59 @@ func TestInstallStopsWhenPreUpdateCheckpointFails(t *testing.T) {
 
 	if result.OK || client.downloads != 0 {
 		t.Fatalf("checkpoint failure must stop before download, got result=%#v downloads=%d", result, client.downloads)
+	}
+}
+
+func TestDownloadAndLaunchInstallerRejectsConcurrentOperationWithoutTOCTOU(t *testing.T) {
+	client := &fakeUpdater{
+		current: "1.0.0",
+		state:   StateIdle,
+		release: &Release{
+			Version:      "1.1.0",
+			Verification: &Verification{DigestAlgo: "sha256", Digest: make([]byte, 32)},
+			Artifact:     Artifact{Filename: "FancunSetup-1.1.0-windows-x64.exe", Filetype: "exe"},
+		},
+	}
+	service := NewService("1.0.0", client, func(string) error { return nil })
+	if res := service.CheckForUpdates(); !res.OK {
+		t.Fatalf("check failed: %#v", res)
+	}
+	service.operationMu.Lock()
+	defer service.operationMu.Unlock()
+
+	res := service.DownloadAndLaunchInstaller()
+	if res.OK || res.Message != "已有更新操作正在进行" {
+		t.Fatalf("expected busy rejection under operationMu, got %#v", res)
+	}
+}
+
+func TestCleanupStaleUpdateDirsRemovesOnlyExpiredStagingDirs(t *testing.T) {
+	root := t.TempDir()
+	staleDir := filepath.Join(root, "fancun-update-old")
+	freshDir := filepath.Join(root, "fancun-update-fresh")
+	otherDir := filepath.Join(root, "unrelated-dir")
+	for _, dir := range []string{staleDir, freshDir, otherDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(staleDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(otherDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	cleanupStaleUpdateDirs(root, 24*time.Hour, "")
+
+	if _, err := os.Stat(staleDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stale fancun-update dir to be removed, err=%v", err)
+	}
+	if _, err := os.Stat(freshDir); err != nil {
+		t.Fatalf("expected fresh fancun-update dir to remain, err=%v", err)
+	}
+	if _, err := os.Stat(otherDir); err != nil {
+		t.Fatalf("expected unrelated dir to remain, err=%v", err)
 	}
 }

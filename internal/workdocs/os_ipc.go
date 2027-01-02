@@ -2,8 +2,10 @@ package workdocs
 
 import (
 	"bufio"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,9 +14,18 @@ import (
 	"time"
 )
 
-const redactCopyIPCFile = "redact_copy_ipc.port"
+const (
+	redactCopyIPCFile    = "redact_copy_ipc.port"
+	maxRedactIPCLineSize = 1 << 20 // 1 MiB cap against memory exhaustion
+)
+
+type redactCopyIPCInfo struct {
+	Addr  string `json:"addr"`
+	Token string `json:"token"`
+}
 
 type redactCopyIPCRequest struct {
+	Token string   `json:"token"`
 	Paths []string `json:"paths"`
 }
 
@@ -29,12 +40,25 @@ type redactCopyIPCResponse struct {
 // arriving within a 180ms window into a single CF_HDROP clipboard batch so all selected
 // files paste together cleanly into browser AI chat inputs.
 func (s *Service) StartRedactCopyIPCServer(onReceipt func(ok bool, summary string)) func() {
+	return s.StartRedactCopyIPCServerWithProgress(nil, nil, onReceipt)
+}
+
+// StartRedactCopyIPCServerWithProgress starts the Explorer right-click IPC listener with
+// optional start & real-time progress callbacks for live status overlays.
+func (s *Service) StartRedactCopyIPCServerWithProgress(
+	onStart func(paths []string),
+	onProgress RedactProgressFunc,
+	onReceipt func(ok bool, summary string),
+) func() {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return func() {}
 	}
+	ipcToken := randomHex(24)
 	portFile := filepath.Join(s.storageDir, redactCopyIPCFile)
-	_ = os.WriteFile(portFile, []byte(ln.Addr().String()), 0o600)
+	if infoRaw, mErr := json.Marshal(redactCopyIPCInfo{Addr: ln.Addr().String(), Token: ipcToken}); mErr == nil {
+		_ = os.WriteFile(portFile, infoRaw, 0o600)
+	}
 
 	var (
 		mu      sync.Mutex
@@ -52,7 +76,10 @@ func (s *Service) StartRedactCopyIPCServer(onReceipt func(ok bool, summary strin
 		if len(batch) == 0 {
 			return
 		}
-		res, err := s.CopyRedactedFilesToClipboard(batch, "right_click")
+		if onStart != nil {
+			onStart(batch)
+		}
+		res, err := s.CopyRedactedFilesToClipboardWithProgress(batch, "right_click", onProgress)
 		if err != nil {
 			if onReceipt != nil {
 				onReceipt(false, "脱敏拦截: "+err.Error())
@@ -73,12 +100,17 @@ func (s *Service) StartRedactCopyIPCServer(onReceipt func(ok bool, summary strin
 			go func(c net.Conn) {
 				defer c.Close()
 				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
-				line, err := bufio.NewReader(c).ReadBytes('\n')
+				line, err := bufio.NewReader(io.LimitReader(c, maxRedactIPCLineSize)).ReadBytes('\n')
 				if err != nil && len(line) == 0 {
 					return
 				}
 				var req redactCopyIPCRequest
 				if err := json.Unmarshal(bytesTrimSpace(line), &req); err != nil {
+					return
+				}
+				if len(req.Token) != len(ipcToken) || subtle.ConstantTimeCompare([]byte(req.Token), []byte(ipcToken)) != 1 {
+					resp, _ := json.Marshal(redactCopyIPCResponse{OK: false, Error: "unauthorized"})
+					_, _ = c.Write(append(resp, '\n'))
 					return
 				}
 				mu.Lock()
@@ -117,34 +149,46 @@ func bytesTrimSpace(b []byte) []byte {
 	return []byte(strings.TrimSpace(string(b)))
 }
 
+func readRedactCopyIPCInfo(storageDir string) (redactCopyIPCInfo, bool) {
+	raw, err := os.ReadFile(filepath.Join(storageDir, redactCopyIPCFile))
+	if err != nil {
+		return redactCopyIPCInfo{}, false
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return redactCopyIPCInfo{}, false
+	}
+	var info redactCopyIPCInfo
+	if err := json.Unmarshal([]byte(trimmed), &info); err == nil && strings.TrimSpace(info.Addr) != "" {
+		return info, true
+	}
+	return redactCopyIPCInfo{Addr: trimmed}, true
+}
+
 // TrySendRedactCopyIPC forwards `--redact-copy` file paths to an already-running instance
 // so Explorer multi-select right-clicks batch cleanly without spawning redundant instances.
 func TrySendRedactCopyIPC(storageDir string, paths []string) bool {
 	if len(paths) == 0 {
 		return false
 	}
-	rawAddr, err := os.ReadFile(filepath.Join(storageDir, redactCopyIPCFile))
-	if err != nil {
+	info, ok := readRedactCopyIPCInfo(storageDir)
+	if !ok || strings.TrimSpace(info.Addr) == "" {
 		return false
 	}
-	addr := strings.TrimSpace(string(rawAddr))
-	if addr == "" {
-		return false
-	}
-	conn, err := net.DialTimeout("tcp", addr, 400*time.Millisecond)
+	conn, err := net.DialTimeout("tcp", strings.TrimSpace(info.Addr), 400*time.Millisecond)
 	if err != nil {
 		return false
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	payload, err := json.Marshal(redactCopyIPCRequest{Paths: paths})
+	payload, err := json.Marshal(redactCopyIPCRequest{Token: info.Token, Paths: paths})
 	if err != nil {
 		return false
 	}
 	if _, err := conn.Write(append(payload, '\n')); err != nil {
 		return false
 	}
-	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	line, err := bufio.NewReader(io.LimitReader(conn, maxRedactIPCLineSize)).ReadBytes('\n')
 	if err != nil && len(line) == 0 {
 		return false
 	}
@@ -161,7 +205,7 @@ func RunCLIFileRedactCopy(storageDir string, ocrProvider OCRProvider, imgRedacto
 	if TrySendRedactCopyIPC(storageDir, paths) {
 		return "已交由运行中的方寸安全工作台批量脱敏并写入剪贴板", nil
 	}
-	svc := NewServiceWithDir(storageDir, ocrProvider)
+	svc := NewServiceHeadless(storageDir, ocrProvider)
 	defer svc.Close()
 	if imgRedactor != nil {
 		svc.SetImageRedactor(imgRedactor)

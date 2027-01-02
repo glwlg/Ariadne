@@ -5,13 +5,14 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 // SingleLineText collapses newlines, tabs, and repeated whitespace into a single
-// space so SingleLine() labels never bleed vertically across adjacent rows.
-func SingleLineText(s string) string {
-	fields := strings.Fields(s)
+// space so single-line labels never bleed vertically across adjacent rows.
+func SingleLineText(str string) string {
+	fields := strings.Fields(str)
 	if len(fields) == 0 {
 		return ""
 	}
@@ -19,61 +20,86 @@ func SingleLineText(s string) string {
 }
 
 // DividerH draws a crisp 1px horizontal divider using the active theme token.
-func DividerH(c *ui.Context) ui.Element {
-	tk := Tokens(c)
-	return ui.Box(c).Height(1).AlignSelf(ui.Stretch).Background(tk.BorderSecondary).Shrink(0)
+func DividerH() ui.Element {
+	return ui.Box().Style(
+		s.Height(1),
+		s.AlignSelf(s.Stretch),
+		s.Background(s.Palette.Border),
+		s.Opacity(0.65),
+		s.NoShrink(true),
+	)
 }
 
 // DividerV draws a crisp 1px vertical divider using the active theme token.
-func DividerV(c *ui.Context) ui.Element {
-	tk := Tokens(c)
-	return ui.Box(c).Width(1).AlignSelf(ui.Stretch).Background(tk.BorderSecondary).Shrink(0)
+func DividerV() ui.Element {
+	return ui.Box().Style(
+		s.Width(1),
+		s.AlignSelf(s.Stretch),
+		s.Background(s.Palette.Border),
+		s.Opacity(0.65),
+		s.NoShrink(true),
+	)
 }
 
-// PageHeader renders a modern crisp tool header bar with title, subtitle, and optional right actions.
-func PageHeader(c *ui.Context, title, subtitle string, right func()) ui.Element {
-	tk := Tokens(c)
-	return ui.Row(c).
-		Padding(12, 18).
-		Gap(12).
-		AlignItems(ui.Center).
-		Background(tk.BgContainer).
-		Shrink(0).
-		Children(func() {
-			ui.Column(c).Gap(2).Grow(1).MinWidth(0).Children(func() {
-				ui.Text(c, SingleLineText(title)).FontSize(16).FontWeight(700).TextColor(tk.Text).SingleLine()
-				if sub := SingleLineText(subtitle); sub != "" {
-					ui.Text(c, sub).FontSize(12).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
-				}
-			})
-			if right != nil {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(right)
+// PageHeader renders a crisp tool header bar with title, subtitle, and optional right actions.
+func PageHeader(title, subtitle string, right func()) ui.Element {
+	return ui.Row().Style(
+		s.Padding(12, 18),
+		s.Gap(12),
+		s.Align(s.Center),
+		s.Background(s.Palette.Surface),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+			ui.Text(SingleLineText(title)).Style(
+				s.FontSize(16),
+				s.FontWeight(s.Bold),
+				s.TextColor(s.Palette.Text),
+				s.NoWrap(true),
+			)
+			if sub := SingleLineText(subtitle); sub != "" {
+				ui.Text(sub).Style(
+					s.FontSize(12),
+					s.TextColor(s.Palette.TextMuted),
+					s.NoWrap(true),
+					s.Ellipsis("…"),
+				)
 			}
 		})
+		if right != nil {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(right)
+		}
+	})
 }
 
 // SectionCard renders a clean elevated modern surface card with optional title/subtitle.
-func SectionCard(c *ui.Context, title, subtitle string, content func()) ui.Element {
-	tk := Tokens(c)
-	card := ui.Column(c).
-		Padding(16).
-		Gap(12).
-		Radius(10).
-		Background(tk.BgContainer).
-		Border(1, tk.BorderSecondary).
-		AlignSelf(ui.Stretch).
-		Shrink(0)
-	if !tk.Dark {
-		card.Shadow(0, 1, 4, 0, ui.RGBA(15, 23, 42, 0.04))
-	}
-	return card.Children(func() {
+func SectionCard(title, subtitle string, content func()) ui.Element {
+	return ui.Column().Style(
+		s.Padding(16),
+		s.Gap(12),
+		s.Radius(10),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.AlignSelf(s.Stretch),
+		s.NoShrink(true),
+		s.Shadow(s.BoxShadow{Y: 1, Blur: 4, Color: s.LightDark(s.RGBA(15, 23, 42, 0.04), s.RGBA(0, 0, 0, 0.18))}),
+	).Children(func() {
 		if title != "" || subtitle != "" {
-			ui.Column(c).Gap(3).Children(func() {
+			ui.Column().Style(s.Gap(3)).Children(func() {
 				if title != "" {
-					ui.Text(c, SingleLineText(title)).FontSize(14).FontWeight(600).TextColor(tk.Text).SingleLine()
+					ui.Text(SingleLineText(title)).Style(
+						s.FontSize(14),
+						s.FontWeight(s.Semibold),
+						s.TextColor(s.Palette.Text),
+						s.NoWrap(true),
+					)
 				}
 				if subtitle != "" {
-					ui.Text(c, SingleLineText(subtitle)).FontSize(12).TextColor(tk.TextSecondary)
+					ui.Text(SingleLineText(subtitle)).Style(
+						s.FontSize(12),
+						s.TextColor(s.Palette.TextMuted),
+					)
 				}
 			})
 		}
@@ -83,47 +109,68 @@ func SectionCard(c *ui.Context, title, subtitle string, content func()) ui.Eleme
 	})
 }
 
-// StatCard renders an equal-width summary KPI card with tabular numbers and subtle elevation.
-func StatCard(c *ui.Context, label, value string) ui.Element {
-	tk := Tokens(c)
-	card := ui.Column(c).
-		Padding(10, 14).
-		Gap(4).
-		Radius(10).
-		Background(tk.BgContainer).
-		Border(1, tk.BorderSecondary).
-		Grow(1).
-		Basis(0).
-		MinWidth(0)
-	if !tk.Dark {
-		card.Shadow(0, 1, 3, 0, ui.RGBA(15, 23, 42, 0.035))
-	}
-	if card.Hovered() {
-		card.Border(1, tk.Border)
-	}
-	return card.Children(func() {
-		ui.Text(c, SingleLineText(label)).FontSize(12).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
-		ui.Text(c, SingleLineText(value)).Font(MonoFont).FontFeatures("tnum").FontSize(15).FontWeight(700).TextColor(tk.Text).SingleLine().Ellipsis("…")
+// StatCard renders an equal-width summary KPI card with tabular numbers and reactive hover.
+func StatCard[V ui.StringValue](label string, value V) ui.Element {
+	return ui.Column().Style(
+		s.Padding(10, 14),
+		s.Gap(4),
+		s.Radius(10),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Grow(1),
+		s.Basis(0),
+		s.MinWidth(0),
+		s.Shadow(s.BoxShadow{Y: 1, Blur: 3, Color: s.LightDark(s.RGBA(15, 23, 42, 0.035), s.RGBA(0, 0, 0, 0.15))}),
+		s.Hover(s.BorderColor(s.Palette.Accent)),
+	).Children(func() {
+		ui.Text(SingleLineText(label)).Style(
+			s.FontSize(12),
+			s.TextColor(s.Palette.TextMuted),
+			s.NoWrap(true),
+			s.Ellipsis("…"),
+		)
+		ui.Text(value).Style(
+			s.Font(MonoFont),
+			s.FontFeatures("tnum"),
+			s.FontSize(15),
+			s.FontWeight(s.Bold),
+			s.TextColor(s.Palette.Text),
+			s.NoWrap(true),
+			s.Ellipsis("…"),
+		)
 	})
 }
 
 // MetaRow renders a compact key/value metadata row inside a detail pane.
-func MetaRow(c *ui.Context, label, value string) ui.Element {
-	tk := Tokens(c)
-	row := ui.Row(c).
-		Padding(7, 11).
-		Gap(8).
-		AlignItems(ui.Center).
-		Radius(6).
-		Background(tk.FillQuaternary).
-		AlignSelf(ui.Stretch).
-		Shrink(0)
-	if row.Hovered() {
-		row.Background(tk.FillTertiary)
-	}
-	return row.Children(func() {
-		ui.Text(c, SingleLineText(label)).FontSize(12).TextColor(tk.TextSecondary).Width(84).Shrink(0).SingleLine().Ellipsis("…")
-		ui.Text(c, SingleLineText(value)).FontSize(12).FontWeight(500).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+func MetaRow[V ui.StringValue](label string, value V) ui.Element {
+	return ui.Row().Style(
+		s.Padding(7, 11),
+		s.Gap(8),
+		s.Align(s.Center),
+		s.Radius(6),
+		s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.025), s.RGBA(255, 255, 255, 0.03))),
+		s.Hover(s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.05), s.RGBA(255, 255, 255, 0.06)))),
+		s.AlignSelf(s.Stretch),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Text(SingleLineText(label)).Style(
+			s.FontSize(12),
+			s.TextColor(s.Palette.TextMuted),
+			s.Width(84),
+			s.NoShrink(true),
+			s.NoWrap(true),
+			s.Ellipsis("…"),
+		)
+		ui.Text(value).Style(
+			s.FontSize(12),
+			s.FontWeight(s.Medium),
+			s.TextColor(s.Palette.Text),
+			s.Grow(1),
+			s.MinWidth(0),
+			s.NoWrap(true),
+			s.Ellipsis("…"),
+		)
 	})
 }
 

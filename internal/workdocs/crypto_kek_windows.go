@@ -4,9 +4,11 @@ package workdocs
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"unsafe"
 )
@@ -37,6 +39,8 @@ func dpapiProtect(plain []byte) ([]byte, error) {
 		0x1,
 		uintptr(unsafe.Pointer(&out)),
 	)
+	runtime.KeepAlive(plain)
+	runtime.KeepAlive(&in)
 	if r == 0 {
 		return nil, fmt.Errorf("CryptProtectData: %w", err)
 	}
@@ -58,6 +62,8 @@ func dpapiUnprotect(cipherBlob []byte) ([]byte, error) {
 		0x1,
 		uintptr(unsafe.Pointer(&out)),
 	)
+	runtime.KeepAlive(cipherBlob)
+	runtime.KeepAlive(&in)
 	if r == 0 {
 		return nil, fmt.Errorf("CryptUnprotectData: %w", err)
 	}
@@ -69,24 +75,43 @@ func dpapiUnprotect(cipherBlob []byte) ([]byte, error) {
 
 func loadOrCreateVaultKEK(storageDir string) ([]byte, string, error) {
 	kekPath := filepath.Join(storageDir, "vault.kek")
-	if raw, err := os.ReadFile(kekPath); err == nil && len(raw) > 0 {
-		if key, err := dpapiUnprotect(raw); err == nil && len(key) == 32 {
+	raw, readErr := os.ReadFile(kekPath)
+	if readErr == nil {
+		if len(raw) == 0 {
+			return nil, "", fmt.Errorf("本地保险库密钥文件 %s 为空，拒绝覆盖以避免丢失已有加密词库", kekPath)
+		}
+		key, unprotectErr := dpapiUnprotect(raw)
+		if unprotectErr == nil && len(key) == 32 {
 			return key, "windows_dpapi", nil
 		}
 		if len(raw) == 32 {
 			return raw, "local_aes_gcm", nil
 		}
+		if unprotectErr == nil {
+			unprotectErr = errors.New("解密后密钥长度异常")
+		}
+		return nil, "", fmt.Errorf("无法解密已存在的本地保险库密钥 %s（为防止清空已有加密词库已中止重建）：%w", kekPath, unprotectErr)
 	}
+	if !os.IsNotExist(readErr) {
+		return nil, "", fmt.Errorf("读取本地保险库密钥失败 %s: %w", kekPath, readErr)
+	}
+
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, "", err
 	}
-	_ = os.MkdirAll(storageDir, 0o700)
+	if err := os.MkdirAll(storageDir, 0o700); err != nil {
+		return nil, "", err
+	}
 	if protected, err := dpapiProtect(key); err == nil {
-		if writeErr := os.WriteFile(kekPath, protected, 0o600); writeErr == nil {
+		if writeErr := writeFileAtomic(kekPath, protected); writeErr == nil {
 			return key, "windows_dpapi", nil
+		} else {
+			return nil, "", writeErr
 		}
 	}
-	_ = os.WriteFile(kekPath, key, 0o600)
+	if err := writeFileAtomic(kekPath, key); err != nil {
+		return nil, "", err
+	}
 	return key, "local_aes_gcm", nil
 }

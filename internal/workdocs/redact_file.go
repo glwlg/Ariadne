@@ -349,17 +349,26 @@ func (s *Service) redactXMLContainers(data []byte, containerTag, textTag string)
 	return s.redactXMLContainersCached(data, containerTag, textTag, nil)
 }
 
-func (s *Service) redactXMLContainersCached(data []byte, containerTag, textTag string, cache map[string]RedactResult) ([]byte, int) {
-	openPrefix := "<" + containerTag
-	closeTag := "</" + containerTag + ">"
+// collectXMLContainerRunGroups walks XML bytes once with a container stack so every
+// <textTag> run is owned strictly by its innermost enclosing <containerTag>.
+// Unlike leaf-only container filtering, outer <w:p> runs before/after a nested
+// <w:txbxContent><w:p> are NEVER skipped and never overlap with inner textbox runs.
+func collectXMLContainerRunGroups(data []byte, containerTag, textTag string) [][]xmlTextRun {
+	openContPrefix := "<" + containerTag
+	closeContTag := "</" + containerTag + ">"
+	openTextPrefix := "<" + textTag
+	closeTextTag := "</" + textTag + ">"
 	n := len(data)
 
-	// Locate all container spans (handling nested <w:p> inside textboxes by tracking
-	// container boundaries and only collecting text runs directly owned by each leaf container).
-	type rangePair struct{ start, end int }
-	var stack []int
-	var leafContainers []rangePair
-	hadChildContainer := make(map[int]bool)
+	type containerFrame struct {
+		runs []xmlTextRun
+	}
+	var stack []*containerFrame
+	var groups [][]xmlTextRun
+
+	isTagDelim := func(b byte) bool {
+		return b == '>' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/'
+	}
 
 	for i := 0; i < n; {
 		lt := bytes.IndexByte(data[i:], '<')
@@ -367,48 +376,111 @@ func (s *Service) redactXMLContainersCached(data []byte, containerTag, textTag s
 			break
 		}
 		pos := i + lt
-		if pos+len(closeTag) <= n && string(data[pos:pos+len(closeTag)]) == closeTag {
+
+		// Skip XML comments <!-- ... -->
+		if pos+4 <= n && string(data[pos:pos+4]) == "<!--" {
+			endIdx := bytes.Index(data[pos+4:], []byte("-->"))
+			if endIdx < 0 {
+				break
+			}
+			i = pos + 4 + endIdx + 3
+			continue
+		}
+		// Skip CDATA blocks <![CDATA[ ... ]]> outside text tags
+		if pos+9 <= n && string(data[pos:pos+9]) == "<![CDATA[" {
+			endIdx := bytes.Index(data[pos+9:], []byte("]]>"))
+			if endIdx < 0 {
+				break
+			}
+			i = pos + 9 + endIdx + 3
+			continue
+		}
+
+		// Closing container tag </containerTag>
+		if pos+len(closeContTag) <= n && string(data[pos:pos+len(closeContTag)]) == closeContTag {
 			if len(stack) > 0 {
 				top := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
-				if !hadChildContainer[top] {
-					leafContainers = append(leafContainers, rangePair{top, pos + len(closeTag)})
+				if len(top.runs) > 0 {
+					groups = append(groups, top.runs)
 				}
 			}
-			i = pos + len(closeTag)
+			i = pos + len(closeContTag)
 			continue
 		}
-		if pos+len(openPrefix) < n && string(data[pos:pos+len(openPrefix)]) == openPrefix {
-			next := data[pos+len(openPrefix)]
-			if next == '>' || next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '/' {
-				gt := bytes.IndexByte(data[pos:], '>')
-				if gt < 0 {
-					break
-				}
-				tagEnd := pos + gt
-				// Ignore self-closing <w:p/>
-				if tagEnd > pos && data[tagEnd-1] != '/' {
-					if len(stack) > 0 {
-						hadChildContainer[stack[len(stack)-1]] = true
-					}
-					stack = append(stack, pos)
-				}
+
+		// Opening container tag <containerTag...>
+		if pos+len(openContPrefix) < n && string(data[pos:pos+len(openContPrefix)]) == openContPrefix && isTagDelim(data[pos+len(openContPrefix)]) {
+			gt := bytes.IndexByte(data[pos:], '>')
+			if gt < 0 {
+				break
+			}
+			tagEnd := pos + gt
+			if tagEnd > pos && data[tagEnd-1] != '/' {
+				stack = append(stack, &containerFrame{})
+			}
+			i = tagEnd + 1
+			continue
+		}
+
+		// Opening text tag <textTag...> when inside at least one container
+		if len(stack) > 0 && pos+len(openTextPrefix) < n && string(data[pos:pos+len(openTextPrefix)]) == openTextPrefix && isTagDelim(data[pos+len(openTextPrefix)]) {
+			gt := bytes.IndexByte(data[pos:], '>')
+			if gt < 0 {
+				break
+			}
+			tagEnd := pos + gt
+			if tagEnd > pos && data[tagEnd-1] == '/' {
 				i = tagEnd + 1
 				continue
 			}
+			innerStart := tagEnd + 1
+			closeIdx := bytes.Index(data[innerStart:], []byte(closeTextTag))
+			if closeIdx < 0 {
+				break
+			}
+			innerEnd := innerStart + closeIdx
+			rawInner := string(data[innerStart:innerEnd])
+			var decoded string
+			if strings.HasPrefix(rawInner, "<![CDATA[") && strings.HasSuffix(rawInner, "]]>") {
+				decoded = rawInner[len("<![CDATA[") : len(rawInner)-len("]]>")]
+			} else {
+				decoded = html.UnescapeString(rawInner)
+			}
+			top := stack[len(stack)-1]
+			top.runs = append(top.runs, xmlTextRun{
+				openTagStart: pos,
+				openTagEnd:   tagEnd,
+				innerStart:   innerStart,
+				innerEnd:     innerEnd,
+				decoded:      decoded,
+			})
+			i = innerEnd + len(closeTextTag)
+			continue
 		}
+
 		i = pos + 1
 	}
 
-	if len(leafContainers) == 0 {
+	// Flush any unclosed frames defensively so runs are never silently dropped.
+	for k := len(stack) - 1; k >= 0; k-- {
+		if len(stack[k].runs) > 0 {
+			groups = append(groups, stack[k].runs)
+		}
+	}
+	return groups
+}
+
+func (s *Service) redactXMLContainersCached(data []byte, containerTag, textTag string, cache map[string]RedactResult) ([]byte, int) {
+	runGroups := collectXMLContainerRunGroups(data, containerTag, textTag)
+	if len(runGroups) == 0 {
 		return data, 0
 	}
 
 	var allRepls []xmlReplacement
 	totalHits := 0
 
-	for _, c := range leafContainers {
-		runs := scanXMLTextRuns(data, c.start, c.end, textTag)
+	for _, runs := range runGroups {
 		if len(runs) == 0 {
 			continue
 		}
@@ -713,11 +785,23 @@ var (
 	reDrawioPage = regexp.MustCompile(`(?is)(<diagram\b[^>]*>)(.*?)(</diagram>)`)
 )
 
-// RedactDrawioXML redacts all visible node/edge labels in a .drawio XML document
-// (expanding deflate-raw compressed <diagram> pages cleanly into standard uncompressed
-// <mxGraphModel> XML so both official Draw.io and the offline SVG canvas render it).
+// RedactDrawioXML redacts all visible node/edge labels and diagram names in a .drawio XML document.
+// For Fail-Closed file exports that must reject undecodable compressed pages, use RedactDrawioXMLStrict.
 func (s *Service) RedactDrawioXML(xmlStr string) (string, int) {
+	out, hits, err := s.RedactDrawioXMLStrict(xmlStr)
+	if err != nil {
+		return out, hits
+	}
+	return out, hits
+}
+
+var reDrawioDiagramNameAttr = regexp.MustCompile(`(\bname=")([^"]*)(")`)
+
+// RedactDrawioXMLStrict redacts all visible node/edge labels and page names in a .drawio XML
+// document, failing closed with an error if any compressed <diagram> page fails to decompress.
+func (s *Service) RedactDrawioXMLStrict(xmlStr string) (string, int, error) {
 	totalHits := 0
+	var decodeErr error
 	redactModelXML := func(modelXML string) string {
 		return reDrawioAttr.ReplaceAllStringFunc(modelXML, func(match string) string {
 			sub := reDrawioAttr.FindStringSubmatch(match)
@@ -737,7 +821,7 @@ func (s *Service) RedactDrawioXML(xmlStr string) (string, int) {
 	}
 
 	if !reDrawioPage.MatchString(xmlStr) {
-		return redactModelXML(xmlStr), totalHits
+		return redactModelXML(xmlStr), totalHits, nil
 	}
 	out := reDrawioPage.ReplaceAllStringFunc(xmlStr, func(seg string) string {
 		sub := reDrawioPage.FindStringSubmatch(seg)
@@ -745,15 +829,36 @@ func (s *Service) RedactDrawioXML(xmlStr string) (string, int) {
 			return seg
 		}
 		openTag, inner, closeTag := sub[1], strings.TrimSpace(sub[2]), sub[3]
+		openTag = reDrawioDiagramNameAttr.ReplaceAllStringFunc(openTag, func(m string) string {
+			s2 := reDrawioDiagramNameAttr.FindStringSubmatch(m)
+			if len(s2) != 4 || s2[2] == "" {
+				return m
+			}
+			res := s.RedactText(html.UnescapeString(s2[2]))
+			if res.HitCount == 0 {
+				return m
+			}
+			totalHits += res.HitCount
+			return s2[1] + xmlEscapeString(res.RedactedText) + s2[3]
+		})
+		if inner == "" {
+			return openTag + closeTag
+		}
 		if strings.Contains(inner, "<mxGraphModel") {
 			return openTag + redactModelXML(inner) + closeTag
 		}
 		if decoded := decodeDrawioCompressedPayload(inner); decoded != "" {
 			return openTag + redactModelXML(decoded) + closeTag
 		}
+		if decodeErr == nil {
+			decodeErr = errors.New("Draw.io 图表压缩页解压失败，为防止未脱敏内容外泄已自动拦截")
+		}
 		return seg
 	})
-	return out, totalHits
+	if decodeErr != nil {
+		return "", totalHits, decodeErr
+	}
+	return out, totalHits, nil
 }
 
 // RedactExcalidrawJSON redacts all text elements inside an Excalidraw JSON scene.
@@ -788,32 +893,108 @@ func (s *Service) RedactExcalidrawJSON(raw string) (string, int) {
 	return string(out), totalHits
 }
 
-// RedactHTMLDocument redacts visible text nodes inside HTML/SVG while preserving
-// every tag, attribute, comment, <script>, and <style> block verbatim.
+var reHTMLAttr = regexp.MustCompile(`(?i)\b([a-z][a-z0-9_:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+
+func isHTMLSensitiveAttr(nameLower string) bool {
+	if strings.HasPrefix(nameLower, "data-") {
+		return true
+	}
+	switch nameLower {
+	case "title", "alt", "aria-label", "aria-description", "placeholder", "content", "value", "label", "href", "xlink:title", "xlink:href":
+		return true
+	}
+	return false
+}
+
+func (s *Service) redactHTMLTagAttrs(tag string) (string, int) {
+	if len(tag) < 4 || tag[1] == '/' || tag[1] == '!' || !strings.Contains(tag, "=") {
+		return tag, 0
+	}
+	hits := 0
+	out := reHTMLAttr.ReplaceAllStringFunc(tag, func(m string) string {
+		sub := reHTMLAttr.FindStringSubmatch(m)
+		if len(sub) != 4 {
+			return m
+		}
+		attrName := sub[1]
+		lowerName := strings.ToLower(attrName)
+		if !isHTMLSensitiveAttr(lowerName) {
+			return m
+		}
+		quote := `"`
+		rawVal := sub[2]
+		if strings.Contains(m, "='") || (sub[2] == "" && sub[3] != "") {
+			quote = `'`
+			rawVal = sub[3]
+		}
+		if strings.TrimSpace(rawVal) == "" {
+			return m
+		}
+		// Preserve inline base64 data:image URIs verbatim
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawVal)), "data:image/") {
+			return m
+		}
+		res := s.RedactText(html.UnescapeString(rawVal))
+		if res.HitCount == 0 {
+			return m
+		}
+		hits += res.HitCount
+		return attrName + "=" + quote + html.EscapeString(res.RedactedText) + quote
+	})
+	return out, hits
+}
+
+// RedactHTMLDocument redacts visible text nodes, HTML comments, <script>/<style>/<textarea>
+// blocks, and data-*/text attributes inside HTML/SVG documents so zero sensitive plaintext leaks.
 func (s *Service) RedactHTMLDocument(rawHTML string) (string, int) {
 	n := len(rawHTML)
 	var out strings.Builder
 	out.Grow(n + 64)
 	totalHits := 0
-	inSkipTag := ""
+	inRawTag := ""
 
 	for i := 0; i < n; {
-		if inSkipTag != "" {
-			closePat := "</" + inSkipTag
+		if inRawTag != "" {
+			closePat := "</" + inRawTag
 			idx := indexCaseInsensitive(rawHTML[i:], closePat)
 			if idx < 0 {
-				out.WriteString(rawHTML[i:])
+				body := rawHTML[i:]
+				if strings.TrimSpace(body) != "" {
+					res := s.RedactText(body)
+					totalHits += res.HitCount
+					out.WriteString(res.RedactedText)
+				} else {
+					out.WriteString(body)
+				}
 				break
+			}
+			body := rawHTML[i : i+idx]
+			if strings.TrimSpace(body) != "" {
+				if inRawTag == "textarea" {
+					res := s.RedactText(html.UnescapeString(body))
+					if res.HitCount > 0 {
+						totalHits += res.HitCount
+						out.WriteString(html.EscapeString(res.RedactedText))
+					} else {
+						out.WriteString(body)
+					}
+				} else {
+					res := s.RedactText(body)
+					totalHits += res.HitCount
+					out.WriteString(res.RedactedText)
+				}
+			} else {
+				out.WriteString(body)
 			}
 			gt := strings.IndexByte(rawHTML[i+idx:], '>')
 			if gt < 0 {
-				out.WriteString(rawHTML[i:])
+				out.WriteString(rawHTML[i+idx:])
 				break
 			}
 			end := i + idx + gt + 1
-			out.WriteString(rawHTML[i:end])
+			out.WriteString(rawHTML[i+idx : end])
 			i = end
-			inSkipTag = ""
+			inRawTag = ""
 			continue
 		}
 
@@ -850,16 +1031,17 @@ func (s *Service) RedactHTMLDocument(rawHTML string) (string, int) {
 		}
 
 		tagStart := i + lt
-		// Comment <!-- ... -->
+		// Scrub HTML comments <!-- ... --> (strip comment body to prevent stealth plaintext leaks)
 		if strings.HasPrefix(rawHTML[tagStart:], "<!--") {
 			endIdx := strings.Index(rawHTML[tagStart+4:], "-->")
 			if endIdx < 0 {
-				out.WriteString(rawHTML[tagStart:])
 				break
 			}
-			end := tagStart + 4 + endIdx + 3
-			out.WriteString(rawHTML[tagStart:end])
-			i = end
+			commentBody := rawHTML[tagStart+4 : tagStart+4+endIdx]
+			if res := s.RedactText(commentBody); res.HitCount > 0 {
+				totalHits += res.HitCount
+			}
+			i = tagStart + 4 + endIdx + 3
 			continue
 		}
 
@@ -870,14 +1052,16 @@ func (s *Service) RedactHTMLDocument(rawHTML string) (string, int) {
 			break
 		}
 		tag := rawHTML[tagStart : gt+1]
-		out.WriteString(tag)
+		scrubbedTag, attrHits := s.redactHTMLTagAttrs(tag)
+		totalHits += attrHits
+		out.WriteString(scrubbedTag)
 		i = gt + 1
 
 		// Detect opening <script>, <style>, <textarea>
 		if len(tag) >= 3 && tag[1] != '/' && tag[1] != '!' && tag[len(tag)-2] != '/' {
 			name := extractTagNameLower(tag[1 : len(tag)-1])
 			if name == "script" || name == "style" || name == "textarea" {
-				inSkipTag = name
+				inRawTag = name
 			}
 		}
 	}
@@ -950,8 +1134,18 @@ func (s *Service) ExportRedactedDocument(docID, destPath string) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		red, hits := s.RedactDrawioXML(string(raw))
-		return hits, writeFileAtomic(destPath, []byte(red))
+		red, hits, err := s.RedactDrawioXMLStrict(string(raw))
+		if err != nil {
+			return 0, err
+		}
+		if err := writeFileAtomic(destPath, []byte(red)); err != nil {
+			return 0, err
+		}
+		if audit := s.AuditRedactedFile(destPath); !audit.Passed {
+			_ = os.Remove(destPath)
+			return 0, fmt.Errorf("二次回扫安全拦截: %s", audit.BlockedReason)
+		}
+		return hits, nil
 
 	case ext == ".excalidraw" || strings.HasSuffix(lower, ".excalidraw.json"):
 		raw, err := os.ReadFile(doc.FullPath)
@@ -959,7 +1153,14 @@ func (s *Service) ExportRedactedDocument(docID, destPath string) (int, error) {
 			return 0, err
 		}
 		red, hits := s.RedactExcalidrawJSON(string(raw))
-		return hits, writeFileAtomic(destPath, []byte(red))
+		if err := writeFileAtomic(destPath, []byte(red)); err != nil {
+			return 0, err
+		}
+		if audit := s.AuditRedactedFile(destPath); !audit.Passed {
+			_ = os.Remove(destPath)
+			return 0, fmt.Errorf("二次回扫安全拦截: %s", audit.BlockedReason)
+		}
+		return hits, nil
 
 	case ext == ".html" || ext == ".htm" || ext == ".svg":
 		raw, err := os.ReadFile(doc.FullPath)
@@ -967,7 +1168,21 @@ func (s *Service) ExportRedactedDocument(docID, destPath string) (int, error) {
 			return 0, err
 		}
 		red, hits := s.RedactHTMLDocument(decodeTextBytes(raw))
-		return hits, writeFileAtomic(destPath, []byte(red))
+		if err := writeFileAtomic(destPath, []byte(red)); err != nil {
+			return 0, err
+		}
+		if audit := s.AuditRedactedFile(destPath); !audit.Passed {
+			_ = os.Remove(destPath)
+			return 0, fmt.Errorf("二次回扫安全拦截: %s", audit.BlockedReason)
+		}
+		return hits, nil
+
+	case ext == ".pdf":
+		rep, err := s.WriteVisualRedactedPDF(doc.FullPath, destPath)
+		if err != nil {
+			return 0, err
+		}
+		return rep.HitTotal, nil
 
 	case doc.Kind == KindMarkdown || doc.Kind == KindText || doc.Kind == KindTable || ext == ".mmd" || ext == ".mermaid":
 		raw, err := os.ReadFile(doc.FullPath)
@@ -975,14 +1190,28 @@ func (s *Service) ExportRedactedDocument(docID, destPath string) (int, error) {
 			return 0, err
 		}
 		res := s.RedactText(decodeTextBytes(raw))
-		return res.HitCount, writeFileAtomic(destPath, []byte(res.RedactedText))
+		if err := writeFileAtomic(destPath, []byte(res.RedactedText)); err != nil {
+			return 0, err
+		}
+		if audit := s.AuditRedactedFile(destPath); !audit.Passed {
+			_ = os.Remove(destPath)
+			return 0, fmt.Errorf("二次回扫安全拦截: %s", audit.BlockedReason)
+		}
+		return res.HitCount, nil
 
 	default:
-		// Fallback for binary/PDF/legacy formats: export clean redacted extracted text.
+		// Fallback for legacy formats: export clean redacted extracted text + audit.
 		res := s.RedactText(doc.ExtractedText)
 		if strings.TrimSpace(res.RedactedText) == "" {
 			return 0, errors.New("当前文件类型暂无可导出的脱敏文本内容")
 		}
-		return res.HitCount, writeFileAtomic(destPath, []byte(res.RedactedText))
+		if err := writeFileAtomic(destPath, []byte(res.RedactedText)); err != nil {
+			return 0, err
+		}
+		if audit := s.AuditRedactedFile(destPath); !audit.Passed {
+			_ = os.Remove(destPath)
+			return 0, fmt.Errorf("二次回扫安全拦截: %s", audit.BlockedReason)
+		}
+		return res.HitCount, nil
 	}
 }

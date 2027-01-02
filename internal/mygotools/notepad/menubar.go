@@ -8,89 +8,14 @@ import (
 
 	"fancun/assets"
 	"fancun/internal/mygoui"
+	"fancun/internal/mygoui/lucide"
 	"fancun/internal/notepad"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/motion"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
+	"github.com/egoist/mygo/ui/editor"
 )
-
-type menuAnchor int
-
-const (
-	menuAnchorBottomLeft menuAnchor = iota
-	menuAnchorTopLeft
-	menuAnchorTopRight
-)
-
-func (c *controller) closeAllMenuPopovers() {
-	c.menuFileOpen = false
-	c.menuEditOpen = false
-	c.menuSearchOpen = false
-	c.menuEncodingOpen = false
-	c.menuLangOpen = false
-}
-
-func (c *controller) anyTopMenuOpen() bool {
-	return c.menuFileOpen || c.menuEditOpen || c.menuSearchOpen || c.menuEncodingOpen || c.menuLangOpen
-}
-
-func (c *controller) openOnlyTopMenu(target *bool) {
-	c.closeAllMenuPopovers()
-	*target = true
-}
-
-// desktopMenuPopup renders a compact, flush-aligned native desktop dropdown menu
-// (tight 4px padding, crisp 1px border, subtle shadow, click-outside & Escape close).
-func desktopMenuPopup(
-	ctx *ui.Context,
-	anchor ui.Element,
-	open *bool,
-	tk *theme.Tokens,
-	pal *notepadPalette,
-	width float32,
-	maxHeight float32,
-	anchorMode menuAnchor,
-	content func(),
-) {
-	if anchor.Clicked() {
-		*open = !*open
-	}
-	ui.PopoverBase(ctx, anchor, open, func(panel ui.Element) {
-		switch anchorMode {
-		case menuAnchorTopLeft:
-			panel.AttachTo(anchor, ui.AnchorTopLeft, ui.AnchorBottomLeft).Margin(0, 0, 4, 0)
-			panel.Transition(motion.Toward(motion.Popup(), motion.Top))
-		case menuAnchorTopRight:
-			panel.AttachTo(anchor, ui.AnchorTopRight, ui.AnchorBottomRight).Margin(0, 0, 4, 0)
-			panel.Transition(motion.Toward(motion.Popup(), motion.Top))
-		default:
-			panel.AttachTo(anchor, ui.AnchorBottomLeft, ui.AnchorTopLeft).Margin(2, 0, 0, 0)
-			panel.Transition(motion.Toward(motion.Popup(), motion.Bottom))
-		}
-		panel.AttachedOrigin().
-			Width(width).
-			Padding(4).
-			Radius(6).
-			Background(pal.editorBg).
-			Border(1, pal.border).
-			TextColor(pal.text)
-		tk.Elevate(panel, theme.BoxShadowSecondary)
-		panel.Children(func() {
-			if maxHeight > 0 {
-				ui.Scroll(ctx).MaxHeight(maxHeight).AlignSelf(ui.Stretch).Children(func() {
-					ui.Column(ctx).Gap(1).AlignSelf(ui.Stretch).Children(content)
-				})
-			} else {
-				ui.Column(ctx).Gap(1).AlignSelf(ui.Stretch).Children(content)
-			}
-		})
-	})
-}
 
 var (
 	winBrandSVG        = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h5.5L13 6v7.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"/><path d="M9.5 2.5V6H13"/><path d="M5.5 8.5h5"/><path d="M5.5 11h3.5"/></svg>`))
@@ -109,301 +34,185 @@ func getNotepadBrandBitmap() *ui.Bitmap {
 	return notepadBrandBitmap
 }
 
-func (c *controller) renderTitleMenuBar(ctx *ui.Context, tk *theme.Tokens, pal *notepadPalette) {
-	anyOpen := c.anyTopMenuOpen()
-	titleText := c.windowTitleText()
-	isMax := c.isMaximized()
+func (c *controller) renderTitleMenuBar() {
+	menuBtn := func(label string, openSig *ui.Signal[bool], build func(m *ui.Menu)) {
+		btn := ui.ButtonBase().
+			Label(label).
+			PopoverMenuButton(build, ui.PopoverMenuButtonOptions{
+				Open:      openSig,
+				Placement: ui.Placement{Side: ui.SideBottom, Align: s.Start, Offset: 2},
+			}).
+			Style(
+				s.Height(22),
+				s.Padding(0, 8),
+				s.Radius(4),
+				s.Align(s.Center),
+				s.Background(s.Transparent),
+				s.TextColor(npText),
+				s.NoShrink(true),
+				s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(npHoverBg)),
+				s.Pressed(s.Background(npActiveBg)),
+			)
+		btn.Children(func() {
+			ui.Text(label).Style(s.FontSize(12), s.TextColor(npText), s.NoWrap(true))
+		})
+	}
 
-	bar := ui.Row(ctx).
-		Height(34).
-		Padding(0, 0, 0, 8).
-		AlignItems(ui.Center).
-		Background(pal.chromeBg).
-		Shrink(0)
-	barW := bar.Bounds().W
-
-	bar.Children(func() {
+	ui.Row().Style(
+		s.Height(34),
+		s.Padding(0, 0, 0, 8),
+		s.Align(s.Center),
+		s.Background(npChromeBg),
+		s.NoShrink(true),
+		s.Position(s.Relative),
+	).Children(func() {
 		// App icon + Menu cluster (left)
-		leftCluster := ui.Row(ctx).Gap(1).AlignItems(ui.Center).Shrink(0)
-		leftCluster.Children(func() {
-			ui.Box(ctx).
-				Width(22).
-				Height(22).
-				Margin(0, 4, 0, 0).
-				AlignItems(ui.Center).
-				Justify(ui.Center).
-				Shrink(0).
+		ui.Row().Style(s.Gap(1), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			ui.Box().
 				DragWindow().
+				Style(
+					s.Width(22),
+					s.Height(22),
+					s.MarginRight(4),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.NoShrink(true),
+				).
 				Children(func() {
 					if bmp := getNotepadBrandBitmap(); bmp != nil {
-						ui.Image(ctx, bmp).Size(18, 18).Fit(ui.Contain)
+						ui.Image(bmp).Style(s.Width(18), s.Height(18))
 					} else {
-						ui.Icon(ctx, winBrandSVG).Size(15, 15).TextColor(pal.synLink)
+						ui.Icon(winBrandSVG).Style(s.Width(15), s.Height(15), s.TextColor(npLink))
 					}
 				})
 
-			// 文件(F)
-			fileBtn := menuBarItem(ctx, pal, "文件(F)", c.menuFileOpen)
-			if anyOpen && !c.menuFileOpen && fileBtn.Hovered() {
-				c.openOnlyTopMenu(&c.menuFileOpen)
-			}
-			desktopMenuPopup(ctx, fileBtn, &c.menuFileOpen, tk, pal, 320, 520, menuAnchorBottomLeft, func() {
-				c.renderFileMenu(ctx, pal)
-			})
+			menuBtn("文件(F)", c.menuFileOpenSig, c.buildFileMenu)
+			menuBtn("编辑(E)", c.menuEditOpenSig, c.buildEditMenu)
+			menuBtn("搜索(S)", c.menuSearchOpenSig, c.buildSearchMenu)
+			menuBtn("编码(N)", c.menuEncOpenSig, c.buildEncodingMenu)
+			menuBtn("语言(L)", c.menuLangOpenSig, c.buildLanguageMenu)
 
-			// 编辑(E)
-			editBtn := menuBarItem(ctx, pal, "编辑(E)", c.menuEditOpen)
-			if anyOpen && !c.menuEditOpen && editBtn.Hovered() {
-				c.openOnlyTopMenu(&c.menuEditOpen)
-			}
-			desktopMenuPopup(ctx, editBtn, &c.menuEditOpen, tk, pal, 210, 0, menuAnchorBottomLeft, func() {
-				c.renderEditMenu(ctx, pal)
-			})
-
-			// 搜索(S)
-			searchBtn := menuBarItem(ctx, pal, "搜索(S)", c.menuSearchOpen)
-			if anyOpen && !c.menuSearchOpen && searchBtn.Hovered() {
-				c.openOnlyTopMenu(&c.menuSearchOpen)
-			}
-			desktopMenuPopup(ctx, searchBtn, &c.menuSearchOpen, tk, pal, 200, 0, menuAnchorBottomLeft, func() {
-				c.renderSearchMenu(ctx, pal)
-			})
-
-			// 编码(N)
-			encBtn := menuBarItem(ctx, pal, "编码(N)", c.menuEncodingOpen)
-			if anyOpen && !c.menuEncodingOpen && encBtn.Hovered() {
-				c.openOnlyTopMenu(&c.menuEncodingOpen)
-			}
-			desktopMenuPopup(ctx, encBtn, &c.menuEncodingOpen, tk, pal, 200, 440, menuAnchorBottomLeft, func() {
-				if tab, ok := c.activeTabCopy(); ok {
-					c.renderEncodingMenuItems(ctx, pal, tab, &c.menuEncodingOpen)
-				}
-			})
-
-			// 语言(L)
-			langBtn := menuBarItem(ctx, pal, "语言(L)", c.menuLangOpen)
-			if anyOpen && !c.menuLangOpen && langBtn.Hovered() {
-				c.openOnlyTopMenu(&c.menuLangOpen)
-			}
-			desktopMenuPopup(ctx, langBtn, &c.menuLangOpen, tk, pal, 176, 360, menuAnchorBottomLeft, func() {
-				if tab, ok := c.activeTabCopy(); ok {
-					c.renderLanguageMenuItems(ctx, pal, tab.Language, &c.menuLangOpen)
-				}
-			})
-
-			// 设置(T) — opens dedicated Notepad Settings dialog
-			settingsBtn := menuBarItem(ctx, pal, "设置(T)", c.settingsModalOpen)
-			if settingsBtn.Clicked() {
-				c.closeAllMenuPopovers()
-				c.refreshShellAssocStatus()
-				c.settingsModalOpen = true
-			}
+			ui.ButtonBase().
+				Label("设置(T)").
+				OnClick(func() {
+					c.refreshShellAssocStatus()
+					c.settingsOpenSig.Set(true)
+				}).
+				Style(
+					s.Height(22),
+					s.Padding(0, 8),
+					s.Radius(4),
+					s.Align(s.Center),
+					s.Background(s.Transparent),
+					s.TextColor(npText),
+					s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(npHoverBg)),
+				).
+				Children(func() {
+					ui.Text("设置(T)").Style(s.FontSize(12), s.TextColor(npText), s.NoWrap(true))
+				})
 		})
 
-		leftW := leftCluster.Bounds().W + 8
-		const rightW float32 = 46 * 3
-		sideMax := max(leftW, rightW)
-		centeredMaxW := barW - 2*sideMax - 24
-		trueCenter := barW <= 0 || centeredMaxW >= 140
-
-		// Draggable window region (drag to move, double-click to maximize/restore)
-		dragSpacer := ui.Row(ctx).
-			Grow(1).
-			MinWidth(24).
-			FillHeight().
-			Padding(0, 12).
-			AlignItems(ui.Center).
-			Justify(ui.Center).
-			DragWindow()
-		if !trueCenter {
-			// Narrow window fallback: stay strictly between menus and caption buttons without overlapping
-			dragSpacer.Children(func() {
-				ui.Text(ctx, titleText).
-					FontSize(12).
-					FontWeight(500).
-					TextColor(pal.textMuted).
-					SingleLine().
-					Ellipsis("…")
-			})
-		}
+		// Draggable window spacer
+		ui.Box().
+			DragWindow().
+			Style(s.Grow(1), s.MinWidth(24), s.Height(s.Fill))
 
 		// Custom Windows 11-style caption controls (right)
-		ui.Row(ctx).FillHeight().AlignItems(ui.Stretch).Shrink(0).Children(func() {
-			// Minimize
-			minBtn := captionControlBtn(ctx, pal, winMinSVG, "最小化", false)
-			if minBtn.Clicked() {
+		ui.Row().Style(s.Height(s.Fill), s.Align(s.Stretch), s.NoShrink(true)).Children(func() {
+			captionControlBtn(winMinSVG, "最小化", false, func() {
 				if win := c.currentWindow(); win != nil && !win.IsDestroyed() {
 					win.Minimize()
 				}
-			}
+			})
 
-			// Maximize / Restore (with Windows 11 Snap Layouts support via MaximizeButton())
-			maxIcon := winMaxSVG
-			maxLabel := "最大化"
-			if isMax {
-				maxIcon = winRestSVG
-				maxLabel = "还原"
-			}
-			maxBtn := captionControlBtn(ctx, pal, maxIcon, maxLabel, false).MaximizeButton()
-			if maxBtn.Clicked() {
-				if win := c.currentWindow(); win != nil && !win.IsDestroyed() {
-					if isMax {
-						win.Unmaximize()
-						c.setMaximized(false)
-					} else {
-						win.Maximize()
-						c.setMaximized(true)
+			maxBtn := ui.ButtonBase().
+				Label("最大化").
+				MaximizeButton().
+				OnClick(func() {
+					if win := c.currentWindow(); win != nil && !win.IsDestroyed() {
+						if c.maximizedSig.Peek() {
+							win.Unmaximize()
+							c.maximizedSig.Set(false)
+						} else {
+							win.Maximize()
+							c.maximizedSig.Set(true)
+						}
 					}
-				}
-			}
+				}).
+				Style(
+					s.Width(46),
+					s.Height(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Background(s.Transparent),
+					s.TextColor(npText),
+					s.NoShrink(true),
+					s.Hover(s.Background(npHoverBg)),
+				)
+			maxBtn.Children(func() {
+				ui.Show(c.maximizedSig, func() {
+					ui.Icon(winRestSVG).Style(s.Width(11), s.Height(11))
+				}, func() {
+					ui.Icon(winMaxSVG).Style(s.Width(11), s.Height(11))
+				})
+			})
 
-			// Close
-			closeBtn := captionControlBtn(ctx, pal, winCloseSVG, "关闭", true)
-			if closeBtn.Clicked() {
+			captionControlBtn(winCloseSVG, "关闭", true, func() {
 				if win := c.currentWindow(); win != nil && !win.IsDestroyed() {
 					win.Close()
 				}
-			}
+			})
 		})
 
-		// True window-centered title overlay (PassThrough keeps DragWindow drag & double-click working)
-		if trueCenter {
-			titleLayer := ui.Row(ctx).
-				Absolute().
-				Top(0).Bottom(0).Left(0).Right(0).
-				AlignItems(ui.Center).
-				Justify(ui.Center).
-				PassThrough()
-			titleLayer.Children(func() {
-				t := ui.Text(ctx, titleText).
-					FontSize(12).
-					FontWeight(500).
-					TextColor(pal.textMuted).
-					SingleLine().
-					Ellipsis("…").
-					PassThrough()
-				if barW > 0 && centeredMaxW > 0 {
-					t.MaxWidth(centeredMaxW)
-				}
+		// True window-centered title overlay (PassThrough preserves DragWindow drag & double-click)
+		ui.Row().
+			PassThrough(true).
+			Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Bottom(0), s.Left(0), s.Right(0),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+			).
+			Children(func() {
+				ui.Text(c.windowTitleSig).
+					PassThrough(true).
+					Style(
+						s.FontSize(12),
+						s.FontWeight(s.Medium),
+						s.TextColor(npTextMuted),
+						s.NoWrap(true),
+						s.Ellipsis("…"),
+						s.MaxWidth(420),
+					)
 			})
-		}
 	})
 }
 
-func captionControlBtn(ctx *ui.Context, pal *notepadPalette, icon *ui.SVG, label string, danger bool) ui.Element {
-	btn := ui.ButtonBase(ctx).
-		Width(46).
-		FillHeight().
-		Label(label).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Shrink(0)
-	fg := pal.text
-	if btn.Hovered() {
-		if danger {
-			btn.Background(ui.RGB(0xE8, 0x11, 0x23))
-			fg = ui.RGB(0xFF, 0xFF, 0xFF)
-		} else {
-			btn.Background(pal.hoverBg)
-		}
+func captionControlBtn(icon *ui.SVG, label string, danger bool, onClick func()) ui.Element {
+	hoverStyle := s.Hover(s.Background(npHoverBg))
+	if danger {
+		hoverStyle = s.Hover(s.Background(s.RGB(0xE8, 0x11, 0x23)), s.TextColor(s.RGB(0xFF, 0xFF, 0xFF)))
 	}
+	btn := ui.ButtonBase().
+		Label(label).
+		OnClick(onClick).
+		Style(
+			s.Width(46),
+			s.Height(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Background(s.Transparent),
+			s.TextColor(npText),
+			s.NoShrink(true),
+			hoverStyle,
+		)
 	btn.Children(func() {
-		ui.Icon(ctx, icon).Size(11, 11).TextColor(fg)
+		ui.Icon(icon).Style(s.Width(11), s.Height(11))
 	})
 	return btn
-}
-
-func menuBarItem(ctx *ui.Context, pal *notepadPalette, label string, active bool) ui.Element {
-	el := ui.Row(ctx).
-		Height(22).
-		Padding(0, 8).
-		Radius(4).
-		AlignItems(ui.Center).
-		Shrink(0).
-		Cursor(ui.CursorPointer)
-	if active {
-		el.Background(pal.hoverBg)
-	} else if el.Hovered() {
-		el.Background(pal.hoverBg)
-	}
-	el.Children(func() {
-		ui.Text(ctx, label).
-			FontSize(12).
-			FontWeight(boolWeight(active, 600, 400)).
-			TextColor(pal.text).
-			SingleLine()
-	})
-	return el
-}
-
-func menuSeparator(ctx *ui.Context, pal *notepadPalette) {
-	ui.Box(ctx).Height(1).Margin(4, 4).AlignSelf(ui.Stretch).Background(pal.border).Shrink(0)
-}
-
-func menuSectionLabel(ctx *ui.Context, pal *notepadPalette, label string) {
-	ui.Text(ctx, label).
-		FontSize(11).
-		FontWeight(600).
-		TextColor(pal.textMuted).
-		Padding(4, 10, 2, 10).
-		SingleLine()
-}
-
-func menuActionRow(ctx *ui.Context, pal *notepadPalette, label, shortcut string, disabled bool) ui.Element {
-	return menuRowCore(ctx, pal, label, shortcut, false, false, disabled)
-}
-
-func menuCheckRow(ctx *ui.Context, pal *notepadPalette, label string, checked bool, disabled bool) ui.Element {
-	return menuRowCore(ctx, pal, label, "", true, checked, disabled)
-}
-
-func menuRowCore(ctx *ui.Context, pal *notepadPalette, label, shortcut string, checkable, checked, disabled bool) ui.Element {
-	el := ui.Row(ctx).
-		Height(26).
-		Padding(0, 10).
-		Gap(8).
-		Radius(4).
-		AlignItems(ui.Center).
-		AlignSelf(ui.Stretch)
-	if !disabled {
-		el.Cursor(ui.CursorPointer)
-		if el.Hovered() {
-			el.Background(pal.hoverBg)
-		} else if checkable && checked {
-			el.Background(pal.activeBg)
-		}
-	}
-	fg := pal.text
-	scCol := pal.textMuted
-	if checkable && checked && !disabled {
-		fg = pal.cleanDot
-	}
-	if disabled {
-		fg = pal.lineNum
-		scCol = pal.lineNum
-	}
-	el.Children(func() {
-		ui.Text(ctx, label).
-			FontSize(12).
-			FontWeight(boolWeight(checkable && checked, 600, 400)).
-			TextColor(fg).
-			SingleLine().
-			Ellipsis("…").
-			Grow(1).
-			MinWidth(0)
-		if shortcut != "" {
-			ui.Text(ctx, shortcut).
-				Font(mygoui.MonoFont).
-				FontSize(11).
-				TextColor(scCol).
-				SingleLine().
-				Shrink(0)
-		}
-		if checkable && checked && !disabled {
-			ui.Icon(ctx, lucide.Check()).Size(13, 13).TextColor(pal.cleanDot).Shrink(0)
-		}
-	})
-	return el
 }
 
 func langMenuLabel(lang notepad.Language) string {
@@ -437,467 +246,462 @@ func langMenuLabel(lang notepad.Language) string {
 	}
 }
 
-func (c *controller) renderFileMenu(ctx *ui.Context, pal *notepadPalette) {
+func (c *controller) buildFileMenu(m *ui.Menu) {
 	tab, hasTab := c.activeTabCopy()
 	hasFilePath := hasTab && strings.TrimSpace(tab.FilePath) != ""
-	c.mu.Lock()
-	recent := append([]notepad.RecentFile(nil), c.recentFiles...)
-	canReopen := c.canReopenClosed
-	c.mu.Unlock()
+	recent := c.recentFilesSig.Peek()
+	canReopen := c.canReopenSig.Peek()
 
-	// Group 1: 新建 / 打开 / 打开所在文件夹
-	if menuActionRow(ctx, pal, "新建(N)", "Ctrl+N", false).Clicked() {
-		c.menuFileOpen = false
-		c.createNewTab()
-	}
-	if menuActionRow(ctx, pal, "打开(O)...", "Ctrl+O", false).Clicked() {
-		c.menuFileOpen = false
-		c.openFileDialog()
-	}
-	if menuActionRow(ctx, pal, "打开所在文件夹", "", !hasFilePath).Clicked() && hasFilePath {
-		c.menuFileOpen = false
+	m.Item("新建(N)").Shortcut(ui.Cmd, ui.KeyN).OnClick(c.createNewTab)
+	m.Item("打开(O)...").Shortcut(ui.Cmd, ui.KeyO).OnClick(c.openFileDialog)
+	m.Item("打开所在文件夹").Disabled(!hasFilePath).OnClick(func() {
 		c.showActiveFileInFolder(tab.FilePath)
-	}
+	})
 
-	menuSeparator(ctx, pal)
+	m.Separator()
 
-	// Group 2: 保存 / 另存为 / 拷贝另存为 / 全部保存 / 重命名 / 关闭 / 全部关闭
-	if menuActionRow(ctx, pal, "保存(S)", "Ctrl+S", !hasTab).Clicked() && hasTab {
-		c.menuFileOpen = false
-		c.saveActiveTab()
-	}
-	if menuActionRow(ctx, pal, "另存为(A)...", "Ctrl+Alt+S", !hasTab).Clicked() && hasTab {
-		c.menuFileOpen = false
-		c.saveActiveTabAsDialog()
-	}
-	if menuActionRow(ctx, pal, "拷贝另存为...", "", !hasTab).Clicked() && hasTab {
-		c.menuFileOpen = false
-		c.saveActiveTabCopyDialog()
-	}
-	if menuActionRow(ctx, pal, "全部保存(E)", "Ctrl+Shift+S", !hasTab).Clicked() && hasTab {
-		c.menuFileOpen = false
-		c.saveAllTabs()
-	}
-	if menuActionRow(ctx, pal, "重命名...", "", !hasTab).Clicked() && hasTab {
-		c.menuFileOpen = false
-		c.openRenameModal(tab)
-	}
-	if menuActionRow(ctx, pal, "关闭(C)", "Ctrl+W", !hasTab).Clicked() && hasTab {
-		c.menuFileOpen = false
-		c.closeTab(tab.ID)
-	}
-	if menuActionRow(ctx, pal, "全部关闭", "Ctrl+Shift+W", !hasTab).Clicked() && hasTab {
-		c.menuFileOpen = false
-		c.closeAllTabs()
-	}
+	m.Item("保存(S)").Shortcut(ui.Cmd, ui.KeyS).Disabled(!hasTab).OnClick(c.saveActiveTab)
+	m.Item("另存为(A)...").Shortcut(ui.Cmd|ui.Alt, ui.KeyS).Disabled(!hasTab).OnClick(c.saveActiveTabAsDialog)
+	m.Item("拷贝另存为...").Disabled(!hasTab).OnClick(c.saveActiveTabCopyDialog)
+	m.Item("全部保存(E)").Shortcut(ui.Cmd|ui.Shift, ui.KeyS).Disabled(!hasTab).OnClick(c.saveAllTabs)
+	m.Item("重命名...").Disabled(!hasTab).OnClick(func() { c.openRenameModal(tab) })
+	m.Item("关闭(C)").Shortcut(ui.Cmd, ui.KeyW).Disabled(!hasTab).OnClick(func() { c.closeTab(tab.ID) })
+	m.Item("全部关闭").Shortcut(ui.Cmd|ui.Shift, ui.KeyW).Disabled(!hasTab).OnClick(c.closeAllTabs)
 
-	// Group 3: 编号最近文件列表 + 恢复最近关闭 + 打开全部最近文件 + 清除历史
 	if len(recent) > 0 {
-		menuSeparator(ctx, pal)
-		limit := len(recent)
-		if limit > 10 {
-			limit = 10
-		}
+		m.Separator()
+		limit := min(len(recent), 10)
 		for i := 0; i < limit; i++ {
 			item := recent[i]
-			label := fmt.Sprintf("%d: %s", i+1, item.Path)
-			if menuActionRow(ctx, pal, label, "", false).Clicked() {
-				c.menuFileOpen = false
-				c.openFilePath(item.Path)
-			}
+			label := fmt.Sprintf("%d: %s", i+1, item.Title)
+			m.Item(label).Subtitle(item.Path).OnClick(func() { c.openFilePath(item.Path) })
 		}
 	}
 
-	menuSeparator(ctx, pal)
+	m.Separator()
 
-	if menuActionRow(ctx, pal, "恢复最近关闭的文件", "Ctrl+Shift+T", !canReopen).Clicked() && canReopen {
-		c.menuFileOpen = false
-		c.reopenLastClosed()
-	}
-	if menuActionRow(ctx, pal, "打开全部最近文件", "", len(recent) == 0).Clicked() && len(recent) > 0 {
-		c.menuFileOpen = false
-		c.openAllRecentFiles(recent)
-	}
-	if menuActionRow(ctx, pal, "清除历史记录", "", len(recent) == 0).Clicked() && len(recent) > 0 {
-		c.menuFileOpen = false
+	m.Item("恢复最近关闭的文件").Shortcut(ui.Cmd|ui.Shift, ui.KeyT).Disabled(!canReopen).OnClick(c.reopenLastClosed)
+	m.Item("打开全部最近文件").Disabled(len(recent) == 0).OnClick(func() { c.openAllRecentFiles(recent) })
+	m.Item("清除历史记录").Disabled(len(recent) == 0).OnClick(func() {
 		if c.deps.Notepad != nil {
 			c.deps.Notepad.ClearRecentFiles()
-			c.refreshFromService()
+			c.refreshFromServiceSync()
 			c.toasts.Info(c.currentWindow(), "已清除最近文件历史")
 		}
-	}
+	})
 
-	menuSeparator(ctx, pal)
+	m.Separator()
 
-	if menuActionRow(ctx, pal, "退出窗口(X)", "Alt+F4", false).Clicked() {
-		c.menuFileOpen = false
+	m.Item("退出窗口(X)").OnClick(func() {
 		if win := c.currentWindow(); win != nil && !win.IsDestroyed() {
 			win.Close()
 		}
-	}
+	})
 }
 
-func (c *controller) renderEditMenu(ctx *ui.Context, pal *notepadPalette) {
+func (c *controller) buildEditMenu(m *ui.Menu) {
 	tab, hasTab := c.activeTabCopy()
-	if menuActionRow(ctx, pal, "复制全部文本", "", !hasTab || tab.Large).Clicked() && hasTab && !tab.Large {
-		c.menuEditOpen = false
-		if c.deps.CopyText != nil && c.deps.CopyText(c.activeContent) {
-			c.toasts.Success(c.currentWindow(), "已复制全部文本")
-		}
-	}
-	if tab.Large {
-		if menuActionRow(ctx, pal, "复制当前行", "", false).Clicked() {
-			c.menuEditOpen = false
-			if doc := c.ensureLargeState(tab); doc != nil && c.deps.CopyText != nil {
-				if line, _ := doc.LineText(c.large.selectedLine, false); c.deps.CopyText(line) {
-					c.toasts.Success(c.currentWindow(), fmt.Sprintf("已复制第 %d 行", c.large.selectedLine+1))
-				}
+	normal := hasTab && !tab.Large
+
+	if normal {
+		st := c.activeEditorState()
+		m.Item("撤销").Shortcut(ui.Cmd, ui.KeyZ).Disabled(st == nil || !st.Buffer.CanUndo()).OnClick(func() {
+			if st != nil {
+				st.Run(editor.Undo)
 			}
-		}
+		})
+		m.Item("重做").Shortcut(ui.Cmd|ui.Shift, ui.KeyZ).Disabled(st == nil || !st.Buffer.CanRedo()).OnClick(func() {
+			if st != nil {
+				st.Run(editor.Redo)
+			}
+		})
+		m.Separator()
+		m.Item("复制全部文本").OnClick(c.copyActiveContent)
+		m.Item("自动换行").Checked(tab.WordWrap).OnClick(c.toggleWordWrap)
+		m.Item("全部折叠").OnClick(func() {
+			if st != nil {
+				st.Run(editor.FoldAll)
+			}
+		})
+		m.Item("全部展开").OnClick(func() {
+			if st != nil {
+				st.Run(editor.UnfoldAll)
+			}
+		})
+		m.Separator()
+		m.Item("JSON 无损格式化").OnClick(c.formatActiveJSON)
+		m.Item("JSON 压缩").OnClick(c.minifyActiveJSON)
+		m.Item("SQL 格式化").OnClick(c.formatActiveSQL)
+		m.Item("SQL 压缩").OnClick(c.minifyActiveSQL)
+		m.Item("XML 格式化").OnClick(c.formatActiveXML)
+		m.Item("XML 压缩").OnClick(c.minifyActiveXML)
+		return
 	}
-	if menuCheckRow(ctx, pal, "自动换行", tab.WordWrap, !hasTab || tab.Large).Clicked() && hasTab && !tab.Large {
-		c.menuEditOpen = false
-		c.toggleWordWrap()
-	}
-	menuSeparator(ctx, pal)
-	if menuActionRow(ctx, pal, "JSON 无损格式化", "", !hasTab || tab.Large).Clicked() && hasTab && !tab.Large {
-		c.menuEditOpen = false
-		c.formatActiveJSON()
-	}
-	if menuActionRow(ctx, pal, "JSON 压缩", "", !hasTab || tab.Large).Clicked() && hasTab && !tab.Large {
-		c.menuEditOpen = false
-		c.minifyActiveJSON()
-	}
-	if menuActionRow(ctx, pal, "SQL 格式化", "", !hasTab || tab.Large).Clicked() && hasTab && !tab.Large {
-		c.menuEditOpen = false
-		c.formatActiveSQL()
-	}
-	if menuActionRow(ctx, pal, "SQL 压缩", "", !hasTab || tab.Large).Clicked() && hasTab && !tab.Large {
-		c.menuEditOpen = false
-		c.minifyActiveSQL()
-	}
-	if menuActionRow(ctx, pal, "XML 格式化", "", !hasTab || tab.Large).Clicked() && hasTab && !tab.Large {
-		c.menuEditOpen = false
-		c.formatActiveXML()
-	}
-	if menuActionRow(ctx, pal, "XML 压缩", "", !hasTab || tab.Large).Clicked() && hasTab && !tab.Large {
-		c.menuEditOpen = false
-		c.minifyActiveXML()
+
+	if hasTab && tab.Large {
+		m.Item("复制当前行").OnClick(c.copySelectedLargeLine)
+		m.Item("编辑当前行").OnClick(func() {
+			if doc := c.deps.Notepad.LargeDoc(tab.ID); doc != nil {
+				c.beginEditLargeLine(doc, int(c.largeSelLineSig.Peek()))
+			}
+		})
 	}
 }
 
-func (c *controller) renderSearchMenu(ctx *ui.Context, pal *notepadPalette) {
+func (c *controller) buildSearchMenu(m *ui.Menu) {
 	tab, hasTab := c.activeTabCopy()
-	if menuActionRow(ctx, pal, "查找...", "Ctrl+F", !hasTab).Clicked() && hasTab {
-		c.menuSearchOpen = false
-		c.findOpen = true
-		c.focusFindNext = true
-	}
-	if menuActionRow(ctx, pal, "下一个匹配", "Enter", !hasTab || c.findQuery == "").Clicked() && hasTab && c.findQuery != "" {
-		c.menuSearchOpen = false
+	m.Item("查找...").Shortcut(ui.Cmd, ui.KeyF).Disabled(!hasTab).OnClick(c.openFind)
+	m.Item("查找并替换...").Shortcut(ui.Cmd, ui.KeyH).Disabled(!hasTab || tab.Large).OnClick(c.openFindReplace)
+	m.Item("下一个匹配").Disabled(!hasTab).OnClick(func() {
 		if tab.Large {
 			c.jumpLargeFindMatch(1)
-		} else {
-			c.jumpFindMatch(1)
+		} else if st := c.activeEditorState(); st != nil {
+			st.Run(editor.FindNext)
 		}
-	}
-	if menuActionRow(ctx, pal, "上一个匹配", "", !hasTab || c.findQuery == "").Clicked() && hasTab && c.findQuery != "" {
-		c.menuSearchOpen = false
+	})
+	m.Item("上一个匹配").Disabled(!hasTab).OnClick(func() {
 		if tab.Large {
 			c.jumpLargeFindMatch(-1)
-		} else {
-			c.jumpFindMatch(-1)
+		} else if st := c.activeEditorState(); st != nil {
+			st.Run(editor.FindPrevious)
 		}
-	}
-	if tab.Large {
-		menuSeparator(ctx, pal)
-		if menuActionRow(ctx, pal, "跳转到行...", "Ctrl+G", false).Clicked() {
-			c.menuSearchOpen = false
-			c.large.gotoOpen = true
-			c.large.focusGotoNext = true
-		}
-	}
+	})
+	m.Separator()
+	m.Item("跳转到行...").Shortcut(ui.Cmd, ui.KeyG).Disabled(!hasTab).OnClick(c.openGoToLine)
 }
 
-func (c *controller) renderEncodingMenuItems(ctx *ui.Context, pal *notepadPalette, tab notepad.Tab, openFlag *bool) {
-	menuSectionLabel(ctx, pal, "转换为编码")
+func (c *controller) buildEncodingMenu(m *ui.Menu) {
+	tab, ok := c.activeTabCopy()
+	if !ok {
+		return
+	}
 	for _, enc := range notepad.AllEncodings {
 		enc := enc
-		if menuCheckRow(ctx, pal, string(enc), enc == tab.Encoding, false).Clicked() {
-			*openFlag = false
+		m.Item("转换为 " + string(enc)).Checked(enc == tab.Encoding).OnClick(func() {
 			c.convertActiveEncoding(enc)
-		}
+		})
 	}
 	if tab.FilePath != "" {
-		menuSeparator(ctx, pal)
-		menuSectionLabel(ctx, pal, "以编码重新打开")
-		for _, enc := range notepad.AllEncodings {
-			enc := enc
-			if menuActionRow(ctx, pal, "按 "+string(enc)+" 读取", "", false).Clicked() {
-				*openFlag = false
-				c.reloadActiveEncoding(enc)
+		m.Separator()
+		m.Submenu("以编码重新打开", func(sub *ui.Menu) {
+			for _, enc := range notepad.AllEncodings {
+				enc := enc
+				sub.Item("按 " + string(enc) + " 读取").OnClick(func() {
+					c.reloadActiveEncoding(enc)
+				})
 			}
-		}
+		})
 	}
-	menuSeparator(ctx, pal)
-	menuSectionLabel(ctx, pal, "换行符格式")
-	if menuCheckRow(ctx, pal, "Windows (CR LF)", tab.EOL == notepad.EOLCRLF, false).Clicked() {
-		*openFlag = false
-		c.setActiveEOL(notepad.EOLCRLF)
-	}
-	if menuCheckRow(ctx, pal, "Unix (LF)", tab.EOL == notepad.EOLLF, false).Clicked() {
-		*openFlag = false
-		c.setActiveEOL(notepad.EOLLF)
-	}
+	m.Separator()
+	m.Item("Windows (CR LF)").Checked(tab.EOL == notepad.EOLCRLF).OnClick(func() { c.setActiveEOL(notepad.EOLCRLF) })
+	m.Item("Unix (LF)").Checked(tab.EOL == notepad.EOLLF).OnClick(func() { c.setActiveEOL(notepad.EOLLF) })
+	m.Item("Mac (CR)").Checked(tab.EOL == notepad.EOLCR).OnClick(func() { c.setActiveEOL(notepad.EOLCR) })
 }
 
-func (c *controller) renderLanguageMenuItems(ctx *ui.Context, pal *notepadPalette, current notepad.Language, openFlag *bool) {
+func (c *controller) buildLanguageMenu(m *ui.Menu) {
+	tab, ok := c.activeTabCopy()
+	if !ok {
+		return
+	}
 	for _, lang := range notepad.AllLanguages {
 		lang := lang
-		if menuCheckRow(ctx, pal, langMenuLabel(lang), lang == current, false).Clicked() {
-			*openFlag = false
+		m.Item(langMenuLabel(lang)).Checked(lang == tab.Language).OnClick(func() {
 			c.setActiveLanguage(lang)
-		}
+		})
 	}
 }
 
-func (c *controller) renderSettingsModal(ctx *ui.Context, tk *theme.Tokens, pal *notepadPalette) {
-	if !c.assocStatusLoaded {
-		c.refreshShellAssocStatus()
+func (c *controller) buildRecentMenu(m *ui.Menu) {
+	recent := c.recentFilesSig.Peek()
+	if len(recent) == 0 {
+		m.Item("暂无最近打开记录").Disabled(true)
+		return
 	}
-	st := c.assocStatus
-	zoomPct := int((c.currentFontSize()/notepad.DefaultFontSize)*100 + 0.5)
-	curTheme := c.currentTheme()
+	limit := min(len(recent), 15)
+	for i := 0; i < limit; i++ {
+		item := recent[i]
+		m.Item(item.Title).Subtitle(item.Path).OnClick(func() {
+			c.openFilePath(item.Path)
+		})
+	}
+	m.Separator()
+	m.Item("清空最近记录").OnClick(func() {
+		if c.deps.Notepad != nil {
+			c.deps.Notepad.ClearRecentFiles()
+			c.refreshFromServiceSync()
+		}
+	})
+}
 
-	backdrop := ui.Column(ctx).
-		Absolute().
-		Top(0).Left(0).Right(0).Bottom(0).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Background(tk.BgMask)
+func (c *controller) mountSettingsDialog() {
+	ui.Dialog(c.settingsOpenSig, func(panel ui.Element) {
+		panel.Style(
+			s.Width(520),
+			s.Padding(20),
+			s.Gap(14),
+			s.Radius(10),
+			s.Background(npEditorBg),
+			s.BorderWidth(1),
+			s.BorderColor(npBorder),
+			s.Shadow(s.BoxShadow{Y: 14, Blur: 36, Color: s.RGBA(0, 0, 0, 0.22)}),
+		)
 
-	backdrop.Children(func() {
-		card := ui.Column(ctx).
-			Width(500).
-			Padding(20).
-			Gap(14).
-			Radius(10).
-			Background(pal.editorBg).
-			Border(1, pal.border)
+		// Header
+		ui.Row().Style(s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+			ui.Text("记事本设置").Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(npText), s.Grow(1))
+			npToolBtn(lucide.X(), "", false, func() { c.settingsOpenSig.Set(false) })
+		})
+		npDividerH()
 
-		card.Children(func() {
-			// Header
-			ui.Row(ctx).AlignItems(ui.Center).Children(func() {
-				ui.Text(ctx, "记事本设置").FontSize(15).FontWeight(700).TextColor(pal.text).Grow(1)
-				if toolBtn(ctx, pal, lucide.X(), "", false).Clicked() {
-					c.settingsModalOpen = false
-				}
-			})
-			notepadDividerH(ctx, pal)
-
-			// Section 1: Independent Theme Setting (default GitHub Light)
-			ui.Column(ctx).Gap(8).Children(func() {
-				ui.Text(ctx, "外观与主题").FontSize(13).FontWeight(600).TextColor(pal.textMuted)
-				ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.toolbarBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
-					ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-						ui.Text(ctx, "记事本独立配色").FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
-						ui.Text(ctx, "独立于方寸全局主题，默认 GitHub 亮色").FontSize(12).TextColor(pal.textMuted).SingleLine()
-					})
+		// Section 1: Independent Theme Setting
+		ui.Column().Style(s.Gap(8), s.AlignSelf(s.Stretch)).Children(func() {
+			ui.Text("外观与主题").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(npTextMuted))
+			ui.Row().Style(
+				s.Padding(8, 10), s.Gap(8), s.Radius(6),
+				s.Background(npToolbarBg), s.BorderWidth(1), s.BorderColor(npBorder),
+				s.Align(s.Center), s.AlignSelf(s.Stretch),
+			).Children(func() {
+				ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Text("记事本独立配色").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(npText), s.NoWrap(true))
+					ui.Text("独立于方寸全局主题，默认 GitHub 亮色").Style(s.FontSize(12), s.TextColor(npTextMuted), s.NoWrap(true))
+				})
+				ui.Dynamic(func() {
+					cur := c.themeSig.Get()
 					for _, opt := range []notepad.Theme{
 						notepad.ThemeGitHubLight,
 						notepad.ThemeGitHubDark,
 						notepad.ThemeFollowApp,
 					} {
 						opt := opt
-						if action.Button(ctx, opt.Label(), action.ButtonProps{
-							Size:    theme.Small,
-							Variant: boolButtonVariant(curTheme == opt),
-						}).Clicked() {
-							c.setTheme(opt)
-						}
+						mygoui.Button(opt.Label(), mygoui.ButtonProps{
+							Size:    mygoui.SizeSmall,
+							Variant: boolBtnVariant(cur == opt),
+							OnClick: func() { c.setTheme(opt) },
+						})
 					}
 				})
 			})
+		})
 
-			notepadDividerH(ctx, pal)
+		npDividerH()
 
-			// Section 2: Windows Shell Integration
-			ui.Column(ctx).Gap(8).Children(func() {
-				ui.Text(ctx, "系统打开方式与右键菜单").FontSize(13).FontWeight(600).TextColor(pal.textMuted)
+		// Section 2: Windows Shell Integration
+		ui.Column().Style(s.Gap(8), s.AlignSelf(s.Stretch)).Children(func() {
+			ui.Text("系统打开方式与右键菜单").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(npTextMuted))
+			ui.Dynamic(func() {
+				st := c.assocStatusSig.Get()
 				if !st.Supported {
-					ui.Text(ctx, "仅在 Windows 系统上支持注册资源管理器右键菜单与默认打开方式。").FontSize(12).TextColor(pal.textMuted)
-				} else {
-					ui.Row(ctx).Padding(8, 10).Gap(10).Radius(6).Background(pal.toolbarBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
-						ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-							ui.Text(ctx, "资源管理器右键菜单").FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
-							ui.Text(ctx, "任意文件右键显示「使用 Fancun 记事本打开」").FontSize(12).TextColor(pal.textMuted).SingleLine()
+					ui.Text("仅在 Windows 系统上支持注册资源管理器右键菜单与默认打开方式。").Style(s.FontSize(12), s.TextColor(npTextMuted))
+					return
+				}
+				ui.Column().Style(s.Gap(8), s.AlignSelf(s.Stretch)).Children(func() {
+					ui.Row().Style(
+						s.Padding(8, 10), s.Gap(10), s.Radius(6),
+						s.Background(npToolbarBg), s.BorderWidth(1), s.BorderColor(npBorder),
+						s.Align(s.Center), s.AlignSelf(s.Stretch),
+					).Children(func() {
+						ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+							ui.Text("资源管理器右键菜单").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(npText), s.NoWrap(true))
+							ui.Text("任意文件右键显示「使用 Fancun 记事本打开」").Style(s.FontSize(12), s.TextColor(npTextMuted), s.NoWrap(true))
 						})
 						label := "启用"
-						variant := action.Primary
+						variant := mygoui.BtnPrimary
 						if st.ContextMenuRegistered {
 							label = "移除"
-							variant = action.Default
+							variant = mygoui.BtnDefault
 						}
-						if action.Button(ctx, label, action.ButtonProps{Size: theme.Small, Variant: variant}).Clicked() {
-							c.toggleContextMenuAssoc()
-						}
+						mygoui.Button(label, mygoui.ButtonProps{
+							Size:    mygoui.SizeSmall,
+							Variant: variant,
+							OnClick: c.toggleContextMenuAssoc,
+						})
 					})
 
-					ui.Row(ctx).Padding(8, 10).Gap(10).Radius(6).Background(pal.toolbarBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
-						ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-							ui.Text(ctx, "打开方式 / 默认应用注册").FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
-							ui.Text(ctx, "注册到 Windows「打开方式」与「默认应用」列表").FontSize(12).TextColor(pal.textMuted).SingleLine()
+					ui.Row().Style(
+						s.Padding(8, 10), s.Gap(10), s.Radius(6),
+						s.Background(npToolbarBg), s.BorderWidth(1), s.BorderColor(npBorder),
+						s.Align(s.Center), s.AlignSelf(s.Stretch),
+					).Children(func() {
+						ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+							ui.Text("打开方式 / 默认应用注册").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(npText), s.NoWrap(true))
+							ui.Text("注册到 Windows「打开方式」与「默认应用」列表").Style(s.FontSize(12), s.TextColor(npTextMuted), s.NoWrap(true))
 						})
 						label := "注册"
-						variant := action.Primary
+						variant := mygoui.BtnPrimary
 						if st.DefaultAppRegistered {
 							label = "移除"
-							variant = action.Default
+							variant = mygoui.BtnDefault
 						}
-						if action.Button(ctx, label, action.ButtonProps{Size: theme.Small, Variant: variant}).Clicked() {
-							c.toggleDefaultAppAssoc()
-						}
+						mygoui.Button(label, mygoui.ButtonProps{
+							Size:    mygoui.SizeSmall,
+							Variant: variant,
+							OnClick: c.toggleDefaultAppAssoc,
+						})
 					})
 
-					ui.Row(ctx).Gap(8).AlignItems(ui.Center).Children(func() {
-						if action.Button(ctx, "打开 Windows 默认应用设置", action.ButtonProps{
-							Size:    theme.Small,
-							Variant: action.Default,
-						}).Clicked() {
-							if !st.DefaultAppRegistered {
-								_ = notepad.RegisterShellIntegration("", "", false, true)
-								c.refreshShellAssocStatus()
+					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+						mygoui.Button("打开 Windows 默认应用设置", mygoui.ButtonProps{
+							Size:    mygoui.SizeSmall,
+							Variant: mygoui.BtnDefault,
+							OnClick: func() {
+								if !st.DefaultAppRegistered {
+									_ = notepad.RegisterShellIntegration("", "", false, true)
+									c.refreshShellAssocStatus()
+								}
+								c.openExternalURL("ms-settings:defaultapps")
+							},
+						})
+						ui.Text("可在系统设置中将 .txt/.md/.json/.sql 等设为默认").Style(s.FontSize(11), s.TextColor(npTextMuted), s.NoWrap(true), s.Ellipsis("…"), s.Grow(1), s.MinWidth(0))
+					})
+				})
+			})
+		})
+
+		npDividerH()
+
+		// Section 3: Editor Defaults
+		ui.Column().Style(s.Gap(8), s.AlignSelf(s.Stretch)).Children(func() {
+			ui.Text("编辑与显示").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(npTextMuted))
+
+			// Font size control
+			ui.Row().Style(
+				s.Padding(8, 10), s.Gap(8), s.Radius(6),
+				s.Background(npToolbarBg), s.BorderWidth(1), s.BorderColor(npBorder),
+				s.Align(s.Center), s.AlignSelf(s.Stretch),
+			).Children(func() {
+				ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+					ui.Text("正文字号（支持 Ctrl + 滚轮缩放）").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(npText), s.NoWrap(true))
+					ui.Text(func() string {
+						fs := c.fontSizeSig.Get()
+						pct := int((fs/notepad.DefaultFontSize)*100 + 0.5)
+						return fmt.Sprintf("当前 %.0f px（%d%%）", fs, pct)
+					}).Style(s.FontSize(12), s.TextColor(npTextMuted), s.NoWrap(true))
+				})
+				mygoui.Button("A-", mygoui.ButtonProps{Size: mygoui.SizeSmall, Variant: mygoui.BtnDefault, OnClick: func() { c.adjustFontSize(-1) }})
+				mygoui.Button("100%", mygoui.ButtonProps{Size: mygoui.SizeSmall, Variant: mygoui.BtnDefault, OnClick: c.resetFontSize})
+				mygoui.Button("A+", mygoui.ButtonProps{Size: mygoui.SizeSmall, Variant: mygoui.BtnDefault, OnClick: func() { c.adjustFontSize(1) }})
+			})
+
+			// Default word wrap
+			ui.Row().Style(
+				s.Padding(8, 10), s.Gap(8), s.Radius(6),
+				s.Background(npToolbarBg), s.BorderWidth(1), s.BorderColor(npBorder),
+				s.Align(s.Center), s.AlignSelf(s.Stretch),
+			).Children(func() {
+				ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+					ui.Text("新建/打开标签默认自动换行").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(npText), s.NoWrap(true))
+					ui.Text("影响之后新建和打开的标签页").Style(s.FontSize(12), s.TextColor(npTextMuted), s.NoWrap(true))
+				})
+				ui.Dynamic(func() {
+					on := c.defaultWordWrapSig.Get()
+					label := "已关闭"
+					variant := mygoui.BtnDefault
+					if on {
+						label = "已开启"
+						variant = mygoui.BtnPrimary
+					}
+					mygoui.Button(label, mygoui.ButtonProps{
+						Size:    mygoui.SizeSmall,
+						Variant: variant,
+						OnClick: func() {
+							next := !c.defaultWordWrapSig.Peek()
+							c.defaultWordWrapSig.Set(next)
+							if c.deps.Notepad != nil {
+								c.deps.Notepad.SetDefaultWordWrap(next)
 							}
-							c.openExternalURL("ms-settings:defaultapps")
-						}
-						ui.Text(ctx, "可在系统设置中将 .txt/.md/.json/.sql 等设为默认").FontSize(11).TextColor(pal.textMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+						},
 					})
-				}
-			})
-
-			notepadDividerH(ctx, pal)
-
-			// Section 3: Editor Defaults
-			ui.Column(ctx).Gap(8).Children(func() {
-				ui.Text(ctx, "编辑与显示").FontSize(13).FontWeight(600).TextColor(pal.textMuted)
-
-				// Font size control
-				ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.toolbarBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
-					ui.Column(ctx).Gap(2).Grow(1).Children(func() {
-						ui.Text(ctx, "正文字号（支持 Ctrl + 滚轮缩放）").FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
-						ui.Text(ctx, fmt.Sprintf("当前 %.0f px（%d%%）", c.currentFontSize(), zoomPct)).FontSize(12).TextColor(pal.textMuted).SingleLine()
-					})
-					if action.Button(ctx, "A-", action.ButtonProps{Size: theme.Small, Variant: action.Default}).Clicked() {
-						c.adjustFontSize(-1)
-					}
-					if action.Button(ctx, "100%", action.ButtonProps{Size: theme.Small, Variant: action.Default}).Clicked() {
-						c.resetFontSize()
-					}
-					if action.Button(ctx, "A+", action.ButtonProps{Size: theme.Small, Variant: action.Default}).Clicked() {
-						c.adjustFontSize(1)
-					}
-				})
-
-				// Default word wrap for new tabs
-				ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.toolbarBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
-					ui.Column(ctx).Gap(2).Grow(1).Children(func() {
-						ui.Text(ctx, "新建标签默认自动换行").FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
-						ui.Text(ctx, "影响之后新建的标签页").FontSize(12).TextColor(pal.textMuted).SingleLine()
-					})
-					wrapLabel := "已关闭"
-					wrapVar := action.Default
-					if c.defaultWordWrap {
-						wrapLabel = "已开启"
-						wrapVar = action.Primary
-					}
-					if action.Button(ctx, wrapLabel, action.ButtonProps{Size: theme.Small, Variant: wrapVar}).Clicked() {
-						c.defaultWordWrap = !c.defaultWordWrap
-						if c.deps.Notepad != nil {
-							c.deps.Notepad.SetDefaultWordWrap(c.defaultWordWrap)
-						}
-					}
-				})
-
-				// Default EOL for new tabs
-				ui.Row(ctx).Padding(8, 10).Gap(8).Radius(6).Background(pal.toolbarBg).Border(1, pal.border).AlignItems(ui.Center).Children(func() {
-					ui.Column(ctx).Gap(2).Grow(1).Children(func() {
-						ui.Text(ctx, "新建标签默认换行符").FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
-						ui.Text(ctx, c.defaultEOL.Label()).FontSize(12).TextColor(pal.textMuted).SingleLine()
-					})
-					if action.Button(ctx, "CR LF", action.ButtonProps{
-						Size:    theme.Small,
-						Variant: boolButtonVariant(c.defaultEOL == notepad.EOLCRLF),
-					}).Clicked() {
-						c.defaultEOL = notepad.EOLCRLF
-						if c.deps.Notepad != nil {
-							c.deps.Notepad.SetDefaultEOL(notepad.EOLCRLF)
-						}
-					}
-					if action.Button(ctx, "LF", action.ButtonProps{
-						Size:    theme.Small,
-						Variant: boolButtonVariant(c.defaultEOL == notepad.EOLLF),
-					}).Clicked() {
-						c.defaultEOL = notepad.EOLLF
-						if c.deps.Notepad != nil {
-							c.deps.Notepad.SetDefaultEOL(notepad.EOLLF)
-						}
-					}
 				})
 			})
 
-			ui.Row(ctx).Justify(ui.End).Children(func() {
-				if action.Button(ctx, "完成", action.ButtonProps{Size: theme.Small, Variant: action.Primary}).Clicked() {
-					c.settingsModalOpen = false
-				}
+			// Default EOL
+			ui.Row().Style(
+				s.Padding(8, 10), s.Gap(8), s.Radius(6),
+				s.Background(npToolbarBg), s.BorderWidth(1), s.BorderColor(npBorder),
+				s.Align(s.Center), s.AlignSelf(s.Stretch),
+			).Children(func() {
+				ui.Column().Style(s.Gap(2), s.Grow(1)).Children(func() {
+					ui.Text("新建标签默认换行符").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(npText), s.NoWrap(true))
+					ui.Text(func() string { return c.defaultEOLSig.Get().Label() }).Style(s.FontSize(12), s.TextColor(npTextMuted), s.NoWrap(true))
+				})
+				ui.Dynamic(func() {
+					cur := c.defaultEOLSig.Get()
+					mygoui.Button("CR LF", mygoui.ButtonProps{
+						Size:    mygoui.SizeSmall,
+						Variant: boolBtnVariant(cur == notepad.EOLCRLF),
+						OnClick: func() {
+							c.defaultEOLSig.Set(notepad.EOLCRLF)
+							if c.deps.Notepad != nil {
+								c.deps.Notepad.SetDefaultEOL(notepad.EOLCRLF)
+							}
+						},
+					})
+					mygoui.Button("LF", mygoui.ButtonProps{
+						Size:    mygoui.SizeSmall,
+						Variant: boolBtnVariant(cur == notepad.EOLLF),
+						OnClick: func() {
+							c.defaultEOLSig.Set(notepad.EOLLF)
+							if c.deps.Notepad != nil {
+								c.deps.Notepad.SetDefaultEOL(notepad.EOLLF)
+							}
+						},
+					})
+				})
+			})
+		})
+
+		ui.Row().Style(s.Justify(s.End), s.AlignSelf(s.Stretch)).Children(func() {
+			mygoui.Button("完成", mygoui.ButtonProps{
+				Size:    mygoui.SizeSmall,
+				Variant: mygoui.BtnPrimary,
+				OnClick: func() { c.settingsOpenSig.Set(false) },
 			})
 		})
 	})
 }
 
-func (c *controller) renderRenameModal(ctx *ui.Context, tk *theme.Tokens, pal *notepadPalette) {
-	backdrop := ui.Column(ctx).
-		Absolute().
-		Top(0).Left(0).Right(0).Bottom(0).
-		AlignItems(ui.Center).
-		Justify(ui.Center).
-		Background(tk.BgMask)
+func (c *controller) mountRenameDialog() {
+	ui.Dialog(c.renameOpenSig, func(panel ui.Element) {
+		panel.Style(
+			s.Width(380),
+			s.Padding(18),
+			s.Gap(12),
+			s.Radius(10),
+			s.Background(npEditorBg),
+			s.BorderWidth(1),
+			s.BorderColor(npBorder),
+			s.Shadow(s.BoxShadow{Y: 14, Blur: 36, Color: s.RGBA(0, 0, 0, 0.22)}),
+		)
 
-	backdrop.Children(func() {
-		ui.Column(ctx).
-			Width(380).
-			Padding(18).
-			Gap(12).
-			Radius(10).
-			Background(pal.editorBg).
-			Border(1, pal.border).
-			Children(func() {
-				ui.Text(ctx, "重命名文件").FontSize(15).FontWeight(700).TextColor(pal.text)
-				inp := field.Input(ctx, &c.renameDraft, field.InputProps{
-					Placeholder: "输入新文件名…",
-					Size:        theme.Small,
-				}).AlignSelf(ui.Stretch)
-				if c.focusRenameNext {
-					inp.Focus()
-					c.focusRenameNext = false
-				}
-				if inp.Submitted() {
-					c.commitRename()
-				}
-				ui.Row(ctx).Gap(8).Justify(ui.End).Children(func() {
-					if action.Button(ctx, "取消", action.ButtonProps{Size: theme.Small, Variant: action.Default}).Clicked() {
-						c.renameModalOpen = false
-					}
-					if action.Button(ctx, "确定", action.ButtonProps{Size: theme.Small, Variant: action.Primary}).Clicked() {
-						c.commitRename()
-					}
-				})
+		ui.Text("重命名文件").Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(npText))
+		ui.TextInput(c.renameDraftSig).
+			Placeholder("输入新文件名…").
+			OnSubmit(c.commitRename).
+			Style(s.AlignSelf(s.Stretch), s.Height(30), s.FontSize(13))
+
+		ui.Row().Style(s.Gap(8), s.Justify(s.End), s.AlignSelf(s.Stretch)).Children(func() {
+			mygoui.Button("取消", mygoui.ButtonProps{
+				Size:    mygoui.SizeSmall,
+				Variant: mygoui.BtnDefault,
+				OnClick: func() { c.renameOpenSig.Set(false) },
 			})
+			mygoui.Button("确定", mygoui.ButtonProps{
+				Size:    mygoui.SizeSmall,
+				Variant: mygoui.BtnPrimary,
+				OnClick: c.commitRename,
+			})
+		})
 	})
 }
 
+func (c *controller) refreshShellAssocStatus() {
+	c.assocStatusSig.Set(notepad.QueryShellIntegration())
+}
+
 func (c *controller) toggleContextMenuAssoc() {
+	st := c.assocStatusSig.Peek()
 	var err error
-	if c.assocStatus.ContextMenuRegistered {
+	if st.ContextMenuRegistered {
 		err = notepad.UnregisterShellIntegration(true, false)
 	} else {
 		err = notepad.RegisterShellIntegration("", "", true, false)
@@ -907,7 +711,7 @@ func (c *controller) toggleContextMenuAssoc() {
 		return
 	}
 	c.refreshShellAssocStatus()
-	if c.assocStatus.ContextMenuRegistered {
+	if c.assocStatusSig.Peek().ContextMenuRegistered {
 		c.toasts.Success(c.currentWindow(), "已添加右键「使用 Fancun 记事本打开」")
 	} else {
 		c.toasts.Info(c.currentWindow(), "已移除右键菜单入口")
@@ -915,8 +719,9 @@ func (c *controller) toggleContextMenuAssoc() {
 }
 
 func (c *controller) toggleDefaultAppAssoc() {
+	st := c.assocStatusSig.Peek()
 	var err error
-	if c.assocStatus.DefaultAppRegistered {
+	if st.DefaultAppRegistered {
 		err = notepad.UnregisterShellIntegration(false, true)
 	} else {
 		err = notepad.RegisterShellIntegration("", "", false, true)
@@ -926,7 +731,7 @@ func (c *controller) toggleDefaultAppAssoc() {
 		return
 	}
 	c.refreshShellAssocStatus()
-	if c.assocStatus.DefaultAppRegistered {
+	if c.assocStatusSig.Peek().DefaultAppRegistered {
 		c.toasts.Success(c.currentWindow(), "已注册到 Windows 打开方式与默认应用")
 	} else {
 		c.toasts.Info(c.currentWindow(), "已取消默认应用注册")
@@ -982,7 +787,15 @@ func (c *controller) saveAllTabs() {
 		c.toasts.Error(c.currentWindow(), "全部保存失败："+err.Error())
 		return
 	}
-	c.refreshFromService()
+	// Mark all saved disk-backed buffers clean in editor state.
+	for _, tab := range c.deps.Notepad.Snapshot().Tabs {
+		if !tab.Dirty && tab.FilePath != "" {
+			if te := c.tabEditorFor(tab.ID); te != nil {
+				te.markSaved()
+			}
+		}
+	}
+	c.refreshFromServiceSync()
 	switch {
 	case saved > 0 && skipped > 0:
 		c.toasts.Success(c.currentWindow(), fmt.Sprintf("已保存 %d 个文件（跳过 %d 个未命名草稿）", saved, skipped))
@@ -999,7 +812,7 @@ func (c *controller) reopenLastClosed() {
 	if c.deps.Notepad == nil {
 		return
 	}
-	_, ok, err := c.deps.Notepad.ReopenLastClosed()
+	tab, ok, err := c.deps.Notepad.ReopenLastClosed()
 	if err != nil {
 		c.toasts.Error(c.currentWindow(), "恢复文件失败："+err.Error())
 		return
@@ -1008,25 +821,26 @@ func (c *controller) reopenLastClosed() {
 		c.toasts.Info(c.currentWindow(), "没有可恢复的最近关闭文件")
 		return
 	}
-	c.refreshFromService()
+	if tab.FilePath != "" {
+		recordOSRecentDocument(tab.FilePath)
+	}
+	c.refreshFromServiceSync()
 }
 
 func (c *controller) openAllRecentFiles(recent []notepad.RecentFile) {
 	if c.deps.Notepad == nil || len(recent) == 0 {
 		return
 	}
-	limit := len(recent)
-	if limit > 10 {
-		limit = 10
-	}
+	limit := min(len(recent), 10)
 	opened := 0
 	for i := 0; i < limit; i++ {
-		if _, err := c.deps.Notepad.OpenFile(recent[i].Path); err == nil {
+		if tab, err := c.deps.Notepad.OpenFile(recent[i].Path); err == nil {
+			recordOSRecentDocument(tab.FilePath)
 			opened++
 		}
 	}
 	if opened > 0 {
-		c.refreshFromService()
+		c.refreshFromServiceSync()
 		c.toasts.Success(c.currentWindow(), fmt.Sprintf("已打开 %d 个最近文件", opened))
 	} else {
 		c.toasts.Warning(c.currentWindow(), "最近文件均无法打开")
@@ -1034,23 +848,24 @@ func (c *controller) openAllRecentFiles(recent []notepad.RecentFile) {
 }
 
 func (c *controller) openRenameModal(tab notepad.Tab) {
-	c.renameTabID = tab.ID
-	c.renameDraft = tab.Title
-	c.renameModalOpen = true
-	c.focusRenameNext = true
+	c.renameTabIDSig.Set(tab.ID)
+	c.renameDraftSig.Set(tab.Title)
+	c.renameOpenSig.Set(true)
 }
 
 func (c *controller) commitRename() {
 	if c.deps.Notepad == nil {
-		c.renameModalOpen = false
+		c.renameOpenSig.Set(false)
 		return
 	}
-	if _, err := c.deps.Notepad.RenameTab(c.renameTabID, c.renameDraft); err != nil {
+	tabID := c.renameTabIDSig.Peek()
+	draft := c.renameDraftSig.Peek()
+	if _, err := c.deps.Notepad.RenameTab(tabID, draft); err != nil {
 		c.toasts.Error(c.currentWindow(), "重命名失败："+err.Error())
 		return
 	}
-	c.renameModalOpen = false
-	c.refreshFromService()
+	c.renameOpenSig.Set(false)
+	c.refreshFromServiceSync()
 	c.toasts.Success(c.currentWindow(), "已重命名")
 }
 
@@ -1060,14 +875,18 @@ func (c *controller) setActiveEOL(eol notepad.EOL) {
 		return
 	}
 	if updated, ok := c.deps.Notepad.SetEOL(tab.ID, eol); ok {
-		c.replaceCachedTab(updated)
+		if te := c.tabEditorFor(tab.ID); te != nil {
+			te.metaDirty = true
+		}
+		c.replaceTabInCacheUI(updated)
+		c.updateWindowTitleAndEdited()
 		c.toasts.Info(c.currentWindow(), "换行符已切换为 "+eol.Label())
 	}
 }
 
-func boolButtonVariant(active bool) action.ButtonVariant {
+func boolBtnVariant(active bool) mygoui.ButtonVariant {
 	if active {
-		return action.Primary
+		return mygoui.BtnPrimary
 	}
-	return action.Default
+	return mygoui.BtnDefault
 }

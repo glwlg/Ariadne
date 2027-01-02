@@ -1,9 +1,12 @@
 package workflows
 
 import (
+	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,7 +22,9 @@ import (
 )
 
 var workflowIDPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
-var placeholderPattern = regexp.MustCompile(`\{([^{}]+)\}`)
+var simpleIdentifierPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_-]*$`)
+
+var defaultRunTimeout = 30 * time.Second
 
 var workflowKeywords = map[string]bool{
 	"wf":       true,
@@ -34,10 +39,45 @@ var allowedVariables = map[string]bool{
 	"clipboard": true,
 	"input":     true,
 	"prev":      true,
+	"date":      true,
+	"time":      true,
+	"uuid":      true,
+}
+
+// knownCommandKeywords mirrors built-in Fancun plugin keywords for live editor diagnostics.
+var knownCommandKeywords = map[string]bool{
+	"c": true, "calc": true, "calculate": true,
+	"t": true, "ts": true, "time": true, "timestamp": true,
+	"b": true, "base64": true, "b64": true,
+	"h": true, "hash": true,
+	"j": true, "json": true,
+	"jd": true, "jsondiff": true, "jsoncompare": true, "json对比": true,
+	"api": true, "http": true, "接口": true, "接口测试": true, "apitest": true,
+	"note": true, "notepad": true, "记事本": true, "草稿": true, "markdown": true, "md": true,
+	"disk": true, "space": true, "radar": true, "du": true, "磁盘": true, "磁盘雷达": true, "空间": true, "缓存": true, "清理": true, "spacesniffer": true,
+	"img": true, "view": true, "viewer": true, "image": true, "photo": true, "pic": true, "看图": true, "图片": true, "imageglass": true,
+	"doc": true, "docs": true, "workdocs": true, "wendang": true, "工作文档": true, "文档": true, "脱敏": true, "mcp": true,
+	"u": true, "url": true,
+	"uuid": true, "guid": true,
+	"launch": true, "start": true, "启动项": true,
+	"qr": true, "qrcode": true,
+	"qrscan": true, "scanqr": true, "识别二维码": true, "二维码识别": true,
+	"sys": true, "system": true,
+	"hosts": true, "host": true,
+	"clip": true, "clipboard": true,
+	"shot": true, "screenshot": true, "screen": true, "region": true, "截图": true, "区域截图": true,
+	"cap": true, "capture": true, "截图历史": true, "捕获历史": true,
+	"net": true, "network": true, "traffic": true, "网速": true, "网络监控": true,
+	"airplay": true, "uxplay": true, "mirror": true, "投屏": true, "手机投屏": true, "iphone": true,
 }
 
 type CommandExecutor interface {
 	Execute(keyword string, query string) []contracts.SearchResult
+}
+
+// ContextCommandExecutor is an optional extension of CommandExecutor that supports cancellation and deadlines.
+type ContextCommandExecutor interface {
+	ExecuteContext(ctx context.Context, keyword string, query string) []contracts.SearchResult
 }
 
 type Step struct {
@@ -50,7 +90,28 @@ type Workflow struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Steps       []Step `json:"steps"`
+	Enabled     bool   `json:"enabled"`
 	UpdatedAt   int64  `json:"updatedAt,omitempty"`
+}
+
+// UnmarshalJSON defaults Enabled to true when absent in legacy JSON payloads.
+func (w *Workflow) UnmarshalJSON(data []byte) error {
+	type alias Workflow
+	aux := struct {
+		*alias
+		Enabled *bool `json:"enabled"`
+	}{
+		alias: (*alias)(w),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.Enabled == nil {
+		w.Enabled = true
+	} else {
+		w.Enabled = *aux.Enabled
+	}
+	return nil
 }
 
 type Status struct {
@@ -152,7 +213,7 @@ func (s *Service) Search(query string) []contracts.SearchResult {
 	results := make([]contracts.SearchResult, 0, len(workflows))
 	first, input := splitFirst(needle)
 	for _, workflow := range workflows {
-		if len(workflow.Steps) == 0 {
+		if !workflow.Enabled || len(workflow.Steps) == 0 {
 			continue
 		}
 		actionInput := ""
@@ -196,6 +257,7 @@ func (s *Service) NewWorkflow() Status {
 		Name:        "新工作流",
 		Description: "描述这个命令链的用途",
 		Steps:       []Step{{Command: "hash {input}", Pick: "MD5"}},
+		Enabled:     true,
 		UpdatedAt:   time.Now().Unix(),
 	})
 	sortWorkflows(s.workflows)
@@ -209,12 +271,42 @@ func (s *Service) NewWorkflow() Status {
 func (s *Service) Upsert(next Workflow) Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.upsertLocked("", next)
+}
 
+// Rename saves next while renaming originalID to next.ID atomically.
+// If originalID differs from next.ID and next.ID already exists, it fails with a collision error
+// rather than overwriting the existing workflow.
+func (s *Service) Rename(originalID string, next Workflow) Status {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.upsertLocked(originalID, next)
+}
+
+func (s *Service) upsertLocked(originalID string, next Workflow) Status {
 	normalized, ok := normalizeWorkflow(next)
 	if !ok {
 		s.lastSaveError = "工作流 ID、名称或步骤无效"
 		return s.statusLocked()
 	}
+	oldID := strings.TrimSpace(strings.ToLower(originalID))
+	if oldID != "" && oldID != normalized.ID {
+		for _, wf := range s.workflows {
+			if wf.ID == normalized.ID {
+				s.lastSaveError = fmt.Sprintf("工作流 ID %q 已存在，无法重命名覆盖", normalized.ID)
+				return s.statusLocked()
+			}
+		}
+		filtered := make([]Workflow, 0, len(s.workflows))
+		for _, wf := range s.workflows {
+			if wf.ID != oldID {
+				filtered = append(filtered, wf)
+			}
+		}
+		s.workflows = filtered
+		s.removed[oldID] = true
+	}
+
 	normalized.UpdatedAt = time.Now().Unix()
 
 	replaced := false
@@ -230,6 +322,35 @@ func (s *Service) Upsert(next Workflow) Status {
 	}
 	delete(s.removed, normalized.ID)
 	sortWorkflows(s.workflows)
+	s.lastSaveError = ""
+	if err := s.saveLocked(); err != nil {
+		s.lastSaveError = err.Error()
+	}
+	return s.statusLocked()
+}
+
+// SetEnabled updates and persists a workflow's Enabled state in SQLite.
+func (s *Service) SetEnabled(id string, enabled bool) Status {
+	id = strings.TrimSpace(strings.ToLower(id))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == "" {
+		s.lastSaveError = "缺少工作流 ID"
+		return s.statusLocked()
+	}
+	found := false
+	for i := range s.workflows {
+		if s.workflows[i].ID == id {
+			s.workflows[i].Enabled = enabled
+			s.workflows[i].UpdatedAt = time.Now().Unix()
+			found = true
+			break
+		}
+	}
+	if !found {
+		s.lastSaveError = "未找到对应工作流"
+		return s.statusLocked()
+	}
 	s.lastSaveError = ""
 	if err := s.saveLocked(); err != nil {
 		s.lastSaveError = err.Error()
@@ -336,7 +457,18 @@ func (s *Service) ImportData(raw string) ImportResult {
 	return ImportResult{OK: true, Message: fmt.Sprintf("已导入 %d 个工作流", imported), ImportedCount: imported, Status: s.statusLocked()}
 }
 
+// Run executes a workflow with a default timeout via RunContext.
 func (s *Service) Run(request RunRequest) RunResult {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultRunTimeout)
+	defer cancel()
+	return s.RunContext(ctx, request)
+}
+
+// RunContext executes a workflow honoring context cancellation and deadlines.
+func (s *Service) RunContext(ctx context.Context, request RunRequest) RunResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	workflowID := strings.TrimSpace(strings.ToLower(request.WorkflowID))
 	if workflowID == "" {
 		return RunResult{OK: false, Message: "缺少工作流 ID"}
@@ -345,16 +477,23 @@ func (s *Service) Run(request RunRequest) RunResult {
 	if !ok {
 		return RunResult{OK: false, Message: "未找到对应工作流", WorkflowID: workflowID}
 	}
+	if !workflow.Enabled {
+		return RunResult{OK: false, Message: "工作流已停用", WorkflowID: workflow.ID, WorkflowName: workflow.Name}
+	}
 	if s.executor == nil {
 		return RunResult{OK: false, Message: "工作流执行器未接入", WorkflowID: workflow.ID, WorkflowName: workflow.Name}
 	}
 
-	context := map[string]string{
+	now := time.Now()
+	vars := map[string]string{
 		"clipboard": strings.TrimSpace(request.ClipboardText),
 		"input":     strings.TrimSpace(request.Input),
 		"prev":      "",
+		"date":      now.Format("2006-01-02"),
+		"time":      now.Format("15:04:05"),
+		"uuid":      generateUUIDv4(),
 	}
-	if risks := workflowRiskReasons(workflow, context); len(risks) > 0 && !request.Confirmed {
+	if risks := workflowRiskReasons(workflow, vars); len(risks) > 0 && !request.Confirmed {
 		return RunResult{
 			OK:                   false,
 			Message:              "工作流包含高风险步骤，需要再次确认",
@@ -366,6 +505,12 @@ func (s *Service) Run(request RunRequest) RunResult {
 	}
 	steps := make([]StepRun, 0, len(workflow.Steps))
 	for index, step := range workflow.Steps {
+		if err := ctx.Err(); err != nil {
+			msg := contextFailureMessage(err)
+			steps = append(steps, StepRun{Index: index + 1, Command: step.Command, Pick: step.Pick, Message: msg})
+			return failedRun(workflow, msg, steps)
+		}
+
 		run := StepRun{Index: index + 1, Command: step.Command, Pick: step.Pick}
 		unknown := unknownPlaceholders(step.Command + " " + step.Pick)
 		if len(unknown) > 0 {
@@ -374,7 +519,7 @@ func (s *Service) Run(request RunRequest) RunResult {
 			return failedRun(workflow, "工作流失败: 第"+strconv.Itoa(index+1)+"步包含未知变量", steps)
 		}
 
-		rendered := renderTemplate(step.Command, context)
+		rendered := renderTemplate(step.Command, vars)
 		run.RenderedCommand = rendered
 		keyword, args := splitFirst(rendered)
 		if keyword == "" {
@@ -388,12 +533,54 @@ func (s *Service) Run(request RunRequest) RunResult {
 			return failedRun(workflow, "工作流失败: 第"+strconv.Itoa(index+1)+"步禁止递归工作流", steps)
 		}
 
-		results := s.executor.Execute(keyword, args)
-		chosen := pickResult(results, renderTemplate(step.Pick, context))
-		if chosen == nil {
-			run.Message = "未匹配到结果"
+		// Re-evaluate risk rules AFTER rendering EVERY step to catch dynamic {prev} injection
+		// and variable-controlled command keywords.
+		if !request.Confirmed {
+			if reason := stepRenderedRiskReason(step.Command, keyword, args); reason != "" {
+				stepReason := "第 " + strconv.Itoa(index+1) + " 步: " + reason
+				run.Message = "高风险步骤需要确认: " + reason
+				steps = append(steps, run)
+				return RunResult{
+					OK:                   false,
+					Message:              "工作流包含高风险步骤，需要再次确认",
+					WorkflowID:           workflow.ID,
+					WorkflowName:         workflow.Name,
+					Steps:                steps,
+					RequiresConfirmation: true,
+					RiskReasons:          []string{stepReason},
+				}
+			}
+		}
+
+		results, execErr := s.executeStep(ctx, keyword, args)
+		if execErr != nil {
+			msg := contextFailureMessage(execErr)
+			run.Message = msg
 			steps = append(steps, run)
-			return failedRun(workflow, "工作流失败: 第"+strconv.Itoa(index+1)+"步未匹配到结果", steps)
+			return failedRun(workflow, msg, steps)
+		}
+
+		if errMsg, failed := resultsOnlyErrors(results); failed {
+			run.Message = errMsg
+			steps = append(steps, run)
+			return failedRun(workflow, "工作流失败: 第"+strconv.Itoa(index+1)+"步 "+errMsg, steps)
+		}
+
+		renderedPick := renderTemplate(step.Pick, vars)
+		chosen := pickResult(results, renderedPick)
+		if chosen == nil {
+			if strings.TrimSpace(renderedPick) != "" {
+				run.Message = fmt.Sprintf("未匹配到标题包含 %q 的结果", renderedPick)
+			} else {
+				run.Message = "未匹配到结果"
+			}
+			steps = append(steps, run)
+			return failedRun(workflow, "工作流失败: 第"+strconv.Itoa(index+1)+"步"+run.Message, steps)
+		}
+		if errMsg, isErr := resultErrorOrDisabledReason(*chosen); isErr {
+			run.Message = errMsg
+			steps = append(steps, run)
+			return failedRun(workflow, "工作流失败: 第"+strconv.Itoa(index+1)+"步 "+errMsg, steps)
 		}
 		if risks := resultRiskReasons(*chosen); len(risks) > 0 && !request.Confirmed {
 			run.Message = "命中结果需要确认: " + strings.Join(risks, "；")
@@ -419,10 +606,10 @@ func (s *Service) Run(request RunRequest) RunResult {
 		run.PickedTitle = chosen.Title
 		run.Output = output
 		steps = append(steps, run)
-		context["prev"] = output
+		vars["prev"] = output
 	}
 
-	if context["prev"] == "" {
+	if vars["prev"] == "" {
 		return failedRun(workflow, "工作流失败: 没有可复制结果", steps)
 	}
 	return RunResult{
@@ -430,9 +617,42 @@ func (s *Service) Run(request RunRequest) RunResult {
 		Message:      fmt.Sprintf("工作流完成：%s（共 %d 步）", workflow.Name, len(workflow.Steps)),
 		WorkflowID:   workflow.ID,
 		WorkflowName: workflow.Name,
-		Output:       context["prev"],
+		Output:       vars["prev"],
 		Steps:        steps,
 	}
+}
+
+func (s *Service) executeStep(ctx context.Context, keyword string, args string) ([]contracts.SearchResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ctxExec, ok := s.executor.(ContextCommandExecutor); ok {
+		results := ctxExec.ExecuteContext(ctx, keyword, args)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return results, nil
+	}
+	done := make(chan []contracts.SearchResult, 1)
+	go func() {
+		done <- s.executor.Execute(keyword, args)
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case results := <-done:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return results, nil
+	}
+}
+
+func contextFailureMessage(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "工作流执行超时"
+	}
+	return "工作流已取消"
 }
 
 func (s *Service) find(id string) (Workflow, bool) {
@@ -514,24 +734,28 @@ func defaultWorkflows() []Workflow {
 			Name:        "剪贴板文本 -> MD5",
 			Description: "读取剪贴板文本并复制其 MD5 值",
 			Steps:       []Step{{Command: "hash {clipboard}", Pick: "MD5"}},
+			Enabled:     true,
 		},
 		{
 			ID:          "clip-url-encode",
 			Name:        "剪贴板文本 -> URL 编码",
 			Description: "读取剪贴板文本并复制 URL 编码结果",
 			Steps:       []Step{{Command: "url {clipboard}", Pick: "编码结果"}},
+			Enabled:     true,
 		},
 		{
 			ID:          "clip-base64-encode",
 			Name:        "剪贴板文本 -> Base64 编码",
 			Description: "读取剪贴板文本并复制 Base64 编码结果",
 			Steps:       []Step{{Command: "base64 {clipboard}", Pick: "编码结果"}},
+			Enabled:     true,
 		},
 		{
 			ID:          "now-timestamp",
 			Name:        "当前时间 -> 时间戳",
 			Description: "生成当前 Unix 时间戳并复制到剪贴板",
 			Steps:       []Step{{Command: "timestamp now", Pick: "当前时间戳"}},
+			Enabled:     true,
 		},
 	}
 }
@@ -559,6 +783,7 @@ func normalizeWorkflow(workflow Workflow) (Workflow, bool) {
 		Name:        name,
 		Description: strings.TrimSpace(workflow.Description),
 		Steps:       steps,
+		Enabled:     workflow.Enabled,
 		UpdatedAt:   workflow.UpdatedAt,
 	}, true
 }
@@ -691,7 +916,7 @@ func workflowToResult(workflow Workflow, input string, score float64) contracts.
 			Text:     strings.Join(stepLines, "\n"),
 			Meta: []contracts.LabelValue{
 				{Label: "步骤", Value: strconv.Itoa(len(workflow.Steps))},
-				{Label: "变量", Value: "{clipboard}, {input}, {prev}"},
+				{Label: "变量", Value: "{{clipboard}}, {{input}}, {{prev}}, {{date}}, {{time}}, {{uuid}}"},
 				{Label: "说明", Value: workflow.Description},
 			},
 		},
@@ -721,23 +946,116 @@ func splitFirst(value string) (string, string) {
 	return keyword, rest
 }
 
-func renderTemplate(template string, context map[string]string) string {
-	return strings.TrimSpace(placeholderPattern.ReplaceAllStringFunc(template, func(match string) string {
-		token := strings.Trim(match, "{}")
-		return context[strings.TrimSpace(token)]
-	}))
+// templateSpan describes a parsed template placeholder within a command/pick string.
+type templateSpan struct {
+	start   int
+	end     int
+	name    string
+	allowed bool
+}
+
+// scanTemplateSpans parses `{{var}}` and single-brace variable placeholders without colliding
+// with literal JSON objects like `{ "a": 1 }` or `{"key": "{{input}}"}`.
+func scanTemplateSpans(text string) []templateSpan {
+	var spans []templateSpan
+	n := len(text)
+	for i := 0; i < n; {
+		if text[i] != '{' {
+			i++
+			continue
+		}
+		// 1. Double-brace placeholder `{{ ... }}`
+		if i+1 < n && text[i+1] == '{' {
+			j := i + 2
+			foundClose := -1
+			for j+1 < n {
+				if text[j] == '{' {
+					break
+				}
+				if text[j] == '}' && text[j+1] == '}' {
+					foundClose = j
+					break
+				}
+				j++
+			}
+			if foundClose >= i+2 {
+				token := strings.TrimSpace(text[i+2 : foundClose])
+				if token != "" {
+					spans = append(spans, templateSpan{
+						start:   i,
+						end:     foundClose + 2,
+						name:    token,
+						allowed: allowedVariables[token],
+					})
+					i = foundClose + 2
+					continue
+				}
+			}
+			i++
+			continue
+		}
+
+		// 2. Single-brace placeholder `{var}`: match only allowlisted variables or standalone
+		// bare identifiers (`^[a-zA-Z_][a-zA-Z0-9_-]*$`), leaving JSON objects (`{"a": 1}`) untouched.
+		j := i + 1
+		for j < n && text[j] != '{' && text[j] != '}' {
+			j++
+		}
+		if j < n && text[j] == '}' {
+			inner := text[i+1 : j]
+			trimmed := strings.TrimSpace(inner)
+			if allowedVariables[trimmed] {
+				spans = append(spans, templateSpan{
+					start:   i,
+					end:     j + 1,
+					name:    trimmed,
+					allowed: true,
+				})
+				i = j + 1
+				continue
+			}
+			if simpleIdentifierPattern.MatchString(inner) {
+				spans = append(spans, templateSpan{
+					start:   i,
+					end:     j + 1,
+					name:    inner,
+					allowed: false,
+				})
+				i = j + 1
+				continue
+			}
+		}
+		// Literal `{` (e.g. start of JSON object); advance by 1 so nested `{{var}}`/`{var}` still parse.
+		i++
+	}
+	return spans
+}
+
+func renderTemplate(template string, vars map[string]string) string {
+	spans := scanTemplateSpans(template)
+	if len(spans) == 0 {
+		return strings.TrimSpace(template)
+	}
+	var b strings.Builder
+	pos := 0
+	for _, sp := range spans {
+		if !sp.allowed {
+			continue
+		}
+		b.WriteString(template[pos:sp.start])
+		b.WriteString(vars[sp.name])
+		pos = sp.end
+	}
+	b.WriteString(template[pos:])
+	return strings.TrimSpace(b.String())
 }
 
 func unknownPlaceholders(text string) []string {
-	matches := placeholderPattern.FindAllStringSubmatch(text, -1)
+	spans := scanTemplateSpans(text)
 	unknown := map[string]bool{}
-	for _, match := range matches {
-		if len(match) < 2 {
-			continue
-		}
-		token := strings.TrimSpace(match[1])
-		if token != "" && !allowedVariables[token] {
-			unknown[token] = true
+	for _, sp := range spans {
+		if !sp.allowed && sp.name != "" {
+			unknown[sp.name] = true
 		}
 	}
 	items := make([]string, 0, len(unknown))
@@ -746,6 +1064,47 @@ func unknownPlaceholders(text string) []string {
 	}
 	sort.Strings(items)
 	return items
+}
+
+// UnknownPlaceholders returns sorted unknown template variable names in text.
+func UnknownPlaceholders(text string) []string {
+	return unknownPlaceholders(text)
+}
+
+// IsKnownCommandKeyword reports whether keyword matches a built-in Fancun plugin command.
+func IsKnownCommandKeyword(keyword string) bool {
+	return knownCommandKeywords[strings.ToLower(strings.TrimSpace(keyword))]
+}
+
+// IsRecursiveCommand reports whether a step command attempts to invoke a workflow recursively.
+func IsRecursiveCommand(command string) bool {
+	kw, _ := splitFirst(command)
+	return workflowKeywords[kw]
+}
+
+// InspectCommandRisk returns a human-readable risk reason if a step command is high-risk
+// or uses a variable-controlled command keyword.
+func InspectCommandRisk(command string) string {
+	if commandKeywordUsesVariable(command) {
+		return "命令关键词由变量动态控制，需要确认"
+	}
+	kw, args := splitFirst(command)
+	return commandRiskReason(kw, args)
+}
+
+// ValidateImportJSON validates raw workflow export/import JSON and returns a descriptive error if invalid.
+func ValidateImportJSON(raw string) error {
+	_, err := parseWorkflowImport(raw)
+	return err
+}
+
+func commandKeywordUsesVariable(command string) bool {
+	fields := strings.Fields(strings.TrimSpace(command))
+	if len(fields) == 0 {
+		return false
+	}
+	firstToken := fields[0]
+	return len(scanTemplateSpans(firstToken)) > 0
 }
 
 func pickResult(results []contracts.SearchResult, pick string) *contracts.SearchResult {
@@ -761,8 +1120,57 @@ func pickResult(results []contracts.SearchResult, pick string) *contracts.Search
 				return &results[i]
 			}
 		}
+		return nil
 	}
 	return &results[0]
+}
+
+func resultErrorOrDisabledReason(res contracts.SearchResult) (string, bool) {
+	id := strings.ToLower(strings.TrimSpace(res.ID))
+	title := strings.TrimSpace(res.Title)
+	detail := strings.TrimSpace(res.Detail)
+	if strings.HasPrefix(id, "plugin-disabled-") || strings.HasSuffix(title, "已停用") {
+		if title != "" {
+			return "插件已停用：" + title, true
+		}
+		return "目标插件已停用", true
+	}
+	if id == "plugin-unknown" {
+		if sub := strings.TrimSpace(res.Subtitle); sub != "" {
+			return fmt.Sprintf("未找到插件 %q", sub), true
+		}
+		return "未找到插件", true
+	}
+	if strings.EqualFold(strings.TrimSpace(res.Icon), "error") || strings.HasSuffix(id, "-error") {
+		if title != "" && detail != "" && detail != title {
+			return title + "：" + detail, true
+		}
+		if title != "" {
+			return title, true
+		}
+		if detail != "" {
+			return detail, true
+		}
+		return "插件返回错误", true
+	}
+	return "", false
+}
+
+func resultsOnlyErrors(results []contracts.SearchResult) (string, bool) {
+	if len(results) == 0 {
+		return "", false
+	}
+	var firstMsg string
+	for _, res := range results {
+		msg, isErr := resultErrorOrDisabledReason(res)
+		if !isErr {
+			return "", false
+		}
+		if firstMsg == "" {
+			firstMsg = msg
+		}
+	}
+	return firstMsg, firstMsg != ""
 }
 
 func resultOutput(result contracts.SearchResult) string {
@@ -834,16 +1242,26 @@ func defaultExportBase() string {
 	return filepath.Join(base, "Fancun")
 }
 
-func workflowRiskReasons(workflow Workflow, context map[string]string) []string {
+func workflowRiskReasons(workflow Workflow, vars map[string]string) []string {
 	reasons := []string{}
 	for index, step := range workflow.Steps {
-		rendered := renderTemplate(step.Command, context)
+		rendered := renderTemplate(step.Command, vars)
 		keyword, args := splitFirst(rendered)
-		if reason := commandRiskReason(keyword, args); reason != "" {
+		if reason := stepRenderedRiskReason(step.Command, keyword, args); reason != "" {
 			reasons = append(reasons, "第 "+strconv.Itoa(index+1)+" 步: "+reason)
 		}
 	}
 	return reasons
+}
+
+func stepRenderedRiskReason(rawCommand string, renderedKeyword string, renderedArgs string) string {
+	if reason := commandRiskReason(renderedKeyword, renderedArgs); reason != "" {
+		return reason
+	}
+	if commandKeywordUsesVariable(rawCommand) {
+		return "命令关键词由变量动态控制，需要确认"
+	}
+	return ""
 }
 
 func commandRiskReason(keyword string, args string) string {
@@ -860,14 +1278,25 @@ func commandRiskReason(keyword string, args string) string {
 		if args == "clear" || args == "清空" {
 			return "清理剪贴板历史需要确认"
 		}
-	case "cap", "capture", "shot", "截图历史", "捕获历史":
+	case "cap", "capture", "截图历史", "捕获历史":
 		if args == "clear" || args == "清空" {
 			return "清理截图历史需要确认"
 		}
+	case "shot", "screenshot", "screen", "region", "截图", "区域截图":
+		if args == "clear" || args == "清空" {
+			return "清理截图历史需要确认"
+		}
+		return "触发屏幕截图需要确认"
 	case "hosts", "host":
 		if strings.Contains(args, "apply") || strings.Contains(args, "write") || strings.Contains(args, "启用") || strings.Contains(args, "写入") {
 			return "写入 Hosts 需要确认"
 		}
+	case "launch", "start", "启动项":
+		return "启动外部程序或启动项需要确认"
+	case "airplay", "uxplay", "mirror", "投屏", "手机投屏", "iphone":
+		return "投屏控制操作需要确认"
+	case "api", "http", "接口", "接口测试", "apitest":
+		return "发送外部网络 / API 请求需要确认"
 	}
 	return ""
 }
@@ -946,6 +1375,16 @@ func uniqueID(workflows []Workflow, base string) string {
 func stableID(value string) string {
 	sum := sha1.Sum([]byte(strings.ToLower(strings.TrimSpace(value))))
 	return hex.EncodeToString(sum[:])[:12]
+}
+
+func generateUUIDv4() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return stableID(strconv.FormatInt(time.Now().UnixNano(), 10))
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
 func defaultPath() string {

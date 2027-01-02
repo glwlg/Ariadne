@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -64,6 +65,8 @@ func (o *comObj) call(slot int, args ...uintptr) uintptr {
 	all = append(all, uintptr(unsafe.Pointer(o)))
 	all = append(all, args...)
 	r1, _, _ := syscall.SyscallN(o.vtbl[slot], all...)
+	runtime.KeepAlive(o)
+	runtime.KeepAlive(all)
 	return r1
 }
 
@@ -79,6 +82,8 @@ func (o *comObj) queryInterface(iid *windows.GUID) (*comObj, error) {
 	}
 	var out *comObj
 	hr := o.call(0, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&out)))
+	runtime.KeepAlive(iid)
+	runtime.KeepAlive(&out)
 	if int32(hr) < 0 || out == nil {
 		return nil, fmt.Errorf("QueryInterface failed: 0x%08x", uint32(hr))
 	}
@@ -100,6 +105,8 @@ func newHString(s string) (uintptr, error) {
 		ptr = &u16[0]
 	}
 	hr, _, _ := procWindowsCreateString.Call(uintptr(unsafe.Pointer(ptr)), uintptr(length), uintptr(unsafe.Pointer(&hs)))
+	runtime.KeepAlive(u16)
+	runtime.KeepAlive(&hs)
 	if int32(hr) < 0 {
 		return 0, fmt.Errorf("WindowsCreateString failed: 0x%08x", uint32(hr))
 	}
@@ -123,6 +130,7 @@ func hstringToString(hs uintptr) string {
 	}
 	u16 := make([]uint16, length)
 	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&u16[0])), bufPtr, uintptr(length)*2)
+	runtime.KeepAlive(u16)
 	return windows.UTF16ToString(u16)
 }
 
@@ -134,6 +142,8 @@ func getActivationFactory(className string, iid *windows.GUID) (*comObj, error) 
 	defer deleteHString(hs)
 	var factory *comObj
 	hr, _, _ := procRoGetActivationFactory.Call(hs, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&factory)))
+	runtime.KeepAlive(iid)
+	runtime.KeepAlive(&factory)
 	if int32(hr) < 0 || factory == nil {
 		return nil, fmt.Errorf("RoGetActivationFactory(%s) failed: 0x%08x", className, uint32(hr))
 	}
@@ -670,9 +680,13 @@ func revealFancunWorkDocs(batchID string, logger *log.Logger) {
 	var pi windows.ProcessInformation
 	const flags = windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP
 	if err := windows.CreateProcess(nil, cmdLinePtr, nil, nil, false, flags, nil, workDirPtr, &si, &pi); err != nil {
+		runtime.KeepAlive(cmdLinePtr)
+		runtime.KeepAlive(workDirPtr)
 		logger.Printf("CreateProcess(%s) failed: %v", exe, err)
 		return
 	}
+	runtime.KeepAlive(cmdLinePtr)
+	runtime.KeepAlive(workDirPtr)
 	_ = windows.CloseHandle(pi.Thread)
 	_ = windows.CloseHandle(pi.Process)
 	logger.Printf("Signaled fancun.exe work-docs reveal (pid=%d, batch=%s)", pi.ProcessId, batchID)

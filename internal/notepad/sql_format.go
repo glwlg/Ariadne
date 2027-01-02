@@ -134,10 +134,18 @@ func tokenizeSQL(src string) []sqlToken {
 			out = append(out, sqlToken{kind: sqlTokIdent, text: src[start:i]})
 			continue
 		}
-		// Multi-char operators
+		// Multi-char operators (check 3-byte operators before 2-byte operators)
+		if i+2 < n {
+			three := src[i : i+3]
+			if three == "->>" || three == "#>>" {
+				out = append(out, sqlToken{kind: sqlTokSymbol, text: three})
+				i += 3
+				continue
+			}
+		}
 		if i+1 < n {
 			two := src[i : i+2]
-			if two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "->" || two == "->>" {
+			if two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "::" || two == "->" || two == "#>" || two == "@>" || two == "<@" {
 				out = append(out, sqlToken{kind: sqlTokSymbol, text: two})
 				i += 2
 				continue
@@ -175,31 +183,39 @@ func FormatSQL(raw string) (string, error) {
 	}
 
 	var b strings.Builder
+	b.Grow(len(raw) + len(raw)/4)
 	indent := 0
 	atLineStart := true
+	pendingIndent := 0
+	pendingSpace := false
 	prevKind := sqlTokSymbol
 	prevText := ""
 
-	writeIndent := func(extra int) {
+	flushPrefix := func() {
+		if atLineStart {
+			for k := 0; k < pendingIndent; k++ {
+				b.WriteString("  ")
+			}
+			pendingIndent = 0
+			pendingSpace = false
+			atLineStart = false
+			return
+		}
+		if pendingSpace {
+			b.WriteByte(' ')
+			pendingSpace = false
+		}
+	}
+	newline := func(extra int) {
+		pendingSpace = false
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
 		n := indent + extra
 		if n < 0 {
 			n = 0
 		}
-		for k := 0; k < n; k++ {
-			b.WriteString("  ")
-		}
-	}
-	newline := func(extra int) {
-		if b.Len() > 0 {
-			s := b.String()
-			if s[len(s)-1] == ' ' {
-				trimmed := strings.TrimRight(s, " ")
-				b.Reset()
-				b.WriteString(trimmed)
-			}
-			b.WriteByte('\n')
-		}
-		writeIndent(extra)
+		pendingIndent = n
 		atLineStart = true
 	}
 
@@ -220,10 +236,10 @@ func FormatSQL(raw string) (string, error) {
 				if !atLineStart {
 					newline(0)
 				}
+				flushPrefix()
 				b.WriteString(upper)
 				b.WriteByte(' ')
 				b.WriteString(nextUpper)
-				atLineStart = false
 				prevKind = sqlTokWord
 				prevText = nextUpper
 				i++
@@ -233,6 +249,7 @@ func FormatSQL(raw string) (string, error) {
 				if !atLineStart {
 					newline(0)
 				}
+				flushPrefix()
 				b.WriteString(upper)
 				b.WriteByte(' ')
 				b.WriteString(nextUpper)
@@ -241,13 +258,13 @@ func FormatSQL(raw string) (string, error) {
 					b.WriteString(" JOIN")
 					i++
 				}
-				atLineStart = false
 				prevKind = sqlTokWord
 				prevText = "JOIN"
 				continue
 			}
 			if upper == "UNION" && nextUpper == "ALL" {
 				newline(0)
+				flushPrefix()
 				b.WriteString("UNION ALL")
 				newline(0)
 				prevKind = sqlTokWord
@@ -259,10 +276,10 @@ func FormatSQL(raw string) (string, error) {
 				if !atLineStart {
 					newline(0)
 				}
+				flushPrefix()
 				b.WriteString(upper)
 				b.WriteByte(' ')
 				b.WriteString(nextUpper)
-				atLineStart = false
 				prevKind = sqlTokWord
 				prevText = nextUpper
 				i++
@@ -273,8 +290,9 @@ func FormatSQL(raw string) (string, error) {
 		switch tok.kind {
 		case sqlTokCommentLine:
 			if !atLineStart {
-				b.WriteByte(' ')
+				pendingSpace = true
 			}
+			flushPrefix()
 			b.WriteString(tok.text)
 			newline(0)
 			prevKind = tok.kind
@@ -283,10 +301,10 @@ func FormatSQL(raw string) (string, error) {
 
 		case sqlTokCommentBlock:
 			if !atLineStart {
-				b.WriteByte(' ')
+				pendingSpace = true
 			}
+			flushPrefix()
 			b.WriteString(tok.text)
-			atLineStart = false
 			prevKind = tok.kind
 			prevText = tok.text
 			continue
@@ -294,6 +312,8 @@ func FormatSQL(raw string) (string, error) {
 		case sqlTokSymbol:
 			switch tok.text {
 			case ";":
+				pendingSpace = false
+				flushPrefix()
 				b.WriteByte(';')
 				if i+1 < len(toks) {
 					b.WriteByte('\n')
@@ -303,25 +323,26 @@ func FormatSQL(raw string) (string, error) {
 				prevText = ";"
 				continue
 			case ",":
+				pendingSpace = false
+				flushPrefix()
 				b.WriteByte(',')
 				if indent == 0 {
 					newline(1)
 				} else {
-					b.WriteByte(' ')
-					atLineStart = false
+					pendingSpace = true
 				}
 				prevKind = tok.kind
 				prevText = ","
 				continue
 			case "(":
 				if !atLineStart && prevText != "(" && prevText != "." && prevKind != sqlTokWord {
-					b.WriteByte(' ')
+					pendingSpace = true
 				} else if !atLineStart && prevKind == sqlTokWord && IsSQLKeyword(prevText) && !isSQLFunctionKeyword(prevText) {
-					b.WriteByte(' ')
+					pendingSpace = true
 				}
+				flushPrefix()
 				b.WriteByte('(')
 				indent++
-				atLineStart = false
 				prevKind = tok.kind
 				prevText = "("
 				continue
@@ -329,23 +350,25 @@ func FormatSQL(raw string) (string, error) {
 				if indent > 0 {
 					indent--
 				}
+				pendingSpace = false
+				flushPrefix()
 				b.WriteByte(')')
-				atLineStart = false
 				prevKind = tok.kind
 				prevText = ")"
 				continue
 			case ".":
+				pendingSpace = false
+				flushPrefix()
 				b.WriteByte('.')
-				atLineStart = false
 				prevKind = tok.kind
 				prevText = "."
 				continue
 			default:
 				if !atLineStart && prevText != "(" && prevText != "." {
-					b.WriteByte(' ')
+					pendingSpace = true
 				}
+				flushPrefix()
 				b.WriteString(tok.text)
-				atLineStart = false
 				prevKind = tok.kind
 				prevText = tok.text
 				continue
@@ -357,8 +380,8 @@ func FormatSQL(raw string) (string, error) {
 				if !atLineStart {
 					newline(0)
 				}
+				flushPrefix()
 				b.WriteString(upper)
-				atLineStart = false
 				prevKind = sqlTokWord
 				prevText = upper
 				continue
@@ -366,8 +389,8 @@ func FormatSQL(raw string) (string, error) {
 				if !atLineStart {
 					newline(1)
 				}
+				flushPrefix()
 				b.WriteString(upper)
-				atLineStart = false
 				prevKind = sqlTokWord
 				prevText = upper
 				continue
@@ -378,19 +401,19 @@ func FormatSQL(raw string) (string, error) {
 				outText = upper
 			}
 			if !atLineStart && prevText != "(" && prevText != "." && prevText != "::" {
-				b.WriteByte(' ')
+				pendingSpace = true
 			}
+			flushPrefix()
 			b.WriteString(outText)
-			atLineStart = false
 			prevKind = sqlTokWord
 			prevText = outText
 
 		default:
 			if !atLineStart && prevText != "(" && prevText != "." && prevText != "::" {
-				b.WriteByte(' ')
+				pendingSpace = true
 			}
+			flushPrefix()
 			b.WriteString(tok.text)
-			atLineStart = false
 			prevKind = tok.kind
 			prevText = tok.text
 		}
@@ -410,20 +433,23 @@ func MinifySQL(raw string) (string, error) {
 	}
 
 	var b strings.Builder
+	b.Grow(len(raw))
+	var lastByte byte
 	prevKind := sqlTokSymbol
 	prevText := ""
 	for _, tok := range toks {
 		if tok.kind == sqlTokCommentLine {
-			if b.Len() > 0 && b.String()[b.Len()-1] != '\n' {
+			if b.Len() > 0 && lastByte != '\n' {
 				b.WriteByte(' ')
 			}
 			b.WriteString(tok.text)
 			b.WriteByte('\n')
+			lastByte = '\n'
 			prevKind = tok.kind
 			prevText = tok.text
 			continue
 		}
-		needSpace := b.Len() > 0 && b.String()[b.Len()-1] != '\n' &&
+		needSpace := b.Len() > 0 && lastByte != '\n' &&
 			tok.text != "," && tok.text != ";" && tok.text != ")" && tok.text != "." && tok.text != "::" &&
 			prevText != "(" && prevText != "." && prevText != "::"
 		if tok.text == "(" && prevKind == sqlTokWord && !IsSQLKeyword(prevText) {
@@ -433,6 +459,9 @@ func MinifySQL(raw string) (string, error) {
 			b.WriteByte(' ')
 		}
 		b.WriteString(tok.text)
+		if len(tok.text) > 0 {
+			lastByte = tok.text[len(tok.text)-1]
+		}
 		prevKind = tok.kind
 		prevText = tok.text
 	}

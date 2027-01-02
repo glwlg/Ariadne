@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	_ "image/jpeg"
+	"image/draw"
+	_ "image/gif"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"math"
@@ -24,6 +26,10 @@ import (
 
 	"fancun/internal/ocr"
 	"fancun/internal/securestore"
+
+	_ "golang.org/x/image/bmp"
+	xdraw "golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 )
 
 type OpenAICompatibleImageOCR struct {
@@ -36,11 +42,18 @@ type OpenAICompatibleImageOCR struct {
 	credCachedT time.Time
 }
 
-const ocrUploadMaxSide = 2600
+const (
+	ocrUploadMaxSide          = 2600
+	paddleSpottingMaxSide     = 1800
+	paddleSpottingMaxTokens   = 3072
+	paddleSpottingMaxDepth    = 2
+	paddleSpottingMinSplitH   = 160
+	paddleSpottingJPEGMinByte = 64 * 1024
+)
 
 func NewOpenAICompatibleImageOCR() *OpenAICompatibleImageOCR {
 	return &OpenAICompatibleImageOCR{
-		HTTPClient:    &http.Client{Timeout: 60 * time.Second},
+		HTTPClient:    &http.Client{Timeout: 120 * time.Second},
 		APIKeyEnv:     []string{"FANCUN_OCR_API_KEY", "FANCUN_AI_API_KEY", "OPENAI__API_KEY", "OPENAI_API_KEY"},
 		SecretTargets: []string{securestore.TargetOpenAIAPIKey},
 	}
@@ -62,25 +75,269 @@ func (o *OpenAICompatibleImageOCR) RecognizeImageOCR(ctx context.Context, job oc
 	if imagePath == "" {
 		return ocr.AIResult{}, errors.New("大模型 OCR 图片路径为空")
 	}
-	imagePayload, err := readOCRImagePayload(imagePath)
+	rawImage, err := os.ReadFile(imagePath)
 	if err != nil {
-		return ocr.AIResult{}, err
+		return ocr.AIResult{}, fmt.Errorf("读取 OCR 图片失败: %w", err)
 	}
-	apiKey := o.apiKey()
+	if len(rawImage) == 0 {
+		return ocr.AIResult{}, errors.New("OCR 图片为空")
+	}
+	apiKey := cleanAPIKey(job.APIKey)
+	if apiKey == "" {
+		apiKey = o.apiKey()
+	}
 	endpoint := openAIChatCompletionsEndpoint(job.BaseURL)
 	if apiKey == "" && strings.HasPrefix(endpoint, "https://api.openai.com/") {
 		return ocr.AIResult{}, errors.New("未检测到 FANCUN_OCR_API_KEY、FANCUN_AI_API_KEY 或 OPENAI_API_KEY")
 	}
 
+	started := time.Now()
+	if job.NeedRegions && isPaddleVLModel(model) {
+		text, lines, err := o.recognizePaddleSpottingWithAutoTile(ctx, endpoint, apiKey, model, rawImage, imageMimeType(imagePath), 0)
+		if err != nil {
+			return ocr.AIResult{}, err
+		}
+		if text == "" {
+			return ocr.AIResult{}, errors.New("大模型 OCR provider 返回空内容")
+		}
+		return ocr.AIResult{
+			Provider:  "vision:" + model,
+			Text:      text,
+			Lines:     lines,
+			ElapsedMs: int(time.Since(started) / time.Millisecond),
+		}, nil
+	}
+
+	imagePayload, err := buildOCRImagePayload(rawImage, imageMimeType(imagePath))
+	if err != nil {
+		return ocr.AIResult{}, err
+	}
+	text, lines, _, err := o.postVisionOCRPayload(ctx, endpoint, apiKey, model, false, imagePayload)
+	if err != nil {
+		return ocr.AIResult{}, err
+	}
+	if text == "" {
+		return ocr.AIResult{}, errors.New("大模型 OCR provider 返回空内容")
+	}
+	return ocr.AIResult{
+		Provider:  "vision:" + model,
+		Text:      text,
+		Lines:     lines,
+		ElapsedMs: int(time.Since(started) / time.Millisecond),
+	}, nil
+}
+
+func (o *OpenAICompatibleImageOCR) recognizePaddleSpottingWithAutoTile(
+	ctx context.Context,
+	endpoint, apiKey, model string,
+	rawImage []byte,
+	mimeType string,
+	depth int,
+) (string, []ocr.Line, error) {
+	payload := preparePaddleSpottingPayload(rawImage, mimeType)
+	text, lines, finishReason, err := o.postVisionOCRPayload(ctx, endpoint, apiKey, model, true, payload)
+	if err != nil {
+		return "", nil, err
+	}
+	if !strings.EqualFold(finishReason, "length") {
+		return text, lines, nil
+	}
+
+	// Output hit max_tokens (e.g. ultra-dense table screenshot). Automatically split into
+	// two overlapping horizontal strips and run both concurrently to avoid truncation/timeouts.
+	if depth >= paddleSpottingMaxDepth {
+		return "", nil, errors.New("图片文字过于密集，分片识别仍超限，为防漏打码已自动拦截")
+	}
+	srcImg, _, decErr := image.Decode(bytes.NewReader(rawImage))
+	if decErr != nil {
+		return "", nil, errors.New("图片识图结果不完整且无法分片重试，为防漏打码已自动拦截")
+	}
+	b := srcImg.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if h < paddleSpottingMinSplitH || w <= 0 {
+		return "", nil, errors.New("图片识图结果不完整且尺寸过小无法继续分片，为防漏打码已自动拦截")
+	}
+
+	overlap := min(32, max(16, h/10))
+	mid := h / 2
+	topY0, topY1 := 0, min(h, mid+overlap)
+	botY0, botY1 := max(0, mid-overlap), h
+
+	topBytes, err1 := encodeSubImageJPEG(srcImg, image.Rect(b.Min.X, b.Min.Y+topY0, b.Max.X, b.Min.Y+topY1))
+	botBytes, err2 := encodeSubImageJPEG(srcImg, image.Rect(b.Min.X, b.Min.Y+botY0, b.Max.X, b.Min.Y+botY1))
+	if err1 != nil || err2 != nil {
+		return "", nil, fmt.Errorf("构造 OCR 分片失败: %v / %v", err1, err2)
+	}
+
+	type tileRes struct {
+		lines []ocr.Line
+		err   error
+	}
+	topCh := make(chan tileRes, 1)
+	botCh := make(chan tileRes, 1)
+	go func() {
+		_, l, e := o.recognizePaddleSpottingWithAutoTile(ctx, endpoint, apiKey, model, topBytes, "image/jpeg", depth+1)
+		topCh <- tileRes{lines: l, err: e}
+	}()
+	go func() {
+		_, l, e := o.recognizePaddleSpottingWithAutoTile(ctx, endpoint, apiKey, model, botBytes, "image/jpeg", depth+1)
+		botCh <- tileRes{lines: l, err: e}
+	}()
+
+	rTop := <-topCh
+	rBot := <-botCh
+	if rTop.err != nil {
+		return "", nil, rTop.err
+	}
+	if rBot.err != nil {
+		return "", nil, rBot.err
+	}
+
+	merged := make([]ocr.Line, 0, len(rTop.lines)+len(rBot.lines))
+	merged = append(merged, rTop.lines...)
+	for _, bl := range rBot.lines {
+		if bl.Rect.Width > 0 && bl.Rect.Height > 0 {
+			bl.Rect.Y += botY0
+		}
+		if isDuplicateOverlapLine(merged, bl) {
+			continue
+		}
+		merged = append(merged, bl)
+	}
+	parts := make([]string, 0, len(merged))
+	for _, l := range merged {
+		if t := strings.TrimSpace(l.Text); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	return strings.Join(parts, "\n"), merged, nil
+}
+
+func isDuplicateOverlapLine(existing []ocr.Line, cand ocr.Line) bool {
+	candText := strings.TrimSpace(cand.Text)
+	if candText == "" || cand.Rect.Width <= 0 || cand.Rect.Height <= 0 {
+		return false
+	}
+	candCY := cand.Rect.Y + cand.Rect.Height/2
+	candCX := cand.Rect.X + cand.Rect.Width/2
+	for _, ex := range existing {
+		if strings.TrimSpace(ex.Text) != candText || ex.Rect.Width <= 0 || ex.Rect.Height <= 0 {
+			continue
+		}
+		exCY := ex.Rect.Y + ex.Rect.Height/2
+		exCX := ex.Rect.X + ex.Rect.Width/2
+		dy := candCY - exCY
+		if dy < 0 {
+			dy = -dy
+		}
+		dx := candCX - exCX
+		if dx < 0 {
+			dx = -dx
+		}
+		yTol := max(12, max(ex.Rect.Height, cand.Rect.Height)/2)
+		xTol := max(24, max(ex.Rect.Width, cand.Rect.Width)/3)
+		if dy <= yTol && dx <= xTol {
+			return true
+		}
+	}
+	return false
+}
+
+func encodeSubImageJPEG(src image.Image, rect image.Rectangle) ([]byte, error) {
+	w, h := rect.Dx(), rect.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, errors.New("empty crop rect")
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			c := color.RGBAModel.Convert(src.At(rect.Min.X+x, rect.Min.Y+y)).(color.RGBA)
+			if c.A < 255 {
+				// Composite onto white background before JPEG encoding.
+				a := uint32(c.A)
+				inv := 255 - a
+				c.R = uint8((uint32(c.R)*a + 255*inv) / 255)
+				c.G = uint8((uint32(c.G)*a + 255*inv) / 255)
+				c.B = uint8((uint32(c.B)*a + 255*inv) / 255)
+				c.A = 255
+			}
+			dst.SetRGBA(x, y, c)
+		}
+	}
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 90}); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func preparePaddleSpottingPayload(rawImage []byte, mimeType string) ocrImagePayload {
+	payload := ocrImagePayload{
+		Data:     rawImage,
+		MimeType: mimeType,
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(rawImage))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return payload
+	}
+	payload.Width = cfg.Width
+	payload.Height = cfg.Height
+	payload.OrigWidth = cfg.Width
+	payload.OrigHeight = cfg.Height
+
+	needResize := cfg.Width > paddleSpottingMaxSide || cfg.Height > paddleSpottingMaxSide
+	needJPEG := mimeType != "image/jpeg" && len(rawImage) > paddleSpottingJPEGMinByte
+	if !needResize && !needJPEG {
+		return payload
+	}
+	src, _, err := image.Decode(bytes.NewReader(rawImage))
+	if err != nil {
+		return payload
+	}
+	bounds := src.Bounds()
+	dstW, dstH := cfg.Width, cfg.Height
+	if needResize {
+		scale := float64(paddleSpottingMaxSide) / float64(max(cfg.Width, cfg.Height))
+		dstW = max(1, int(math.Round(float64(cfg.Width)*scale)))
+		dstH = max(1, int(math.Round(float64(cfg.Height)*scale)))
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	draw.Draw(dst, dst.Bounds(), &image.Uniform{C: color.RGBA{R: 255, G: 255, B: 255, A: 255}}, image.Point{}, draw.Src)
+	xdraw.BiLinear.Scale(dst, dst.Bounds(), src, bounds, draw.Over, nil)
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 90}); err != nil {
+		return payload
+	}
+	payload.Data = out.Bytes()
+	payload.MimeType = "image/jpeg"
+	payload.Width = dstW
+	payload.Height = dstH
+	payload.Resized = needResize
+	return payload
+}
+
+func (o *OpenAICompatibleImageOCR) postVisionOCRPayload(
+	ctx context.Context,
+	endpoint, apiKey, model string,
+	spotting bool,
+	imagePayload ocrImagePayload,
+) (string, []ocr.Line, string, error) {
+	detail := "high"
+	if spotting {
+		// Omit detail="high" for PaddleOCR-VL Spotting so dynamic resolution avoids over-tiling timeouts.
+		detail = ""
+	}
 	imageURLPart := visionContentPart{
 		Type: "image_url",
 		ImageURL: &visionImageURL{
 			URL:    "data:" + imagePayload.MimeType + ";base64," + base64.StdEncoding.EncodeToString(imagePayload.Data),
-			Detail: "high",
+			Detail: detail,
 		},
 	}
 	var messages []visionChatMessage
-	if job.NeedRegions && isPaddleVLModel(model) {
+	var maxTokens int
+	if spotting {
+		maxTokens = paddleSpottingMaxTokens
 		messages = []visionChatMessage{
 			{
 				Role: "user",
@@ -108,56 +365,51 @@ func (o *OpenAICompatibleImageOCR) RecognizeImageOCR(ctx context.Context, job oc
 	payload := visionChatCompletionRequest{
 		Model:       model,
 		Temperature: 0,
+		MaxTokens:   maxTokens,
 		Messages:    messages,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return ocr.AIResult{}, err
+		return "", nil, "", err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
-	if err != nil {
-		return ocr.AIResult{}, err
-	}
-	request.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		request.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
 	client := o.HTTPClient
 	if client == nil {
 		client = http.DefaultClient
 	}
-	started := time.Now()
-	response, err := client.Do(request)
+	statusCode, body, err := doHTTPWithRetry(ctx, client, func() (*http.Request, error) {
+		request, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		request.Header.Set("Content-Type", "application/json")
+		if apiKey != "" {
+			request.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		return request, nil
+	})
 	if err != nil {
-		return ocr.AIResult{}, err
+		return "", nil, "", err
 	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, 8*1024*1024))
-	if err != nil {
-		return ocr.AIResult{}, err
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return ocr.AIResult{}, fmt.Errorf("大模型 OCR provider 返回 HTTP %d: %s", response.StatusCode, truncate(string(body), 240))
+	if statusCode < 200 || statusCode >= 300 {
+		return "", nil, "", fmt.Errorf("大模型 OCR provider 返回 HTTP %d: %s", statusCode, truncate(string(body), 240))
 	}
 
 	var result chatCompletionResponse
 	if err := json.Unmarshal(body, &result); err != nil {
-		return ocr.AIResult{}, err
+		return "", nil, "", err
 	}
 	if len(result.Choices) == 0 {
-		return ocr.AIResult{}, errors.New("大模型 OCR provider 未返回 choices")
+		return "", nil, "", errors.New("大模型 OCR provider 未返回 choices")
 	}
-	text, lines := parseImageOCRContentWithSize(result.Choices[0].Message.Content, imagePayload.OrigWidth, imagePayload.OrigHeight)
-	if text == "" {
-		return ocr.AIResult{}, errors.New("大模型 OCR provider 返回空内容")
-	}
-	return ocr.AIResult{
-		Provider:  "vision:" + model,
-		Text:      text,
-		Lines:     lines,
-		ElapsedMs: int(time.Since(started) / time.Millisecond),
-	}, nil
+	choice := result.Choices[0]
+	text, lines := parseImageOCRContentWithScale(
+		choice.Message.Content,
+		imagePayload.Width,
+		imagePayload.Height,
+		imagePayload.OrigWidth,
+		imagePayload.OrigHeight,
+	)
+	return text, lines, strings.TrimSpace(choice.FinishReason), nil
 }
 
 func (o *OpenAICompatibleImageOCR) recognizeImageOllamaGenerate(ctx context.Context, job ocr.AIOCRJob) (ocr.AIResult, error) {
@@ -187,28 +439,25 @@ func (o *OpenAICompatibleImageOCR) recognizeImageOllamaGenerate(ctx context.Cont
 	if err != nil {
 		return ocr.AIResult{}, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, ollamaGenerateEndpoint(job.BaseURL), bytes.NewReader(raw))
-	if err != nil {
-		return ocr.AIResult{}, err
-	}
-	request.Header.Set("Content-Type", "application/json")
-
 	client := o.HTTPClient
 	if client == nil {
 		client = http.DefaultClient
 	}
 	started := time.Now()
-	response, err := client.Do(request)
+	endpoint := ollamaGenerateEndpoint(job.BaseURL)
+	statusCode, body, err := doHTTPWithRetry(ctx, client, func() (*http.Request, error) {
+		request, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		request.Header.Set("Content-Type", "application/json")
+		return request, nil
+	})
 	if err != nil {
 		return ocr.AIResult{}, err
 	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, 8*1024*1024))
-	if err != nil {
-		return ocr.AIResult{}, err
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return ocr.AIResult{}, fmt.Errorf("Ollama OCR 返回 HTTP %d: %s", response.StatusCode, truncate(string(body), 240))
+	if statusCode < 200 || statusCode >= 300 {
+		return ocr.AIResult{}, fmt.Errorf("Ollama OCR 返回 HTTP %d: %s", statusCode, truncate(string(body), 240))
 	}
 
 	var result ollamaGenerateResponse
@@ -312,12 +561,85 @@ func isFancunAPIKeyEnv(name string) bool {
 	return strings.HasPrefix(strings.ToUpper(strings.TrimSpace(name)), "FANCUN_")
 }
 
+var (
+	ocrRetryMaxAttempts = 3
+	ocrRetryBaseDelay   = 300 * time.Millisecond
+	ocrRetryMaxDelay    = 5 * time.Second
+)
+
+func isRetryableHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func retryDelayForResponse(resp *http.Response, attempt int) time.Duration {
+	if resp != nil {
+		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+				d := time.Duration(secs) * time.Second
+				if d > ocrRetryMaxDelay {
+					d = ocrRetryMaxDelay
+				}
+				return d
+			}
+		}
+	}
+	delay := ocrRetryBaseDelay * time.Duration(1<<uint(attempt))
+	if delay > ocrRetryMaxDelay {
+		delay = ocrRetryMaxDelay
+	}
+	return delay
+}
+
+func doHTTPWithRetry(ctx context.Context, client *http.Client, makeReq func() (*http.Request, error)) (int, []byte, error) {
+	maxAttempts := ocrRetryMaxAttempts
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastStatus int
+	var lastBody []byte
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		req, err := makeReq()
+		if err != nil {
+			return 0, nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return 0, nil, readErr
+		}
+		lastStatus = resp.StatusCode
+		lastBody = body
+		if !isRetryableHTTPStatus(resp.StatusCode) || attempt == maxAttempts-1 {
+			return lastStatus, lastBody, nil
+		}
+		delay := retryDelayForResponse(resp, attempt)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return 0, nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return lastStatus, lastBody, nil
+}
+
 func cleanAPIKey(value string) string {
 	value = strings.ReplaceAll(value, "\x00", "")
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return ""
 	}
+	fromAssignment := false
 	for _, line := range strings.Split(value, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -326,16 +648,30 @@ func cleanAPIKey(value string) string {
 		if key, candidate, ok := strings.Cut(line, "="); ok {
 			normalized := strings.ToUpper(strings.TrimSpace(key))
 			if strings.Contains(normalized, "API_KEY") || strings.Contains(normalized, "TOKEN") {
-				value = candidate
+				value = strings.TrimSpace(candidate)
+				fromAssignment = true
 				break
 			}
 		}
 	}
-	if hash := strings.Index(value, "#"); hash >= 0 {
-		value = value[:hash]
-	}
 	value = strings.TrimSpace(value)
-	value = strings.Trim(value, `"'`)
+	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') {
+		quote := value[0]
+		if end := strings.IndexByte(value[1:], quote); end >= 0 {
+			value = value[1 : 1+end]
+		} else {
+			value = strings.Trim(value, `"'`)
+		}
+	} else if fromAssignment {
+		// In dotenv assignment blocks, strip trailing shell comments (" # ...")
+		// without corrupting '#' characters that appear inside unquoted keys.
+		for _, sep := range []string{" #", "\t#"} {
+			if idx := strings.Index(value, sep); idx >= 0 {
+				value = value[:idx]
+				break
+			}
+		}
+	}
 	value = strings.ReplaceAll(value, "\r", "")
 	value = strings.ReplaceAll(value, "\n", "")
 	value = strings.ReplaceAll(value, "\x00", "")
@@ -375,16 +711,20 @@ type chatMessage struct {
 	Content string `json:"content"`
 }
 
+type chatCompletionChoice struct {
+	Message      chatMessage `json:"message"`
+	FinishReason string      `json:"finish_reason,omitempty"`
+}
+
 type chatCompletionResponse struct {
-	Choices []struct {
-		Message chatMessage `json:"message"`
-	} `json:"choices"`
+	Choices []chatCompletionChoice `json:"choices"`
 }
 
 type visionChatCompletionRequest struct {
 	Model       string              `json:"model"`
 	Messages    []visionChatMessage `json:"messages"`
 	Temperature float64             `json:"temperature"`
+	MaxTokens   int                 `json:"max_tokens,omitempty"`
 }
 
 type visionChatMessage struct {
@@ -446,12 +786,16 @@ func readOCRImagePayload(imagePath string) (ocrImagePayload, error) {
 	if err != nil {
 		return ocrImagePayload{}, fmt.Errorf("读取 OCR 图片失败: %w", err)
 	}
+	return buildOCRImagePayload(rawImage, imageMimeType(imagePath))
+}
+
+func buildOCRImagePayload(rawImage []byte, mimeType string) (ocrImagePayload, error) {
 	if len(rawImage) == 0 {
 		return ocrImagePayload{}, errors.New("OCR 图片为空")
 	}
 	payload := ocrImagePayload{
 		Data:     rawImage,
-		MimeType: imageMimeType(imagePath),
+		MimeType: mimeType,
 	}
 	resized, width, height, origW, origH, ok, err := resizeOCRImageForUpload(rawImage, ocrUploadMaxSide)
 	if err != nil {
@@ -494,13 +838,7 @@ func resizeOCRImageForUpload(rawImage []byte, maxSide int) ([]byte, int, int, in
 	resizedWidth := max(1, int(math.Round(float64(width)*scale)))
 	resizedHeight := max(1, int(math.Round(float64(height)*scale)))
 	dst := image.NewNRGBA(image.Rect(0, 0, resizedWidth, resizedHeight))
-	for y := 0; y < resizedHeight; y++ {
-		sourceY := bounds.Min.Y + min(height-1, int(float64(y)*float64(height)/float64(resizedHeight)))
-		for x := 0; x < resizedWidth; x++ {
-			sourceX := bounds.Min.X + min(width-1, int(float64(x)*float64(width)/float64(resizedWidth)))
-			dst.SetNRGBA(x, y, color.NRGBAModel.Convert(src.At(sourceX, sourceY)).(color.NRGBA))
-		}
-	}
+	xdraw.BiLinear.Scale(dst, dst.Bounds(), src, bounds, draw.Src, nil)
 
 	var out bytes.Buffer
 	if err := png.Encode(&out, dst); err != nil {
@@ -573,6 +911,10 @@ func parseImageOCRContent(content string) (string, []ocr.Line) {
 }
 
 func parseImageOCRContentWithSize(content string, origWidth int, origHeight int) (string, []ocr.Line) {
+	return parseImageOCRContentWithScale(content, origWidth, origHeight, origWidth, origHeight)
+}
+
+func parseImageOCRContentWithScale(content string, uploadWidth, uploadHeight, origWidth, origHeight int) (string, []ocr.Line) {
 	content = strings.TrimSpace(content)
 	if content == "" {
 		return "", nil
@@ -588,6 +930,26 @@ func parseImageOCRContentWithSize(content string, origWidth int, origHeight int)
 	}
 
 	lines := extractStructuredOCRLines(payload)
+	if uploadWidth > 0 && uploadHeight > 0 && origWidth > 0 && origHeight > 0 && (uploadWidth != origWidth || uploadHeight != origHeight) {
+		scaleX := float64(origWidth) / float64(uploadWidth)
+		scaleY := float64(origHeight) / float64(uploadHeight)
+		for i := range lines {
+			r := lines[i].Rect
+			if r.Width <= 0 && r.Height <= 0 {
+				continue
+			}
+			x1 := int(math.Round(float64(r.X) * scaleX))
+			y1 := int(math.Round(float64(r.Y) * scaleY))
+			x2 := int(math.Round(float64(r.X+r.Width) * scaleX))
+			y2 := int(math.Round(float64(r.Y+r.Height) * scaleY))
+			lines[i].Rect = ocr.Rect{
+				X:      x1,
+				Y:      y1,
+				Width:  maxInt(0, x2-x1),
+				Height: maxInt(0, y2-y1),
+			}
+		}
+	}
 	text := strings.TrimSpace(stringFromAny(payload["text"]))
 	if text == "" {
 		parts := make([]string, 0, len(lines))

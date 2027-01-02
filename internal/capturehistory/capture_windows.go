@@ -22,17 +22,20 @@ const (
 
 	srccopy       = 0x00CC0020
 	captureblt    = 0x40000000
-	biRGB         = 0
-	dibRGBColors  = 0
-	screenDesktop = 0
+	biRGB                    = 0
+	dibRGBColors             = 0
+	screenDesktop            = 0
+	dwmwaExtendedFrameBounds = 9
 )
 
 var (
-	user32                  = syscall.NewLazyDLL("user32.dll")
-	gdi32                   = syscall.NewLazyDLL("gdi32.dll")
-	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
-	procGetForegroundWindow = user32.NewProc("GetForegroundWindow")
-	procGetWindowRect       = user32.NewProc("GetWindowRect")
+	user32                    = syscall.NewLazyDLL("user32.dll")
+	gdi32                     = syscall.NewLazyDLL("gdi32.dll")
+	dwmapi                    = syscall.NewLazyDLL("dwmapi.dll")
+	procGetSystemMetrics      = user32.NewProc("GetSystemMetrics")
+	procGetForegroundWindow   = user32.NewProc("GetForegroundWindow")
+	procGetWindowRect         = user32.NewProc("GetWindowRect")
+	procDwmGetWindowAttribute = dwmapi.NewProc("DwmGetWindowAttribute")
 	procEnumDisplayMonitors = user32.NewProc("EnumDisplayMonitors")
 	procGetMonitorInfoW     = user32.NewProc("GetMonitorInfoW")
 	procGetDC               = user32.NewProc("GetDC")
@@ -236,11 +239,9 @@ func captureRegionPNGWithCompression(x int, y int, width int, height int, compre
 		img.Pix[dst+0] = pixels[src+2]
 		img.Pix[dst+1] = pixels[src+1]
 		img.Pix[dst+2] = pixels[src+0]
-		alpha := pixels[src+3]
-		if alpha == 0 {
-			alpha = 255
-		}
-		img.Pix[dst+3] = alpha
+		// GDI BitBlt leaves undefined/garbage alpha bytes on layered/DWM surfaces;
+		// screen captures are always opaque.
+		img.Pix[dst+3] = 255
 	}
 
 	var out bytes.Buffer
@@ -277,9 +278,17 @@ func activeWindowBounds() (ScreenBounds, error) {
 		return ScreenBounds{}, fmt.Errorf("无法读取前台窗口")
 	}
 	var rect winRect
-	ok, _, err := procGetWindowRect.Call(window, uintptr(unsafe.Pointer(&rect)))
-	if ok == 0 {
-		return ScreenBounds{}, fmt.Errorf("GetWindowRect 失败: %v", err)
+	hr, _, _ := procDwmGetWindowAttribute.Call(
+		window,
+		dwmwaExtendedFrameBounds,
+		uintptr(unsafe.Pointer(&rect)),
+		unsafe.Sizeof(rect),
+	)
+	if hr != 0 {
+		ok, _, err := procGetWindowRect.Call(window, uintptr(unsafe.Pointer(&rect)))
+		if ok == 0 {
+			return ScreenBounds{}, fmt.Errorf("GetWindowRect 失败: %v", err)
+		}
 	}
 	bounds := rectToBounds(rect)
 	if bounds.Width <= 0 || bounds.Height <= 0 {

@@ -18,6 +18,11 @@ import (
 	"fancun/internal/imagepreview"
 )
 
+const (
+	MediaKindImage = "image"
+	MediaKindVideo = "video"
+)
+
 type Entry struct {
 	ID              string   `json:"id"`
 	ImagePath       string   `json:"imagePath"`
@@ -35,6 +40,25 @@ type Entry struct {
 	Bytes           int64    `json:"bytes"`
 	Signature       string   `json:"signature"`
 	Tags            []string `json:"tags,omitempty"`
+	MediaKind       string   `json:"mediaKind,omitempty"`
+	DurationMS      int64    `json:"durationMs,omitempty"`
+}
+
+// IsVideo reports whether this capture entry represents a screen recording/video file.
+func (e Entry) IsVideo() bool {
+	if strings.EqualFold(strings.TrimSpace(e.MediaKind), MediaKindVideo) {
+		return true
+	}
+	return isVideoExt(filepath.Ext(strings.TrimSpace(e.ImagePath)))
+}
+
+func isVideoExt(ext string) bool {
+	switch strings.ToLower(strings.TrimSpace(ext)) {
+	case ".mp4", ".mov", ".webm", ".mkv", ".m4v":
+		return true
+	default:
+		return false
+	}
 }
 
 type Status struct {
@@ -113,6 +137,11 @@ type virtualizedSnapshot struct {
 	virtualizedImageBytes int64
 }
 
+type observerRegistration struct {
+	id uint64
+	fn func(Entry)
+}
+
 type Service struct {
 	mu               sync.RWMutex
 	path             string
@@ -124,7 +153,8 @@ type Service struct {
 	keepPinned       bool
 	lastSaveError    string
 	lastCaptureError string
-	observers        []func(Entry)
+	nextObserverID   uint64
+	observers        []observerRegistration
 	deleteHandlers   []func([]string)
 	saveDirty        bool
 	saveScheduled    bool
@@ -185,19 +215,41 @@ func (s *Service) List(query string, limit int) []Entry {
 }
 
 func RegisterEntryObserver(service *Service, observer func(Entry)) {
-	if service == nil {
-		return
-	}
-	service.registerEntryObserver(observer)
+	_ = RegisterEntryObserverWithCleanup(service, observer)
 }
 
-func (s *Service) registerEntryObserver(observer func(Entry)) {
+// RegisterEntryObserverWithCleanup registers observer and returns an idempotent
+// unsubscribe function so UI windows can cleanly detach observers on close.
+func RegisterEntryObserverWithCleanup(service *Service, observer func(Entry)) func() {
+	if service == nil || observer == nil {
+		return func() {}
+	}
+	return service.registerEntryObserverWithCleanup(observer)
+}
+
+func (s *Service) registerEntryObserverWithCleanup(observer func(Entry)) func() {
 	if observer == nil {
-		return
+		return func() {}
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.observers = append(s.observers, observer)
+	s.nextObserverID++
+	id := s.nextObserverID
+	s.observers = append(s.observers, observerRegistration{id: id, fn: observer})
+	s.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			for i, reg := range s.observers {
+				if reg.id == id {
+					s.observers = append(s.observers[:i], s.observers[i+1:]...)
+					break
+				}
+			}
+		})
+	}
 }
 
 func (s *Service) Entry(id string) Entry {
@@ -309,12 +361,80 @@ func (s *Service) notifyDeleteHandlers(ids []string) {
 	}
 }
 
+// AddVideo registers a recorded video file (e.g. MP4 screen recording) in capture history.
+func (s *Service) AddVideo(videoPath string, width int, height int, durationMS int64, source string, actions []string, tags []string) Status {
+	videoPath = strings.TrimSpace(videoPath)
+	if videoPath == "" {
+		s.mu.Lock()
+		s.lastCaptureError = "缺少录屏文件路径"
+		status := s.statusLocked(true)
+		s.mu.Unlock()
+		return status
+	}
+	info, err := os.Stat(videoPath)
+	if err != nil || info.IsDir() {
+		s.mu.Lock()
+		if err != nil {
+			s.lastCaptureError = err.Error()
+		} else {
+			s.lastCaptureError = "录屏路径不是有效文件"
+		}
+		status := s.statusLocked(true)
+		s.mu.Unlock()
+		return status
+	}
+	source = strings.TrimSpace(source)
+	if source == "" {
+		source = "screen_record"
+	}
+	now := time.Now()
+	sig := "video:" + sha1Hex(videoPath+"|"+strconv.FormatInt(info.Size(), 10)+"|"+strconv.FormatInt(info.ModTime().UnixNano(), 10))
+	id := stableID(sig + "|" + now.UTC().Format(time.RFC3339Nano))
+	entry := normalizeEntry(Entry{
+		ID:         id,
+		ImagePath:  videoPath,
+		SavedPath:  videoPath,
+		CreatedAt:  now.Unix(),
+		Source:     source,
+		Actions:    cleanStrings(append([]string{"video"}, actions...)),
+		Width:      width,
+		Height:     height,
+		Bytes:      info.Size(),
+		Signature:  sig,
+		Tags:       append([]string{"录屏", "视频"}, cleanStrings(tags)...),
+		MediaKind:  MediaKindVideo,
+		DurationMS: max(int64(0), durationMS),
+	})
+
+	s.mu.Lock()
+	s.lastCaptureError = ""
+	s.entries = append([]Entry{entry}, s.entries...)
+	evictedIDs := s.trimLocked()
+	var budgetRemovedIDs []string
+	if s.maxStorageMB > 0 {
+		budgetRemovedIDs = s.enforceStorageBudgetLocked(storageBudgetBytes(s.maxStorageMB), s.keepPinned)
+	}
+	allRemoved := append(evictedIDs, budgetRemovedIDs...)
+	s.markDirtyLocked([]Entry{entry}, allRemoved)
+	s.flushIncrementalLocked()
+	status := s.statusLocked(true)
+	s.mu.Unlock()
+	s.notifyEntryObservers(entry)
+	s.notifyDeleteHandlers(allRemoved)
+	return status
+}
+
 func (s *Service) notifyEntryObservers(entry Entry) {
 	if entry.ID == "" {
 		return
 	}
 	s.mu.RLock()
-	observers := append([]func(Entry){}, s.observers...)
+	observers := make([]func(Entry), 0, len(s.observers))
+	for _, reg := range s.observers {
+		if reg.fn != nil {
+			observers = append(observers, reg.fn)
+		}
+	}
 	s.mu.RUnlock()
 	for _, observer := range observers {
 		observer(entry)
@@ -780,9 +900,9 @@ func (s *Service) markDirtyLocked(upserts []Entry, deleteIDs []string) {
 }
 
 func (s *Service) flushIncrementalLocked() {
-	s.saveDirty = false
 	s.lastSaveError = ""
 	if s.path == "" {
+		s.saveDirty = false
 		s.dirtyUpserts = nil
 		s.dirtyDeletes = nil
 		return
@@ -795,14 +915,20 @@ func (s *Service) flushIncrementalLocked() {
 	for id := range s.dirtyDeletes {
 		deletes = append(deletes, id)
 	}
-	s.dirtyUpserts = nil
-	s.dirtyDeletes = nil
 	if len(upserts) == 0 && len(deletes) == 0 {
+		s.saveDirty = false
+		s.dirtyUpserts = nil
+		s.dirtyDeletes = nil
 		return
 	}
 	if err := upsertAndDeleteCaptureEntriesToSQLite(s.path, upserts, deletes); err != nil {
 		s.lastSaveError = err.Error()
+		s.saveDirty = true
+		return
 	}
+	s.saveDirty = false
+	s.dirtyUpserts = nil
+	s.dirtyDeletes = nil
 }
 
 func (s *Service) runScheduledSave() {
@@ -970,6 +1096,10 @@ func (s *Service) ensureThumbnails() thumbnailBackfillResult {
 	}
 	var updates []thumbUpdate
 	for _, entry := range snapshot {
+		if entry.IsVideo() {
+			result.Skipped++
+			continue
+		}
 		if entry.ThumbnailPath != "" && fileExists(entry.ThumbnailPath) {
 			result.Skipped++
 			continue
@@ -1066,6 +1196,7 @@ func (s *Service) makeEntry(data []byte, width int, height int, source string, s
 		Bytes:         int64(len(data)),
 		Signature:     signature,
 		Tags:          append([]string{"截图", "捕获历史", fmt.Sprintf("%dx%d", width, height)}, cleanStrings(tags)...),
+		MediaKind:     MediaKindImage,
 	})
 }
 
@@ -1149,6 +1280,17 @@ func normalizeEntry(entry Entry) Entry {
 	}
 	if entry.ThumbnailBytes < 0 {
 		entry.ThumbnailBytes = 0
+	}
+	entry.MediaKind = strings.ToLower(strings.TrimSpace(entry.MediaKind))
+	if entry.MediaKind == "" {
+		if isVideoExt(filepath.Ext(entry.ImagePath)) {
+			entry.MediaKind = MediaKindVideo
+		} else {
+			entry.MediaKind = MediaKindImage
+		}
+	}
+	if entry.DurationMS < 0 {
+		entry.DurationMS = 0
 	}
 	entry.Actions = cleanStrings(entry.Actions)
 	entry.Tags = cleanStrings(entry.Tags)

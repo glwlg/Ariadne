@@ -1052,10 +1052,10 @@ func TestExtractDOCXSkipsInstrTextAndLosslessOOXMLRedaction(t *testing.T) {
 		t.Fatalf("exported docx missing or empty: %v", err)
 	}
 
-	// Verify RedactHTMLDocument redacts visible text but leaves <script> untouched.
-	htmlIn := `<html><head><style>.a{content:"无锡数据运营"}</style></head><body><h1>无锡数据运营平台</h1><script>var k="无锡数据运营";</script></body></html>`
+	// Verify RedactHTMLDocument redacts visible text, <script>, <style>, comments, and data-* attributes.
+	htmlIn := `<html><head><style>.a{content:"无锡数据运营"}</style></head><body><!-- 无锡数据运营内部注释 --><h1 data-org="无锡数据运营">无锡数据运营平台</h1><script>var k="无锡数据运营";</script></body></html>`
 	htmlOut, hHits := svc.RedactHTMLDocument(htmlIn)
-	if hHits != 1 || !strings.Contains(htmlOut, "<h1>⟪ORG_001⟫平台</h1>") || !strings.Contains(htmlOut, `var k="无锡数据运营"`) {
+	if hHits < 4 || strings.Contains(htmlOut, "无锡数据运营") || !strings.Contains(htmlOut, "⟪ORG_001⟫平台</h1>") {
 		t.Fatalf("unexpected RedactHTMLDocument result (hits=%d): %s", hHits, htmlOut)
 	}
 
@@ -1125,8 +1125,10 @@ func TestMCPLANBindingAuthCORSAndStdioBridge(t *testing.T) {
 		t.Fatalf("expected running 0.0.0.0 listen addr, got %+v", stLAN)
 	}
 
-	// Verify /health returns lan:true and CORS headers.
-	healthResp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/health", port))
+	// Verify /health returns lan:true and strict CORS (no wildcard "*", echoes loopback Origin, rejects evil Origin).
+	healthReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/health", port), nil)
+	healthReq.Header.Set("Origin", "http://127.0.0.1:3000")
+	healthResp, err := http.DefaultClient.Do(healthReq)
 	if err != nil {
 		t.Fatalf("GET /health: %v", err)
 	}
@@ -1135,8 +1137,16 @@ func TestMCPLANBindingAuthCORSAndStdioBridge(t *testing.T) {
 	if healthResp.StatusCode != http.StatusOK || !strings.Contains(string(healthBody), `"lan":true`) {
 		t.Fatalf("unexpected /health response: status=%d body=%s", healthResp.StatusCode, string(healthBody))
 	}
-	if healthResp.Header.Get("Access-Control-Allow-Origin") != "*" {
-		t.Fatalf("missing CORS header on /health")
+	if healthResp.Header.Get("Access-Control-Allow-Origin") != "http://127.0.0.1:3000" {
+		t.Fatalf("expected echoed loopback Origin, got %q", healthResp.Header.Get("Access-Control-Allow-Origin"))
+	}
+	evilReq := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	evilReq.Header.Set("Origin", "https://evil.example")
+	evilReq.Header.Set("Authorization", "Bearer "+stLAN.Token)
+	evilRec := httptest.NewRecorder()
+	svc.handleMCPHTTP(evilRec, evilReq)
+	if evilRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for unauthorized browser Origin, got %d", evilRec.Code)
 	}
 
 	// Verify OPTIONS preflight returns 204.

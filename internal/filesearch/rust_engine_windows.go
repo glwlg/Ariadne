@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -119,12 +121,13 @@ type rustEngineStats struct {
 }
 
 type rustFileIndex struct {
-	mu      sync.RWMutex
-	dll     *rustSearchDLL
-	handle  uintptr
-	closed  bool
-	count   int
-	volumes []string
+	mu         sync.RWMutex
+	dll        *rustSearchDLL
+	handle     uintptr
+	closed     bool
+	count      int
+	volumes    []string
+	lastSyncAt time.Time
 }
 
 func openRustFileIndex(path string) (*rustFileIndex, error) {
@@ -146,6 +149,7 @@ func openRustFileIndex(path string) (*rustFileIndex, error) {
 		uintptr(unsafe.Pointer(&pathBytes[0])),
 		uintptr(len(pathBytes)),
 	)
+	runtime.KeepAlive(pathBytes)
 	if int64(ret) <= 0 {
 		stats := queryRustStats(dll, handle)
 		dll.freeFn.Call(handle)
@@ -202,6 +206,9 @@ func buildRustNTFSDiskOnly(basePath string, policy FileSearchPolicy) (*diskOnlyF
 		uintptr(unsafe.Pointer(&summaryBuf[0])),
 		uintptr(len(summaryBuf)),
 	)
+	runtime.KeepAlive(outBytes)
+	runtime.KeepAlive(filterSpec)
+	runtime.KeepAlive(&summaryBuf)
 	if int64(ret) <= 0 {
 		return nil, fmt.Errorf("rust disk-only NTFS build failed (code %d)", int64(ret))
 	}
@@ -262,7 +269,7 @@ func (d *diskOnlyFileIndex) AppendRawResults(entries []rawResult) (int, error) {
 	}
 	var sb strings.Builder
 	sb.Grow(len(entries) * 72)
-	changed := 0
+	delta := 0
 	for _, entry := range entries {
 		cleanPath := filepath.Clean(strings.TrimSpace(entry.Path))
 		if cleanPath == "" || cleanPath == "." {
@@ -272,7 +279,7 @@ func (d *diskOnlyFileIndex) AppendRawResults(entries []rawResult) (int, error) {
 			sb.WriteString("-\t")
 			sb.WriteString(cleanPath)
 			sb.WriteByte('\n')
-			changed++
+			delta--
 			continue
 		}
 		sb.WriteString("+\t")
@@ -284,7 +291,7 @@ func (d *diskOnlyFileIndex) AppendRawResults(entries []rawResult) (int, error) {
 		sb.WriteByte('\t')
 		sb.WriteString(cleanPath)
 		sb.WriteByte('\n')
-		changed++
+		delta++
 	}
 	if sb.Len() == 0 {
 		_ = file.Close()
@@ -298,7 +305,11 @@ func (d *diskOnlyFileIndex) AppendRawResults(entries []rawResult) (int, error) {
 	if closeErr != nil {
 		return 0, closeErr
 	}
-	return changed, nil
+	d.count += delta
+	if d.count < 0 {
+		d.count = 0
+	}
+	return delta, nil
 }
 
 func activeDeltaPathForBase(basePath string) string {
@@ -349,6 +360,8 @@ func buildRustNTFSIndex(outPath string, policy FileSearchPolicy) (*rustFileIndex
 		filterPtr,
 		uintptr(len(filterSpec)),
 	)
+	runtime.KeepAlive(outBytes)
+	runtime.KeepAlive(filterSpec)
 	if int64(ret) <= 0 {
 		stats := queryRustStats(dll, handle)
 		dll.freeFn.Call(handle)
@@ -373,6 +386,7 @@ func queryRustStats(dll *rustSearchDLL, handle uintptr) rustEngineStats {
 		uintptr(unsafe.Pointer(&buf[0])),
 		uintptr(len(buf)),
 	)
+	runtime.KeepAlive(&buf)
 	n := int64(ret)
 	if n <= 0 || int(n) > len(buf) {
 		return rustEngineStats{}
@@ -401,6 +415,22 @@ func (idx *rustFileIndex) SearchContext(ctx context.Context, query string, limit
 		limit = int(defaultMaxResults)
 	}
 
+	// syncFn mutates Rust internal engine state on reload, so guard it with an
+	// exclusive write lock (throttled to avoid serializing fast search reads).
+	idx.mu.RLock()
+	needSync := !idx.closed && idx.handle != 0 && time.Since(idx.lastSyncAt) >= 2*time.Second
+	idx.mu.RUnlock()
+	if needSync {
+		idx.mu.Lock()
+		if !idx.closed && idx.handle != 0 && time.Since(idx.lastSyncAt) >= 2*time.Second {
+			if synced, _, _ := idx.dll.syncFn.Call(idx.handle); int64(synced) > 0 {
+				idx.count = int(synced)
+			}
+			idx.lastSyncAt = time.Now()
+		}
+		idx.mu.Unlock()
+	}
+
 	idx.mu.RLock()
 	if idx.closed || idx.handle == 0 {
 		idx.mu.RUnlock()
@@ -408,12 +438,6 @@ func (idx *rustFileIndex) SearchContext(ctx context.Context, query string, limit
 	}
 	dll := idx.dll
 	handle := idx.handle
-
-	// Sync is throttled inside Rust (1 stat per 2s) and reloads automatically when background service updates .fcidx.
-	if synced, _, _ := dll.syncFn.Call(handle); int64(synced) > 0 && int(synced) != idx.count {
-		// Refresh cached metadata lazily on next stats read if needed.
-		_ = synced
-	}
 
 	qBytes := []byte(query)
 	bufPtr := rustSearchBufPool.Get().(*[]byte)
@@ -428,6 +452,8 @@ func (idx *rustFileIndex) SearchContext(ctx context.Context, query string, limit
 		uintptr(unsafe.Pointer(&buf[0])),
 		uintptr(len(buf)),
 	)
+	runtime.KeepAlive(qBytes)
+	runtime.KeepAlive(buf)
 	idx.mu.RUnlock()
 
 	n := int64(ret)
@@ -520,6 +546,7 @@ func (idx *rustFileIndex) AppendRawResults(entries []rawResult) (int, error) {
 		uintptr(unsafe.Pointer(&payload[0])),
 		uintptr(len(payload)),
 	)
+	runtime.KeepAlive(payload)
 	added := int(int64(ret))
 	if added > 0 {
 		idx.count += added

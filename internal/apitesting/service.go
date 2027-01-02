@@ -26,11 +26,44 @@ import (
 )
 
 const (
-	defaultTimeoutSeconds   = 30
-	maxTimeoutSeconds       = 120
-	maxResponseBodyBytes    = 5 * 1024 * 1024
-	maxEventStreamBodyBytes = 64 * 1024
+	defaultTimeoutSeconds    = 30
+	maxTimeoutSeconds        = 120
+	maxResponseBodyBytes     = 5 * 1024 * 1024
+	maxEventStreamBodyBytes  = 4 * 1024 * 1024
+	maxVariableResolvePasses = 4
+	maxHistoryEntries        = 200
+	maxHistoryBodyBytes      = 256 * 1024
 )
+
+// SSEEvent represents a single parsed Server-Sent Event emitted incrementally while streaming.
+type SSEEvent struct {
+	Seq        int       `json:"seq"`
+	Event      string    `json:"event"`
+	ID         string    `json:"id,omitempty"`
+	Data       string    `json:"data"`
+	Retry      int       `json:"retry,omitempty"`
+	Bytes      int       `json:"bytes"`
+	ReceivedAt time.Time `json:"receivedAt"`
+}
+
+// HistoryEntry records a completed or failed request execution in SQLite history.
+type HistoryEntry struct {
+	ID           string    `json:"id"`
+	CollectionID string    `json:"collectionId,omitempty"`
+	RequestID    string    `json:"requestId,omitempty"`
+	RequestName  string    `json:"requestName,omitempty"`
+	Method       string    `json:"method"`
+	URL          string    `json:"url"`
+	StatusCode   int       `json:"statusCode"`
+	StatusText   string    `json:"statusText,omitempty"`
+	DurationMs   int64     `json:"durationMs"`
+	BodySize     int       `json:"bodySize"`
+	OK           bool      `json:"ok"`
+	Error        string    `json:"error,omitempty"`
+	CreatedAt    int64     `json:"createdAt"`
+	Request      Request   `json:"request"`
+	Result       RunResult `json:"result"`
+}
 
 var (
 	templateTokenPattern  = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_$.-]+)\s*\}\}`)
@@ -122,6 +155,7 @@ type Status struct {
 }
 
 type RunRequest struct {
+	Context           context.Context   `json:"-"`
 	CollectionID      string            `json:"collectionId"`
 	EnvironmentID     string            `json:"environmentId"`
 	Request           Request           `json:"request"`
@@ -131,6 +165,8 @@ type RunRequest struct {
 	Variables         map[string]string `json:"variables,omitempty"`
 	CollectionAuth    *AuthConfig       `json:"collectionAuth,omitempty"`
 	CollectionHeaders []Header          `json:"collectionHeaders,omitempty"`
+	OnResponseHeaders func(RunResult)   `json:"-"`
+	OnSSEEvent        func(SSEEvent)    `json:"-"`
 }
 
 type RunStopResult struct {
@@ -198,24 +234,31 @@ type state struct {
 }
 
 type Service struct {
-	mu             sync.RWMutex
-	runningMu      sync.Mutex
-	path           string
-	collections    []Collection
-	activeID       string
-	lastSaveError  string
-	lastLoadError  string
-	client         *http.Client
-	defaultTimeout time.Duration
-	running        map[string]*runningRun
+	mu                    sync.RWMutex
+	runningMu             sync.Mutex
+	insecureTransportMu   sync.Mutex
+	insecureTransportBase http.RoundTripper
+	insecureTransport     *http.Transport
+	path                  string
+	collections           []Collection
+	activeID              string
+	lastSaveError         string
+	lastLoadError         string
+	client                *http.Client
+	defaultTimeout        time.Duration
+	running               map[string]*runningRun
 }
 
 type runningRun struct {
-	mu        sync.RWMutex
-	cancel    context.CancelFunc
-	stopped   bool
-	result    RunResult
-	updatedAt int64
+	mu            sync.RWMutex
+	cancel        context.CancelFunc
+	stopped       bool
+	result        RunResult
+	streamBuf     bytes.Buffer
+	streamTrunc   bool
+	streamContent string
+	hasStreamBuf  bool
+	updatedAt     int64
 }
 
 func NewService() *Service {
@@ -516,8 +559,11 @@ func (s *Service) Run(request RunRequest) RunResult {
 		}
 	}
 
-	streamHint := request.Stream || requestLooksLikeEventStream(resolvedURL, headers)
-	ctx, cancel := context.WithCancel(context.Background())
+	parentCtx := request.Context
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 	runID := strings.TrimSpace(request.RunID)
 	var running *runningRun
@@ -525,15 +571,35 @@ func (s *Service) Run(request RunRequest) RunResult {
 		running = s.registerRun(runID, cancel)
 		defer s.unregisterRun(runID, running)
 	}
-	var timeoutTimer *time.Timer
-	if !streamHint {
-		timeoutTimer = time.AfterFunc(timeoutDuration(request.TimeoutSeconds, s.defaultTimeout), cancel)
-		defer timeoutTimer.Stop()
+
+	effectiveTimeoutSec := request.TimeoutSeconds
+	if effectiveTimeoutSec <= 0 && normalized.Settings != nil && normalized.Settings.TimeoutSeconds > 0 {
+		effectiveTimeoutSec = normalized.Settings.TimeoutSeconds
 	}
+	timeout := timeoutDuration(effectiveTimeoutSec, s.defaultTimeout)
+	var timerMu sync.Mutex
+	timerArmed := true
+	timedOut := false
+	timeoutTimer := time.AfterFunc(timeout, func() {
+		timerMu.Lock()
+		if !timerArmed {
+			timerMu.Unlock()
+			return
+		}
+		timedOut = true
+		timerMu.Unlock()
+		cancel()
+	})
+	defer func() {
+		timerMu.Lock()
+		timerArmed = false
+		timerMu.Unlock()
+		timeoutTimer.Stop()
+	}()
 
 	httpRequest, err := http.NewRequestWithContext(ctx, method, resolvedURL, bodyReader)
 	if err != nil {
-		return RunResult{
+		out := RunResult{
 			OK:               false,
 			Message:          "请求创建失败",
 			Method:           method,
@@ -543,6 +609,8 @@ func (s *Service) Run(request RunRequest) RunResult {
 			Error:            err.Error(),
 			MissingVariables: missing,
 		}
+		s.recordRunHistory(request.CollectionID, normalized, out)
+		return out
 	}
 	for _, header := range headers {
 		if strings.EqualFold(header.Name, "Host") {
@@ -551,8 +619,18 @@ func (s *Service) Run(request RunRequest) RunResult {
 		}
 		httpRequest.Header.Add(header.Name, header.Value)
 	}
-	if defaultContentType != "" && httpRequest.Header.Get("Content-Type") == "" {
-		httpRequest.Header.Set("Content-Type", defaultContentType)
+	if defaultContentType != "" {
+		if normalized.BodyType == "multipart" {
+			// Always overwrite any stale/user Content-Type so the generated multipart boundary is preserved.
+			for k := range httpRequest.Header {
+				if strings.EqualFold(k, "Content-Type") {
+					delete(httpRequest.Header, k)
+				}
+			}
+			httpRequest.Header.Set("Content-Type", defaultContentType)
+		} else if httpRequest.Header.Get("Content-Type") == "" {
+			httpRequest.Header.Set("Content-Type", defaultContentType)
+		}
 	}
 	sentHeaders := responseHeaders(httpRequest.Header)
 	if httpRequest.Host != "" {
@@ -566,11 +644,16 @@ func (s *Service) Run(request RunRequest) RunResult {
 	response, err := client.Do(httpRequest)
 	duration := time.Since(start)
 	if err != nil {
+		timerMu.Lock()
+		wasTimeout := timedOut
+		timerMu.Unlock()
 		message := "请求失败"
 		if running != nil && running.wasStopped() {
 			message = "请求已停止"
+		} else if wasTimeout {
+			message = "请求超时"
 		}
-		return RunResult{
+		out := RunResult{
 			OK:               false,
 			Message:          message,
 			Method:           method,
@@ -578,15 +661,22 @@ func (s *Service) Run(request RunRequest) RunResult {
 			DurationMs:       duration.Milliseconds(),
 			SentHeaders:      sentHeaders,
 			SentBody:         sentBody,
+			Timing:           timingRec.finish(time.Now()),
 			Error:            err.Error(),
 			MissingVariables: missing,
 		}
+		s.recordRunHistory(request.CollectionID, normalized, out)
+		return out
 	}
 	defer response.Body.Close()
 
 	contentType := response.Header.Get("Content-Type")
 	streaming := isEventStreamResponse(contentType)
-	if streaming && timeoutTimer != nil {
+	if streaming {
+		// Disarm initial connect/response-header timeout once SSE headers arrive so long-lived streams stay open.
+		timerMu.Lock()
+		timerArmed = false
+		timerMu.Unlock()
 		timeoutTimer.Stop()
 	}
 	result := RunResult{
@@ -610,22 +700,19 @@ func (s *Service) Run(request RunRequest) RunResult {
 	if streaming && running != nil {
 		running.updateResult(result)
 	}
+	if request.OnResponseHeaders != nil {
+		request.OnResponseHeaders(result)
+	}
 	var body []byte
 	var truncated bool
 	var readErr error
 	if streaming {
-		body, truncated, readErr = readEventStreamBody(ctx, response.Body, func(partial []byte, partialTruncated bool) {
+		body, truncated, readErr = readEventStreamBody(ctx, response.Body, func(chunk []byte, partialTruncated bool) {
 			if running == nil {
 				return
 			}
-			next := result
-			next.DurationMs = time.Since(start).Milliseconds()
-			next.Body = responseText(partial, contentType)
-			next.BodySize = len(partial)
-			next.BodyTruncated = partialTruncated
-			next.Message = "正在接收响应"
-			running.updateResult(next)
-		})
+			running.appendStreamChunk(chunk, partialTruncated, contentType, time.Since(start).Milliseconds())
+		}, request.OnSSEEvent)
 	} else {
 		body, truncated, readErr = readResponseBody(response.Body)
 	}
@@ -636,6 +723,9 @@ func (s *Service) Run(request RunRequest) RunResult {
 	if isBinaryMediaContentType(contentType) && len(body) > 0 {
 		result.BodyBase64 = base64.StdEncoding.EncodeToString(body)
 		result.Body = fmt.Sprintf("[%s · %.1f KB]", strings.TrimSpace(strings.Split(contentType, ";")[0]), float64(len(body))/1024.0)
+	} else if !isInspectableTextContentType(contentType) && len(body) > 0 {
+		result.BodyBase64 = base64.StdEncoding.EncodeToString(body)
+		result.Body = responseText(body, contentType)
 	} else {
 		result.Body = responseText(body, contentType)
 	}
@@ -644,6 +734,7 @@ func (s *Service) Run(request RunRequest) RunResult {
 	if readErr != nil {
 		result.Message = "响应读取失败"
 		result.Error = readErr.Error()
+		s.recordRunHistory(request.CollectionID, normalized, result)
 		return result
 	}
 	result.AssertionResults = evaluateAssertions(normalized.Assertions, result)
@@ -663,7 +754,82 @@ func (s *Service) Run(request RunRequest) RunResult {
 	} else {
 		result.Message = "请求完成"
 	}
+	s.recordRunHistory(request.CollectionID, normalized, result)
 	return result
+}
+
+// RecordHistory persists a single HistoryEntry in SQLite (with automatic cap pruning).
+func (s *Service) RecordHistory(entry HistoryEntry) error {
+	if strings.TrimSpace(entry.ID) == "" {
+		entry.ID = newID("hist")
+	}
+	if entry.CreatedAt <= 0 {
+		entry.CreatedAt = time.Now().UnixMilli()
+	}
+	return insertHistoryToSQLite(s.path, entry, maxHistoryEntries)
+}
+
+// ListHistory returns the most recent request executions stored in SQLite.
+func (s *Service) ListHistory(limit int) []HistoryEntry {
+	items, err := listHistoryFromSQLite(s.path, limit)
+	if err != nil {
+		return []HistoryEntry{}
+	}
+	return items
+}
+
+// GetHistory fetches a single stored HistoryEntry by ID.
+func (s *Service) GetHistory(id string) (HistoryEntry, bool) {
+	entry, ok, err := getHistoryFromSQLite(s.path, id)
+	if err != nil || !ok {
+		return HistoryEntry{}, false
+	}
+	return entry, true
+}
+
+// DeleteHistory removes a single history record by ID.
+func (s *Service) DeleteHistory(id string) error {
+	return deleteHistoryFromSQLite(s.path, id)
+}
+
+// ClearHistory deletes all stored request history entries.
+func (s *Service) ClearHistory() error {
+	return clearHistoryFromSQLite(s.path)
+}
+
+func (s *Service) recordRunHistory(collectionID string, req Request, res RunResult) {
+	if strings.TrimSpace(s.path) == "" {
+		return
+	}
+	storedRes := res
+	if len(storedRes.Body) > maxHistoryBodyBytes {
+		storedRes.Body = storedRes.Body[:maxHistoryBodyBytes] + "\n... (history truncated)"
+		storedRes.BodyTruncated = true
+	}
+	if len(storedRes.BodyBase64) > maxHistoryBodyBytes {
+		storedRes.BodyBase64 = ""
+	}
+	if len(storedRes.SentBody) > maxHistoryBodyBytes {
+		storedRes.SentBody = storedRes.SentBody[:maxHistoryBodyBytes] + "\n... (history truncated)"
+	}
+	entry := HistoryEntry{
+		ID:           newID("hist"),
+		CollectionID: collectionID,
+		RequestID:    req.ID,
+		RequestName:  req.Name,
+		Method:       firstNonEmpty(res.Method, req.Method),
+		URL:          firstNonEmpty(res.RequestURL, req.URL),
+		StatusCode:   res.StatusCode,
+		StatusText:   res.StatusText,
+		DurationMs:   res.DurationMs,
+		BodySize:     res.BodySize,
+		OK:           res.OK,
+		Error:        res.Error,
+		CreatedAt:    time.Now().UnixMilli(),
+		Request:      req,
+		Result:       storedRes,
+	}
+	_ = insertHistoryToSQLite(s.path, entry, maxHistoryEntries)
 }
 
 func (s *Service) load() {
@@ -811,18 +977,48 @@ func (run *runningRun) updateResult(result RunResult) {
 	run.mu.Unlock()
 }
 
+func (run *runningRun) appendStreamChunk(chunk []byte, truncated bool, contentType string, durationMs int64) {
+	run.mu.Lock()
+	if len(chunk) > 0 && run.streamBuf.Len() < maxEventStreamBodyBytes {
+		remaining := maxEventStreamBodyBytes - run.streamBuf.Len()
+		if len(chunk) > remaining {
+			run.streamBuf.Write(chunk[:remaining])
+			run.streamTrunc = true
+		} else {
+			run.streamBuf.Write(chunk)
+		}
+	}
+	if truncated {
+		run.streamTrunc = true
+	}
+	run.hasStreamBuf = true
+	run.streamContent = contentType
+	run.result.DurationMs = durationMs
+	run.result.BodySize = run.streamBuf.Len()
+	run.result.BodyTruncated = run.streamTrunc
+	run.result.Message = "正在接收响应"
+	run.updatedAt = time.Now().UnixMilli()
+	run.mu.Unlock()
+}
+
 func (run *runningRun) snapshot() RunSnapshot {
 	run.mu.RLock()
 	defer run.mu.RUnlock()
 	if run.result.RequestURL == "" && run.result.Method == "" {
 		return RunSnapshot{OK: true, Running: true, Message: "请求中", UpdatedAt: run.updatedAt}
 	}
+	res := run.result
+	if run.hasStreamBuf {
+		res.Body = responseText(run.streamBuf.Bytes(), run.streamContent)
+		res.BodySize = run.streamBuf.Len()
+		res.BodyTruncated = run.streamTrunc
+	}
 	return RunSnapshot{
 		OK:        true,
 		Running:   true,
-		Message:   run.result.Message,
+		Message:   res.Message,
 		UpdatedAt: run.updatedAt,
-		Result:    run.result,
+		Result:    res,
 	}
 }
 
@@ -1425,27 +1621,98 @@ func normalizeOperator(operator string) string {
 }
 
 func applyVariables(text string, variables map[string]string) (string, []string) {
-	missing := []string{}
-	result := templateTokenPattern.ReplaceAllStringFunc(text, func(match string) string {
-		groups := templateTokenPattern.FindStringSubmatch(match)
-		if len(groups) != 2 {
+	current := text
+	var lastMissing []string
+	for pass := 0; pass < maxVariableResolvePasses; pass++ {
+		missing := []string{}
+		changed := false
+		next := templateTokenPattern.ReplaceAllStringFunc(current, func(match string) string {
+			groups := templateTokenPattern.FindStringSubmatch(match)
+			if len(groups) != 2 {
+				return match
+			}
+			name := groups[1]
+			if dynamic, ok := dynamicVariableValue(name); ok {
+				changed = true
+				return dynamic
+			}
+			if value, ok := variables[name]; ok {
+				if value != match {
+					changed = true
+				}
+				return value
+			}
+			missing = append(missing, name)
 			return match
+		})
+		current = next
+		lastMissing = missing
+		if !changed {
+			break
 		}
-		name := groups[1]
-		if dynamic, ok := dynamicVariableValue(name); ok {
-			return dynamic
+	}
+	return current, lastMissing
+}
+
+var bracedPathParamPattern = regexp.MustCompile(`\{([^{}/]+)\}`)
+
+func replaceURLPathParams(rawURL string, pathValues map[string]string) string {
+	if len(pathValues) == 0 || rawURL == "" {
+		return rawURL
+	}
+	// Separate query/fragment suffix so path param substitution never touches query or fragment.
+	suffixIdx := len(rawURL)
+	if qIdx := strings.IndexAny(rawURL, "?#"); qIdx >= 0 {
+		suffixIdx = qIdx
+	}
+	beforeSuffix := rawURL[:suffixIdx]
+	suffix := rawURL[suffixIdx:]
+
+	// Separate scheme://authority prefix so port numbers (e.g. :8080) or host are never touched.
+	prefix := ""
+	pathPart := beforeSuffix
+	if schemeIdx := strings.Index(beforeSuffix, "://"); schemeIdx >= 0 {
+		rest := beforeSuffix[schemeIdx+3:]
+		slashIdx := strings.IndexByte(rest, '/')
+		if slashIdx < 0 {
+			// URL has no path component at all.
+			return rawURL
 		}
-		if value, ok := variables[name]; ok {
-			return value
+		splitAt := schemeIdx + 3 + slashIdx
+		prefix = beforeSuffix[:splitAt]
+		pathPart = beforeSuffix[splitAt:]
+	}
+
+	if pathPart == "" {
+		return rawURL
+	}
+	segments := strings.Split(pathPart, "/")
+	for i, seg := range segments {
+		if seg == "" {
+			continue
 		}
-		missing = append(missing, name)
-		return match
-	})
-	return result, missing
+		if strings.HasPrefix(seg, ":") {
+			if val, ok := pathValues[seg[1:]]; ok {
+				segments[i] = val
+				continue
+			}
+		}
+		if strings.ContainsRune(seg, '{') {
+			segments[i] = bracedPathParamPattern.ReplaceAllStringFunc(seg, func(match string) string {
+				key := match[1 : len(match)-1]
+				if val, ok := pathValues[key]; ok {
+					return val
+				}
+				return match
+			})
+		}
+	}
+	return prefix + strings.Join(segments, "/") + suffix
 }
 
 func resolveRequestURL(rawURL string, params []Param, variables map[string]string) (string, []string) {
 	resolvedURL, missing := applyVariables(rawURL, variables)
+	pathValues := make(map[string]string)
 	for _, param := range params {
 		if !param.Enabled || param.Type != "path" || strings.TrimSpace(param.Name) == "" {
 			continue
@@ -1454,28 +1721,16 @@ func resolveRequestURL(rawURL string, params []Param, variables map[string]strin
 		value, missingValue := applyVariables(param.Value, variables)
 		missing = append(missing, missingName...)
 		missing = append(missing, missingValue...)
-		if strings.TrimSpace(name) == "" {
+		name = strings.TrimSpace(name)
+		if name == "" {
 			continue
 		}
-		escapedValue := url.PathEscape(value)
-		resolvedURL = strings.ReplaceAll(resolvedURL, ":"+name, escapedValue)
-		resolvedURL = strings.ReplaceAll(resolvedURL, "{"+name+"}", escapedValue)
+		pathValues[name] = url.PathEscape(value)
 	}
+	resolvedURL = replaceURLPathParams(resolvedURL, pathValues)
 
-	parsed, err := url.Parse(resolvedURL)
-	if err != nil {
-		for _, param := range params {
-			if param.Enabled && param.Type == "query" && strings.TrimSpace(param.Name) != "" {
-				_, missingName := applyVariables(param.Name, variables)
-				_, missingValue := applyVariables(param.Value, variables)
-				missing = append(missing, missingName...)
-				missing = append(missing, missingValue...)
-			}
-		}
-		return resolvedURL, missing
-	}
-
-	query := parsed.Query()
+	type queryKV struct{ k, v string }
+	var extraQuery []queryKV
 	for _, param := range params {
 		if !param.Enabled || param.Type != "query" || strings.TrimSpace(param.Name) == "" {
 			continue
@@ -1487,10 +1742,37 @@ func resolveRequestURL(rawURL string, params []Param, variables map[string]strin
 		if strings.TrimSpace(name) == "" {
 			continue
 		}
-		query.Add(name, value)
+		extraQuery = append(extraQuery, queryKV{k: name, v: value})
 	}
-	parsed.RawQuery = query.Encode()
-	return parsed.String(), missing
+	if len(extraQuery) == 0 {
+		return resolvedURL, missing
+	}
+
+	// Update only the query string without re-encoding or corrupting percent-encoded path params (e.g. %2F).
+	baseAndQuery := resolvedURL
+	fragment := ""
+	if hashIdx := strings.IndexByte(resolvedURL, '#'); hashIdx >= 0 {
+		baseAndQuery = resolvedURL[:hashIdx]
+		fragment = resolvedURL[hashIdx:]
+	}
+	basePart := baseAndQuery
+	rawQuery := ""
+	if qIdx := strings.IndexByte(baseAndQuery, '?'); qIdx >= 0 {
+		basePart = baseAndQuery[:qIdx]
+		rawQuery = baseAndQuery[qIdx+1:]
+	}
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return resolvedURL, missing
+	}
+	for _, kv := range extraQuery {
+		query.Add(kv.k, kv.v)
+	}
+	encoded := query.Encode()
+	if encoded == "" {
+		return basePart + fragment, missing
+	}
+	return basePart + "?" + encoded + fragment, missing
 }
 
 func isEventStreamResponse(contentType string) bool {
@@ -1513,34 +1795,111 @@ func requestLooksLikeEventStream(resolvedURL string, headers []Header) bool {
 	return false
 }
 
-func readEventStreamBody(ctx context.Context, body io.ReadCloser, onUpdate func([]byte, bool)) ([]byte, bool, error) {
+func readEventStreamBody(ctx context.Context, body io.ReadCloser, onChunk func([]byte, bool), onEvent func(SSEEvent)) ([]byte, bool, error) {
 	var buffer bytes.Buffer
 	reader := bufio.NewReader(body)
 	truncated := false
+
+	var (
+		seq       int
+		curEvent  string
+		curID     string
+		curRetry  int
+		dataLines []string
+		hasFields bool
+	)
+
+	flushEvent := func() {
+		if !hasFields {
+			return
+		}
+		seq++
+		evName := strings.TrimSpace(curEvent)
+		if evName == "" {
+			evName = "message"
+		}
+		data := strings.Join(dataLines, "\n")
+		ev := SSEEvent{
+			Seq:        seq,
+			Event:      evName,
+			ID:         strings.TrimSpace(curID),
+			Data:       data,
+			Retry:      curRetry,
+			Bytes:      len(data),
+			ReceivedAt: time.Now(),
+		}
+		curEvent = ""
+		curID = ""
+		curRetry = 0
+		dataLines = nil
+		hasFields = false
+		if onEvent != nil {
+			onEvent(ev)
+		}
+	}
+
+	feedLine := func(rawLine string) {
+		line := strings.TrimRight(rawLine, "\r\n")
+		if line == "" {
+			flushEvent()
+			return
+		}
+		if strings.HasPrefix(line, ":") {
+			return
+		}
+		fieldName := line
+		fieldVal := ""
+		if idx := strings.IndexByte(line, ':'); idx >= 0 {
+			fieldName = line[:idx]
+			fieldVal = line[idx+1:]
+			if strings.HasPrefix(fieldVal, " ") {
+				fieldVal = fieldVal[1:]
+			}
+		}
+		switch fieldName {
+		case "event":
+			curEvent = fieldVal
+			hasFields = true
+		case "data":
+			dataLines = append(dataLines, fieldVal)
+			hasFields = true
+		case "id":
+			curID = fieldVal
+			hasFields = true
+		case "retry":
+			if n, err := strconv.Atoi(strings.TrimSpace(fieldVal)); err == nil && n >= 0 {
+				curRetry = n
+			}
+			hasFields = true
+		}
+	}
+
 	for {
 		line, err := reader.ReadString('\n')
 		if line != "" {
-			changed := false
+			var appended []byte
 			if buffer.Len() < maxEventStreamBodyBytes {
 				remaining := maxEventStreamBodyBytes - buffer.Len()
 				if len(line) > remaining {
-					buffer.WriteString(line[:remaining])
+					appended = []byte(line[:remaining])
+					buffer.Write(appended)
 					truncated = true
-					changed = true
 				} else {
-					buffer.WriteString(line)
-					changed = true
+					appended = []byte(line)
+					buffer.Write(appended)
 				}
 			} else {
 				truncated = true
 			}
-			if changed && onUpdate != nil {
-				onUpdate(buffer.Bytes(), truncated)
+			if onChunk != nil && (len(appended) > 0 || truncated) {
+				onChunk(appended, truncated)
 			}
+			feedLine(line)
 		}
 		if err == nil {
 			continue
 		}
+		flushEvent()
 		if errors.Is(err, io.EOF) {
 			return eventStreamBytes(buffer), truncated, nil
 		}
@@ -1573,17 +1932,35 @@ func readResponseBody(reader io.Reader) ([]byte, bool, error) {
 	return body, false, nil
 }
 
-func responseText(body []byte, contentType string) string {
-	mediaType, _, _ := mime.ParseMediaType(contentType)
+func isInspectableTextContentType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		mediaType = strings.TrimSpace(strings.Split(contentType, ";")[0])
+	}
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 	switch {
-	case strings.HasPrefix(mediaType, "text/"),
+	case mediaType == "",
+		strings.HasPrefix(mediaType, "text/"),
 		strings.Contains(mediaType, "json"),
 		strings.Contains(mediaType, "xml"),
-		mediaType == "":
-		return strings.ToValidUTF8(string(body), "")
+		mediaType == "application/javascript",
+		mediaType == "application/ecmascript",
+		mediaType == "application/yaml",
+		mediaType == "application/x-yaml",
+		mediaType == "application/x-www-form-urlencoded",
+		mediaType == "application/graphql",
+		strings.HasSuffix(mediaType, "+yaml"):
+		return true
 	default:
-		return fmt.Sprintf("<%d bytes binary response>", len(body))
+		return false
 	}
+}
+
+func responseText(body []byte, contentType string) string {
+	if isInspectableTextContentType(contentType) {
+		return strings.ToValidUTF8(string(body), "")
+	}
+	return fmt.Sprintf("<%d bytes binary response>", len(body))
 }
 
 func responseHeaders(headers http.Header) []Header {
@@ -1714,12 +2091,19 @@ func assertionActualWithCache(assertion Assertion, result RunResult, cache *asse
 }
 
 func compareActual(assertion Assertion, actual string, exists bool) (bool, string) {
-	switch assertion.Operator {
-	case "exists":
+	if assertion.Operator == "exists" {
 		if exists {
 			return true, "存在"
 		}
 		return false, "不存在"
+	}
+	if !exists && (assertion.Kind == "json" || assertion.Kind == "header") {
+		if assertion.Kind == "json" {
+			return false, "JSON 路径不存在"
+		}
+		return false, "响应头不存在"
+	}
+	switch assertion.Operator {
 	case "equals":
 		if assertion.Kind == "json" && semanticJSONEqual(actual, assertion.Expected) {
 			return true, "相等"
@@ -1729,6 +2113,9 @@ func compareActual(assertion Assertion, actual string, exists bool) (bool, strin
 		}
 		return false, "不相等"
 	case "not_equals":
+		if assertion.Kind == "json" && semanticJSONEqual(actual, assertion.Expected) {
+			return false, "相等"
+		}
 		if actual != assertion.Expected {
 			return true, "不相等"
 		}
@@ -1783,70 +2170,135 @@ func semanticJSONEqual(actual string, expected string) bool {
 	if leftDecoder.Decode(&left) != nil || rightDecoder.Decode(&right) != nil {
 		return false
 	}
+	// Reject trailing garbage after the first JSON value.
+	var extra interface{}
+	if !errors.Is(leftDecoder.Decode(&extra), io.EOF) || !errors.Is(rightDecoder.Decode(&extra), io.EOF) {
+		return false
+	}
 	return reflect.DeepEqual(left, right)
 }
 
-func jsonPathValue(value interface{}, path string) (interface{}, bool) {
+type jsonPathStep struct {
+	isIndex bool
+	key     string
+	index   int
+}
+
+func parseJSONPath(path string) ([]jsonPathStep, bool) {
 	path = strings.TrimSpace(path)
-	path = strings.TrimPrefix(path, "$")
-	path = strings.TrimPrefix(path, ".")
-	if path == "" {
-		return value, true
+	if path == "" || path == "$" {
+		return nil, true
+	}
+	i := 0
+	if path[0] == '$' {
+		i = 1
+	}
+	var steps []jsonPathStep
+	for i < len(path) {
+		switch path[i] {
+		case '.':
+			i++
+			start := i
+			for i < len(path) && path[i] != '.' && path[i] != '[' {
+				i++
+			}
+			if i == start {
+				return nil, false
+			}
+			steps = append(steps, jsonPathStep{key: path[start:i]})
+		case '[':
+			i++
+			for i < len(path) && (path[i] == ' ' || path[i] == '\t') {
+				i++
+			}
+			if i >= len(path) {
+				return nil, false
+			}
+			if path[i] == '"' || path[i] == '\'' {
+				quote := path[i]
+				i++
+				var sb strings.Builder
+				closed := false
+				for i < len(path) {
+					ch := path[i]
+					i++
+					if ch == '\\' && i < len(path) {
+						sb.WriteByte(path[i])
+						i++
+						continue
+					}
+					if ch == quote {
+						closed = true
+						break
+					}
+					sb.WriteByte(ch)
+				}
+				if !closed {
+					return nil, false
+				}
+				for i < len(path) && (path[i] == ' ' || path[i] == '\t') {
+					i++
+				}
+				if i >= len(path) || path[i] != ']' {
+					return nil, false
+				}
+				i++
+				steps = append(steps, jsonPathStep{key: sb.String()})
+			} else {
+				closeIdx := strings.IndexByte(path[i:], ']')
+				if closeIdx <= 0 {
+					return nil, false
+				}
+				rawIdx := strings.TrimSpace(path[i : i+closeIdx])
+				idx, err := strconv.Atoi(rawIdx)
+				if err != nil {
+					return nil, false
+				}
+				i += closeIdx + 1
+				steps = append(steps, jsonPathStep{isIndex: true, index: idx})
+			}
+		default:
+			if i != 0 {
+				return nil, false
+			}
+			start := i
+			for i < len(path) && path[i] != '.' && path[i] != '[' {
+				i++
+			}
+			if i == start {
+				return nil, false
+			}
+			steps = append(steps, jsonPathStep{key: path[start:i]})
+		}
+	}
+	return steps, true
+}
+
+func jsonPathValue(value interface{}, path string) (interface{}, bool) {
+	steps, ok := parseJSONPath(path)
+	if !ok {
+		return nil, false
 	}
 	current := value
-	for _, rawSegment := range strings.Split(path, ".") {
-		if rawSegment == "" {
-			return nil, false
-		}
-		name, indexes, ok := parsePathSegment(rawSegment)
-		if !ok {
-			return nil, false
-		}
-		if name != "" {
+	for _, step := range steps {
+		if step.isIndex {
+			array, ok := current.([]interface{})
+			if !ok || step.index < 0 || step.index >= len(array) {
+				return nil, false
+			}
+			current = array[step.index]
+		} else {
 			object, ok := current.(map[string]interface{})
 			if !ok {
 				return nil, false
 			}
-			current, ok = object[name]
+			current, ok = object[step.key]
 			if !ok {
 				return nil, false
 			}
 		}
-		for _, index := range indexes {
-			array, ok := current.([]interface{})
-			if !ok || index < 0 || index >= len(array) {
-				return nil, false
-			}
-			current = array[index]
-		}
 	}
 	return current, true
-}
-
-func parsePathSegment(segment string) (string, []int, bool) {
-	nameEnd := strings.Index(segment, "[")
-	name := segment
-	if nameEnd >= 0 {
-		name = segment[:nameEnd]
-	}
-	remaining := segment[len(name):]
-	indexes := []int{}
-	for remaining != "" {
-		if !strings.HasPrefix(remaining, "[") {
-			return "", nil, false
-		}
-		closeAt := strings.Index(remaining, "]")
-		if closeAt <= 1 {
-			return "", nil, false
-		}
-		index, err := strconv.Atoi(remaining[1:closeAt])
-		if err != nil {
-			return "", nil, false
-		}
-		indexes = append(indexes, index)
-		remaining = remaining[closeAt+1:]
-	}
-	return name, indexes, true
 }
 
 func stringifyValue(value interface{}) string {

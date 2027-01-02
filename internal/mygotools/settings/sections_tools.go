@@ -6,189 +6,283 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"fancun/internal/mygoui"
+	"fancun/internal/mygoui/lucide"
 	"fancun/internal/ocr"
 	"fancun/internal/secrets"
 	"fancun/internal/settings"
 	"fancun/internal/toolwindows"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 // ============================================================================
 // Section 4: 截图与网速小窗
 // ============================================================================
 
-func (c *controller) renderCaptureNetSection(ctx *ui.Context, tk *theme.Tokens, st auxState) {
-	mygoui.SectionCard(ctx, "截图行为与保存", "配置区域截图完成后的自动动作、保存路径、画质以及自动打码规则。", func() {
-		renderToggleRow(ctx, tk, "shot-auto-copy", "截图后自动复制", "区域截图完成后自动复制 PNG 到系统剪贴板。", &c.shotAutoCopy, func(on bool) {
-			if _, ok := c.mutateSettings(func(s *settings.AppSettings) { s.Screenshot.AutoCopy = on }); ok {
+func (c *controller) renderCaptureNetSection(vs *viewSignals, syncOnUI func()) {
+	mygoui.SectionCard("截图行为与保存", "配置区域截图完成后的自动动作、保存路径、画质以及自动打码规则。", func() {
+		renderToggleRow("截图后自动复制", "区域截图完成后自动复制 PNG 到系统剪贴板。", vs.shotAutoCopy, func(on bool) {
+			if _, ok := c.mutateSettings(func(cfg *settings.AppSettings) { cfg.Screenshot.AutoCopy = on }); ok {
+				syncOnUI()
 				c.toastSuccess("截图自动复制设置已保存")
 			}
 		})
-		renderToggleRow(ctx, tk, "shot-auto-pin", "截图后自动贴图", "区域截图完成后自动创建独立置顶贴图窗口。", &c.shotAutoPin, func(on bool) {
-			if _, ok := c.mutateSettings(func(s *settings.AppSettings) { s.Screenshot.AutoPin = on }); ok {
+		renderToggleRow("截图后自动贴图", "区域截图完成后自动创建独立置顶贴图窗口。", vs.shotAutoPin, func(on bool) {
+			if _, ok := c.mutateSettings(func(cfg *settings.AppSettings) { cfg.Screenshot.AutoPin = on }); ok {
+				syncOnUI()
 				c.toastSuccess("截图自动贴图设置已保存")
 			}
 		})
-		renderToggleRow(ctx, tk, "shot-auto-save", "截图后自动保存", "区域截图完成后按下方目录与文件名模板写入 PNG。", &c.shotAutoSave, func(on bool) {
-			if _, ok := c.mutateSettings(func(s *settings.AppSettings) { s.Screenshot.AutoSave = on }); ok {
+		renderToggleRow("截图后自动保存", "区域截图完成后按下方目录与文件名模板写入 PNG。", vs.shotAutoSave, func(on bool) {
+			if _, ok := c.mutateSettings(func(cfg *settings.AppSettings) { cfg.Screenshot.AutoSave = on }); ok {
+				syncOnUI()
 				c.toastSuccess("截图自动保存设置已保存")
 			}
 		})
 
-		ui.Row(ctx).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			renderLabeledField(ctx, tk, "截图保存目录", func() {
-				field.Input(ctx.Key("shot-save-dir"), &c.shotSaveDir, field.InputProps{
-					Placeholder: `C:\Users\...\Pictures\Fancun`,
-				}).MinWidth(0)
+		ui.Row().Style(s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+			renderLabeledField("截图保存目录", func() {
+				ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch), s.MinWidth(0)).Children(func() {
+					ui.TextInput(vs.shotSaveDir).
+						Placeholder(`C:\Users\...\Pictures\Fancun`).
+						OnChange(func() {
+							c.stateMu.Lock()
+							c.shotSaveDir = vs.shotSaveDir.Peek()
+							c.stateMu.Unlock()
+						}).
+						Style(s.Grow(1), s.Basis(0), s.MinWidth(0))
+
+					mygoui.Button("浏览...", mygoui.ButtonProps{
+						Variant: mygoui.BtnDefault,
+						Size:    mygoui.SizeSmall,
+						Icon:    lucide.FolderOpen(),
+						OnClick: c.handlePickScreenshotDir,
+					})
+				})
 			})
 		})
 
-		ui.Row(ctx).Gap(12).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			renderLabeledField(ctx, tk, "文件名模板", func() {
-				field.Input(ctx.Key("shot-template"), &c.shotTemplate, field.InputProps{
-					Placeholder: "fancun_{date}_{time}",
-				}).MinWidth(0)
+		ui.Row().Style(s.Gap(12), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+			renderLabeledField("文件名模板", func() {
+				ui.TextInput(vs.shotTemplate).
+					Placeholder("fancun_{date}_{time}").
+					OnChange(func() {
+						c.stateMu.Lock()
+						c.shotTemplate = vs.shotTemplate.Peek()
+						c.stateMu.Unlock()
+					}).
+					Style(s.Width(s.Fill), s.MinWidth(0))
 			})
-			renderLabeledField(ctx, tk, "截图画质 (1-100)", func() {
-				field.Input(ctx.Key("shot-quality"), &c.shotQuality, field.InputProps{
-					Placeholder: "90",
-				}).MinWidth(0)
+			renderLabeledField("截图画质 (1-100)", func() {
+				ui.TextInput(vs.shotQuality).
+					Placeholder("90").
+					OnChange(func() {
+						c.stateMu.Lock()
+						c.shotQuality = vs.shotQuality.Peek()
+						c.stateMu.Unlock()
+					}).
+					Style(s.Width(s.Fill), s.MinWidth(0))
 			})
 		})
 
-		mygoui.DividerH(ctx)
+		mygoui.DividerH()
 
-		renderToggleRow(ctx, tk, "shot-auto-redact", "截图自动打码", "复制、保存或贴图前自动遮盖命中的敏感文字区域。", &c.shotAutoRedact, func(on bool) {
-			if _, ok := c.mutateSettings(func(s *settings.AppSettings) { s.Screenshot.AutoRedact = on }); ok {
+		renderToggleRow("截图自动打码", "复制、保存或贴图前自动按统一脱敏词库与内置规则遮盖敏感文字区域。", vs.shotAutoRedact, func(on bool) {
+			if _, ok := c.mutateSettings(func(cfg *settings.AppSettings) { cfg.Screenshot.AutoRedact = on }); ok {
+				syncOnUI()
 				c.toastSuccess("自动打码开关已保存")
 			}
 		})
-		renderToggleRow(ctx, tk, "shot-redact-phones", "自动遮盖手机号", "开启自动打码后自动识别并遮盖手机号码。", &c.shotRedactPhn, func(on bool) {
-			if _, ok := c.mutateSettings(func(s *settings.AppSettings) { s.Screenshot.RedactPhones = on }); ok {
-				c.toastSuccess("手机号打码设置已保存")
+
+		ui.Row().Style(
+			s.Gap(12),
+			s.Align(s.Center),
+			s.Padding(10, 12),
+			s.Radius(8),
+			s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.025), s.RGBA(255, 255, 255, 0.03))),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border.Alpha(0.7)),
+			s.AlignSelf(s.Stretch),
+			s.MinWidth(0),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.Column().Style(s.Gap(2), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+				ui.Text("敏感词与内置规则已与工作文档打通").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true))
+				ui.Text("公司词库包、个人全局词典、手机号/密钥/IP 规则与本地模型均自动同步生效。").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+			})
+			if c.deps.OpenWorkDocsDict != nil {
+				mygoui.Button("前往工作文档脱敏词库", mygoui.ButtonProps{
+					Variant: mygoui.BtnDefault,
+					Size:    mygoui.SizeSmall,
+					OnClick: c.deps.OpenWorkDocsDict,
+				})
 			}
 		})
 
-		ui.Row(ctx).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			renderLabeledField(ctx, tk, "打码关键词（每行一个）", func() {
-				field.TextArea(ctx.Key("shot-redact-kw"), &c.shotRedactKw, field.TextAreaProps{
-					Placeholder: "每行输入一个敏感关键词",
-					MinRows:     3,
-					MaxRows:     5,
-				}).MinWidth(0)
+		ui.Row().Style(s.Gap(8), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+			mygoui.Button("保存截图配置", mygoui.ButtonProps{
+				Variant: mygoui.BtnPrimary,
+				Size:    mygoui.SizeSmall,
+				OnClick: func() {
+					c.handleSaveScreenshotSettings()
+					syncOnUI()
+				},
 			})
 		})
+	}).Style(s.MinWidth(0))
 
-		ui.Row(ctx).Gap(8).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			if action.Button(ctx.Key("save-shot"), "保存截图与打码配置", action.ButtonProps{
-				Variant: action.Primary,
-				Size:    theme.Small,
-			}).Clicked() {
-				c.handleSaveScreenshotSettings()
-			}
-		})
-	}).MinWidth(0)
-
-	mygoui.SectionCard(ctx, "网速悬浮小窗", "管理贴边实时网速小窗的显示状态、吸附位置与全屏自动隐藏。", func() {
-		renderToggleRow(ctx, tk, "net-mini-visible", "显示网速小窗", "开启后在桌面或任务栏旁置顶显示实时上下行速率。", &c.netMiniVisible, func(on bool) {
+	mygoui.SectionCard("网速悬浮小窗", "管理贴边实时网速小窗的显示状态、吸附位置与全屏自动隐藏。", func() {
+		renderToggleRow("显示网速小窗", "开启后在桌面或任务栏旁置顶显示实时上下行速率。", vs.netMiniVisible, func(on bool) {
 			c.handleToggleNetworkMini(on)
+			syncOnUI()
 		})
 
-		ui.Column(ctx).Gap(6).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			ui.Text(ctx, "贴边位置").FontSize(12).FontWeight(600).TextColor(tk.Text).SingleLine()
-			ui.Row(ctx).Gap(8).Wrap().AlignSelf(ui.Stretch).MinWidth(0).Children(func() {
-				for _, item := range netMiniAnchors {
-					variant := action.Default
-					if st.netMiniAnchor == item.id {
-						variant = action.Primary
-					}
-					if action.Button(ctx.Key("net-anchor-"+item.id), item.label, action.ButtonProps{
-						Variant: variant,
-						Size:    theme.Small,
-					}).Clicked() {
-						c.handleSetNetworkMiniAnchor(item.id)
-					}
-				}
+		ui.Dynamic(func() {
+			st := vs.status.Get()
+			ui.Column().Style(s.Gap(12), s.AlignSelf(s.Stretch), s.MinWidth(0)).Children(func() {
+				ui.Column().Style(s.Gap(6), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+					ui.Text("贴边位置").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true))
+					ui.Row().Style(s.Gap(8), s.Wrap(true), s.AlignSelf(s.Stretch), s.MinWidth(0)).Children(func() {
+						for _, item := range netMiniAnchors {
+							anchor := item
+							variant := mygoui.BtnDefault
+							if st.netMiniAnchor == anchor.id {
+								variant = mygoui.BtnPrimary
+							}
+							mygoui.Button(anchor.label, mygoui.ButtonProps{
+								Variant: variant,
+								Size:    mygoui.SizeSmall,
+								OnClick: func() {
+									c.handleSetNetworkMiniAnchor(anchor.id)
+									syncOnUI()
+								},
+							})
+						}
+					})
+				})
+
+				ui.Column().Style(s.Gap(6), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+					ui.Text("多屏跟随策略").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true))
+					ui.Row().Style(s.Gap(8), s.Wrap(true), s.AlignSelf(s.Stretch), s.MinWidth(0)).Children(func() {
+						for _, item := range netMiniScreenModes {
+							mode := item
+							variant := mygoui.BtnDefault
+							if st.netMiniScreen == mode.id {
+								variant = mygoui.BtnPrimary
+							}
+							mygoui.Button(mode.label, mygoui.ButtonProps{
+								Variant: variant,
+								Size:    mygoui.SizeSmall,
+								OnClick: func() {
+									c.handleSetNetworkMiniScreenMode(mode.id)
+									syncOnUI()
+								},
+							})
+						}
+					})
+				})
 			})
 		})
 
-		ui.Column(ctx).Gap(6).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			ui.Text(ctx, "多屏跟随策略").FontSize(12).FontWeight(600).TextColor(tk.Text).SingleLine()
-			ui.Row(ctx).Gap(8).Wrap().AlignSelf(ui.Stretch).MinWidth(0).Children(func() {
-				for _, item := range netMiniScreenModes {
-					variant := action.Default
-					if st.netMiniScreen == item.id {
-						variant = action.Primary
-					}
-					if action.Button(ctx.Key("net-screen-"+item.id), item.label, action.ButtonProps{
-						Variant: variant,
-						Size:    theme.Small,
-					}).Clicked() {
-						c.handleSetNetworkMiniScreenMode(item.id)
-					}
-				}
-			})
-		})
-
-		renderToggleRow(ctx, tk, "net-mini-autohide", "全屏应用自动隐藏", "检测到游戏或视频全屏时自动隐藏网速小窗。", &c.netMiniAutoHide, func(on bool) {
+		renderToggleRow("全屏应用自动隐藏", "检测到游戏或视频全屏时自动隐藏网速小窗。", vs.netMiniAutoHide, func(on bool) {
 			c.handleSetNetworkMiniAutoHide(on)
+			syncOnUI()
 		})
 
-		tagText, tagColor := "已隐藏", display.TagGray
-		if st.netMiniVisible {
-			tagText, tagColor = "运行中", display.TagSuccess
-		}
-		renderStatusRow(ctx, tk, "当前状态", st.netMiniStatus, tagText, tagColor)
-		if st.netMiniHasErr {
-			ui.Text(ctx, st.netMiniError).FontSize(12).TextColor(tk.Error)
-		}
-
-		ui.Row(ctx).Gap(8).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			if action.Button(ctx.Key("reset-net-mini"), "重置小窗位置", action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).Clicked() {
-				c.handleResetNetworkMini()
+		ui.Dynamic(func() {
+			st := vs.status.Get()
+			tagText, tagColor := "已隐藏", mygoui.TagDefault
+			if st.netMiniVisible {
+				tagText, tagColor = "运行中", mygoui.TagSuccess
 			}
-			if action.Button(ctx.Key("refresh-net-mini"), "刷新小窗状态", action.ButtonProps{
-				Variant: action.Filled,
-				Size:    theme.Small,
-			}).Clicked() {
-				c.refreshNetworkMiniStatus()
-				c.invalidate()
-				c.toastSuccess("网速小窗状态已刷新")
-			}
+			ui.Column().Style(s.Gap(8), s.AlignSelf(s.Stretch), s.MinWidth(0)).Children(func() {
+				renderStatusRow("当前状态", st.netMiniStatus, tagText, tagColor)
+				if st.netMiniHasErr {
+					ui.Text(st.netMiniError).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+				}
+			})
 		})
-	}).MinWidth(0)
+
+		ui.Row().Style(s.Gap(8), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+			mygoui.Button("重置小窗位置", mygoui.ButtonProps{
+				Variant: mygoui.BtnDefault,
+				Size:    mygoui.SizeSmall,
+				OnClick: func() {
+					c.handleResetNetworkMini()
+					syncOnUI()
+				},
+			})
+			mygoui.Button("刷新小窗状态", mygoui.ButtonProps{
+				Variant: mygoui.BtnFilled,
+				Size:    mygoui.SizeSmall,
+				OnClick: func() {
+					c.runAsyncStatus(func() {
+						c.refreshNetworkMiniStatus()
+						c.toastSuccess("网速小窗状态已刷新")
+					})
+				},
+			})
+		})
+	}).Style(s.MinWidth(0))
+}
+
+func (c *controller) handlePickScreenshotDir() {
+	picker := c.pickDirectory
+	if picker == nil {
+		picker = defaultPickDirectory
+	}
+	c.stateMu.Lock()
+	curDir := strings.TrimSpace(c.shotSaveDir)
+	c.stateMu.Unlock()
+	win := c.window()
+
+	c.runAsyncStatus(func() {
+		dir, err := picker(win, curDir)
+		if err != nil {
+			c.toastError("选择目录失败：" + err.Error())
+			return
+		}
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		c.stateMu.Lock()
+		c.shotSaveDir = dir
+		c.stateMu.Unlock()
+		if _, ok := c.mutateSettings(func(cfg *settings.AppSettings) {
+			cfg.Screenshot.SaveDir = dir
+		}); ok {
+			c.toastSuccess("截图保存目录已更新")
+		}
+	})
 }
 
 func (c *controller) handleSaveScreenshotSettings() {
-	quality, err := strconv.Atoi(strings.TrimSpace(c.shotQuality))
+	c.stateMu.Lock()
+	rawQuality := strings.TrimSpace(c.shotQuality)
+	saveDir := strings.TrimSpace(c.shotSaveDir)
+	template := strings.TrimSpace(c.shotTemplate)
+	c.stateMu.Unlock()
+
+	quality, err := strconv.Atoi(rawQuality)
 	if err != nil || quality < 1 || quality > 100 {
 		c.toastError("截图画质需为 1 到 100 的整数")
 		return
 	}
-	saveDir := strings.TrimSpace(c.shotSaveDir)
-	template := strings.TrimSpace(c.shotTemplate)
-	keywords := splitLines(c.shotRedactKw)
 
-	if _, ok := c.mutateSettings(func(s *settings.AppSettings) {
-		s.Screenshot.SaveDir = saveDir
-		s.Screenshot.FilenameTemplate = template
-		s.Screenshot.Quality = quality
-		s.Screenshot.RedactKeywords = keywords
+	if _, ok := c.mutateSettings(func(cfg *settings.AppSettings) {
+		cfg.Screenshot.SaveDir = saveDir
+		cfg.Screenshot.FilenameTemplate = template
+		cfg.Screenshot.Quality = quality
 	}); ok {
-		c.toastSuccess("截图与打码配置已保存")
+		c.toastSuccess("截图配置已保存")
 	}
 }
 
@@ -238,7 +332,7 @@ func (c *controller) handleToggleNetworkMini(on bool) {
 		res = c.deps.ToolWindows.CloseNetworkMini()
 	}
 	c.refreshNetworkMiniStatus()
-	c.invalidate()
+	c.scheduleSync()
 	if res.OK {
 		c.toastSuccess(firstNonEmpty(res.Message, "网速小窗状态已更新"))
 	} else {
@@ -253,7 +347,7 @@ func (c *controller) handleSetNetworkMiniAnchor(anchor string) {
 	}
 	st := c.deps.ToolWindows.SetNetworkMiniAnchor(anchor)
 	c.applyNetworkMiniStatus(st)
-	c.invalidate()
+	c.scheduleSync()
 	if st.LastError != "" {
 		c.toastError(st.LastError)
 	} else {
@@ -268,7 +362,7 @@ func (c *controller) handleSetNetworkMiniScreenMode(mode string) {
 	}
 	st := c.deps.ToolWindows.SetNetworkMiniScreenMode(mode, "")
 	c.applyNetworkMiniStatus(st)
-	c.invalidate()
+	c.scheduleSync()
 	if st.LastError != "" {
 		c.toastError(st.LastError)
 	} else {
@@ -283,7 +377,7 @@ func (c *controller) handleSetNetworkMiniAutoHide(enabled bool) {
 	}
 	st := c.deps.ToolWindows.SetNetworkMiniAutoHideFullscreen(enabled)
 	c.applyNetworkMiniStatus(st)
-	c.invalidate()
+	c.scheduleSync()
 	c.toastSuccess("全屏自动隐藏设置已更新")
 }
 
@@ -294,7 +388,7 @@ func (c *controller) handleResetNetworkMini() {
 	}
 	st := c.deps.ToolWindows.ResetNetworkMiniPlacement()
 	c.applyNetworkMiniStatus(st)
-	c.invalidate()
+	c.scheduleSync()
 	c.toastSuccess("网速小窗位置已重置为默认")
 }
 
@@ -302,154 +396,240 @@ func (c *controller) handleResetNetworkMini() {
 // Section 5: OCR 模型
 // ============================================================================
 
-func (c *controller) renderOCRSection(ctx *ui.Context, tk *theme.Tokens, st auxState) {
-	mygoui.SectionCard(ctx, "OCR 模型配置", "截图、贴图和剪贴板图片共用此文字识别配置；关闭远端模型时自动使用本地 RapidOCR。", func() {
-		renderToggleRow(ctx, tk, "ocr-remote-enabled", "使用远端模型识别文字", "开启后优先调用配置的视觉模型，失败时回退本地 OCR。", &c.ocrRemote, func(on bool) {
-			updated, ok := c.mutateSettings(func(s *settings.AppSettings) {
-				s.AI.OCRModelEnabled = on
+func (c *controller) renderOCRSection(vs *viewSignals, syncOnUI func()) {
+	mygoui.SectionCard("OCR 模型配置", "截图、贴图和剪贴板图片共用此文字识别配置；关闭远端模型时自动使用本地 RapidOCR。", func() {
+		renderToggleRow("使用远端模型识别文字", "开启后优先调用配置的视觉模型，失败时回退本地 OCR。", vs.ocrRemote, func(on bool) {
+			updated, ok := c.mutateSettings(func(cfg *settings.AppSettings) {
+				cfg.AI.OCRModelEnabled = on
 			})
 			if ok {
 				c.syncOCRPolicy(updated.AI)
-				c.refreshOCRStatus()
-				c.invalidate()
+				syncOnUI()
+				c.runAsyncStatus(c.refreshOCRStatus)
 				c.toastSuccess("远端 OCR 模型开关已保存")
 			}
 		})
 
-		ui.Row(ctx).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			renderLabeledField(ctx, tk, "接口类型", func() {
-				field.Select(ctx.Key("ocr-provider"), &c.ocrProvider, field.SelectProps{
-					Options: []field.SelectOption{
-						{Value: "openai-compatible", Label: "OpenAI 兼容接口 (openai-compatible)"},
-						{Value: "ollama", Label: "Ollama (ollama)"},
-						{Value: "ollama-generate", Label: "Ollama Generate (ollama-generate)"},
+		ui.Row().Style(s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+			renderLabeledField("接口类型", func() {
+				ui.SelectNamed(vs.ocrProvider, []string{"openai-compatible", "ollama", "ollama-generate"}, func(v string) string {
+					switch v {
+					case "ollama":
+						return "Ollama (ollama)"
+					case "ollama-generate":
+						return "Ollama Generate (ollama-generate)"
+					default:
+						return "OpenAI 兼容接口 (openai-compatible)"
+					}
+				}).Label("接口类型").OnChange(func() {
+					c.stateMu.Lock()
+					c.ocrProvider = vs.ocrProvider.Peek()
+					c.stateMu.Unlock()
+				}).Style(s.Width(s.Fill), s.MinWidth(0))
+			})
+		})
+
+		ui.Row().Style(s.Gap(12), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+			renderLabeledField("接口地址 (Base URL)", func() {
+				ui.TextInput(vs.ocrBaseURL).
+					Placeholder("https://api.openai.com/v1").
+					OnChange(func() {
+						c.stateMu.Lock()
+						c.ocrBaseURL = vs.ocrBaseURL.Peek()
+						c.stateMu.Unlock()
+					}).
+					Style(s.Width(s.Fill), s.MinWidth(0))
+			})
+			renderLabeledField("模型名称", func() {
+				ui.TextInput(vs.ocrModel).
+					Placeholder("gpt-4o-mini / qwen2.5-vl").
+					OnChange(func() {
+						c.stateMu.Lock()
+						c.ocrModel = vs.ocrModel.Peek()
+						c.stateMu.Unlock()
+					}).
+					Style(s.Width(s.Fill), s.MinWidth(0))
+			})
+		})
+
+		ui.Dynamic(func() {
+			st := vs.status.Get()
+			ui.Column().Style(s.Gap(10), s.AlignSelf(s.Stretch), s.MinWidth(0)).Children(func() {
+				ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+					mygoui.Button("保存 OCR 配置", mygoui.ButtonProps{
+						Variant: mygoui.BtnPrimary,
+						Size:    mygoui.SizeSmall,
+						OnClick: func() {
+							c.handleSaveOCRSettings()
+							syncOnUI()
+						},
+					})
+					testLabel := "测试连通性"
+					if st.ocrTestBusy {
+						testLabel = "测试中..."
+					}
+					mygoui.Button(testLabel, mygoui.ButtonProps{
+						Variant:  mygoui.BtnDefault,
+						Size:     mygoui.SizeSmall,
+						Disabled: st.ocrTestBusy,
+						OnClick: func() {
+							c.handleTestOCRConnectivity()
+							syncOnUI()
+						},
+					})
+				})
+
+				if st.ocrTestStatus != "" {
+					tagText, tagColor := "连接异常", mygoui.TagError
+					if st.ocrTestBusy {
+						tagText, tagColor = "测试中", mygoui.TagInfo
+					} else if st.ocrTestOK {
+						tagText, tagColor = "连通正常", mygoui.TagSuccess
+					}
+					renderStatusRow("连通性测试", st.ocrTestStatus, tagText, tagColor)
+				}
+			})
+		})
+	}).Style(s.MinWidth(0))
+
+	mygoui.SectionCard("OCR 接口密钥", "密钥保存在系统安全凭据库（Windows Credential Manager），不会明文写入配置文件。", func() {
+		ui.Dynamic(func() {
+			st := vs.status.Get()
+			secTag, secColor := "未配置", mygoui.TagDefault
+			if st.ocrSecretClear {
+				secTag, secColor = "已保存", mygoui.TagSuccess
+			} else if !st.ocrSecretAvail {
+				secTag, secColor = "不可用", mygoui.TagWarning
+			}
+			renderStatusRow("密钥状态", st.ocrSecretStat, secTag, secColor)
+		})
+
+		ui.Row().Style(s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+			renderLabeledField("API Key", func() {
+				ui.TextInput(vs.ocrSecretInput).
+					Password(true).
+					Placeholder("输入新 API Key 后点击保存").
+					OnChange(func() {
+						c.stateMu.Lock()
+						c.ocrSecretInput = vs.ocrSecretInput.Peek()
+						c.stateMu.Unlock()
+					}).
+					Style(s.Width(s.Fill), s.MinWidth(0))
+			})
+		})
+
+		ui.Dynamic(func() {
+			st := vs.status.Get()
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+				mygoui.Button("保存密钥", mygoui.ButtonProps{
+					Variant:  mygoui.BtnPrimary,
+					Size:     mygoui.SizeSmall,
+					Disabled: !st.ocrSecretAvail,
+					OnClick: func() {
+						c.handleSaveOCRSecret()
+						syncOnUI()
 					},
-				}).AlignSelf(ui.Stretch).MinWidth(0)
+				})
+				clearLabel := "清除密钥"
+				if st.clearSecretArmed {
+					clearLabel = "确认清除密钥"
+				}
+				dangerButton(clearLabel, st.clearSecretArmed, !st.ocrSecretClear, func() {
+					c.handleClearOCRSecret()
+					syncOnUI()
+				})
+			})
+		})
+	}).Style(s.MinWidth(0))
+
+	mygoui.SectionCard("当前 OCR 引擎状态", "实时反映远端视觉模型与本地 RapidOCR 的就绪状态。", func() {
+		ui.Dynamic(func() {
+			st := vs.status.Get()
+			ui.Column().Style(s.Gap(10), s.AlignSelf(s.Stretch), s.MinWidth(0)).Children(func() {
+				ui.Row().Style(s.Gap(12), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+					mygoui.StatCard("可用状态", st.ocrEngineAvail)
+					mygoui.StatCard("当前引擎", st.ocrEngineProv)
+					mygoui.StatCard("运行模式", st.ocrEngineMode)
+				})
+				ui.Text(st.ocrEngineNote).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 		})
 
-		ui.Row(ctx).Gap(12).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			renderLabeledField(ctx, tk, "接口地址 (Base URL)", func() {
-				field.Input(ctx.Key("ocr-base-url"), &c.ocrBaseURL, field.InputProps{
-					Placeholder: "https://api.openai.com/v1",
-				}).MinWidth(0)
-			})
-			renderLabeledField(ctx, tk, "模型名称", func() {
-				field.Input(ctx.Key("ocr-model"), &c.ocrModel, field.InputProps{
-					Placeholder: "gpt-4o-mini / qwen2.5-vl",
-				}).MinWidth(0)
-			})
-		})
-
-		ui.Row(ctx).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			if action.Button(ctx.Key("save-ocr"), "保存 OCR 配置", action.ButtonProps{
-				Variant: action.Primary,
-				Size:    theme.Small,
-			}).Clicked() {
-				c.handleSaveOCRSettings()
-			}
-			testLabel := "测试连通性"
-			if st.ocrTestBusy {
-				testLabel = "测试中..."
-			}
-			if action.Button(ctx.Key("test-ocr"), testLabel, action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).Disabled(st.ocrTestBusy).Clicked() {
-				c.handleTestOCRConnectivity()
-			}
-		})
-
-		if st.ocrTestStatus != "" {
-			tagText, tagColor := "连接异常", display.TagError
-			if st.ocrTestBusy {
-				tagText, tagColor = "测试中", display.TagProcessing
-			} else if st.ocrTestOK {
-				tagText, tagColor = "连通正常", display.TagSuccess
-			}
-			renderStatusRow(ctx, tk, "连通性测试", st.ocrTestStatus, tagText, tagColor)
-		}
-	}).MinWidth(0)
-
-	mygoui.SectionCard(ctx, "OCR 接口密钥", "密钥保存在系统安全凭据库（Windows Credential Manager），不会明文写入配置文件。", func() {
-		secTag, secColor := "未配置", display.TagGray
-		if st.ocrSecretClear {
-			secTag, secColor = "已保存", display.TagSuccess
-		} else if !st.ocrSecretAvail {
-			secTag, secColor = "不可用", display.TagWarning
-		}
-		renderStatusRow(ctx, tk, "密钥状态", st.ocrSecretStat, secTag, secColor)
-
-		ui.Row(ctx).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			renderLabeledField(ctx, tk, "API Key", func() {
-				field.InputPassword(ctx.Key("ocr-secret-input"), &c.ocrSecretInput, field.InputProps{
-					Placeholder: "输入新 API Key 后点击保存",
-				}).MinWidth(0)
+		ui.Row().Style(s.Gap(8), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+			mygoui.Button("刷新 OCR 状态", mygoui.ButtonProps{
+				Variant: mygoui.BtnFilled,
+				Size:    mygoui.SizeSmall,
+				OnClick: func() {
+					c.runAsyncStatus(func() {
+						c.refreshSecretsStatus()
+						c.refreshOCRStatus()
+						c.toastSuccess("OCR 状态已刷新")
+					})
+				},
 			})
 		})
-
-		ui.Row(ctx).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			if action.Button(ctx.Key("save-ocr-secret"), "保存密钥", action.ButtonProps{
-				Variant: action.Primary,
-				Size:    theme.Small,
-			}).Disabled(!st.ocrSecretAvail).Clicked() {
-				c.handleSaveOCRSecret()
-			}
-			clearLabel := "清除密钥"
-			if st.clearSecretArmed {
-				clearLabel = "确认清除密钥"
-			}
-			if dangerButton(ctx.Key("clear-ocr-secret"), tk, clearLabel, st.clearSecretArmed, !st.ocrSecretClear).Clicked() {
-				c.handleClearOCRSecret()
-			}
-		})
-	}).MinWidth(0)
-
-	mygoui.SectionCard(ctx, "当前 OCR 引擎状态", "实时反映远端视觉模型与本地 RapidOCR 的就绪状态。", func() {
-		ui.Row(ctx).Gap(12).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			mygoui.StatCard(ctx, "可用状态", st.ocrEngineAvail)
-			mygoui.StatCard(ctx, "当前引擎", st.ocrEngineProv)
-			mygoui.StatCard(ctx, "运行模式", st.ocrEngineMode)
-		})
-		ui.Text(ctx, st.ocrEngineNote).FontSize(12).TextColor(tk.TextSecondary)
-		ui.Row(ctx).Gap(8).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			if action.Button(ctx.Key("refresh-ocr"), "刷新 OCR 状态", action.ButtonProps{
-				Variant: action.Filled,
-				Size:    theme.Small,
-			}).Clicked() {
-				c.refreshSecretsStatus()
-				c.refreshOCRStatus()
-				c.invalidate()
-				c.toastSuccess("OCR 状态已刷新")
-			}
-		})
-	}).MinWidth(0)
+	}).Style(s.MinWidth(0))
 }
 
 func (c *controller) handleSaveOCRSettings() {
+	c.stateMu.Lock()
 	provider := firstNonEmpty(c.ocrProvider, "openai-compatible")
 	baseURL := strings.TrimSpace(c.ocrBaseURL)
 	model := strings.TrimSpace(c.ocrModel)
 	enabled := c.ocrRemote
+	c.stateMu.Unlock()
 
-	updated, ok := c.mutateSettings(func(s *settings.AppSettings) {
-		s.AI.OCRModelEnabled = enabled
-		s.AI.OCRProvider = provider
-		s.AI.OCRBaseURL = baseURL
-		s.AI.OCRModel = model
+	updated, ok := c.mutateSettings(func(cfg *settings.AppSettings) {
+		cfg.AI.OCRModelEnabled = enabled
+		cfg.AI.OCRProvider = provider
+		cfg.AI.OCRBaseURL = baseURL
+		cfg.AI.OCRModel = model
 	})
 	if !ok {
 		return
 	}
 	c.syncOCRPolicy(updated.AI)
-	c.refreshOCRStatus()
-	c.invalidate()
+	c.runAsyncStatus(c.refreshOCRStatus)
 	c.toastSuccess("OCR 模型配置已保存")
 }
 
+func (c *controller) resolveOCRProbeAPIKey(typedInput string) string {
+	if key := strings.TrimSpace(typedInput); key != "" {
+		return key
+	}
+	// Priority matches internal/secrets: FANCUN_* env vars override stored credentials.
+	for _, envName := range []string{"FANCUN_OCR_API_KEY", "FANCUN_AI_API_KEY"} {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+			return v
+		}
+	}
+	c.mu.Lock()
+	sessionKey := strings.TrimSpace(c.sessionOCRKey)
+	reader := c.readSavedOCRKey
+	c.mu.Unlock()
+	if sessionKey != "" {
+		return sessionKey
+	}
+	if reader != nil {
+		if stored, ok, err := reader(); err == nil && ok && strings.TrimSpace(stored) != "" {
+			return strings.TrimSpace(stored)
+		}
+	}
+	for _, envName := range []string{"OPENAI__API_KEY", "OPENAI_API_KEY"} {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func (c *controller) handleTestOCRConnectivity() {
+	c.stateMu.Lock()
 	provider := firstNonEmpty(c.ocrProvider, "openai-compatible")
 	rawBase := strings.TrimSpace(c.ocrBaseURL)
+	typedKey := strings.TrimSpace(c.ocrSecretInput)
+	c.stateMu.Unlock()
+
 	if rawBase == "" {
 		msg := "请先填写接口地址 (Base URL) 再测试连通性"
 		c.statusMu.Lock()
@@ -457,7 +637,7 @@ func (c *controller) handleTestOCRConnectivity() {
 		c.status.ocrTestOK = false
 		c.status.ocrTestStatus = msg
 		c.statusMu.Unlock()
-		c.invalidate()
+		c.scheduleSync()
 		c.toastError(msg)
 		return
 	}
@@ -469,7 +649,7 @@ func (c *controller) handleTestOCRConnectivity() {
 		c.status.ocrTestOK = false
 		c.status.ocrTestStatus = msg
 		c.statusMu.Unlock()
-		c.invalidate()
+		c.scheduleSync()
 		c.toastError(msg)
 		return
 	}
@@ -479,10 +659,12 @@ func (c *controller) handleTestOCRConnectivity() {
 	c.status.ocrTestOK = false
 	c.status.ocrTestStatus = "正在连接 " + probeURL + " ..."
 	c.statusMu.Unlock()
-	c.invalidate()
+	c.scheduleSync()
 
-	apiKey := strings.TrimSpace(c.ocrSecretInput)
-	go c.runOCRConnectivityProbe(probeURL, apiKey)
+	c.runAsyncStatus(func() {
+		apiKey := c.resolveOCRProbeAPIKey(typedKey)
+		c.runOCRConnectivityProbe(probeURL, apiKey)
+	})
 }
 
 func (c *controller) runOCRConnectivityProbe(probeURL, apiKey string) {
@@ -528,7 +710,7 @@ func (c *controller) finishOCRProbe(ok bool, status string) {
 	c.status.ocrTestOK = ok
 	c.status.ocrTestStatus = status
 	c.statusMu.Unlock()
-	c.invalidate()
+	c.scheduleSync()
 	if ok {
 		c.toastSuccess(status)
 	} else {
@@ -626,7 +808,9 @@ func (c *controller) handleSaveOCRSecret() {
 		c.toastError("安全凭据服务不可用")
 		return
 	}
+	c.stateMu.Lock()
 	val := strings.TrimSpace(c.ocrSecretInput)
+	c.stateMu.Unlock()
 	if val == "" {
 		c.toastError("请输入有效的 API Key")
 		return
@@ -635,12 +819,18 @@ func (c *controller) handleSaveOCRSecret() {
 		Kind:  "ai_api_key",
 		Value: val,
 	})
-	c.refreshSecretsStatus()
-	c.invalidate()
 	if res.OK {
+		c.stateMu.Lock()
 		c.ocrSecretInput = ""
+		c.stateMu.Unlock()
+		c.mu.Lock()
+		c.sessionOCRKey = val
+		c.mu.Unlock()
+		c.scheduleSync()
+		c.runAsyncStatus(c.refreshSecretsStatus)
 		c.toastSuccess(firstNonEmpty(res.Message, "密钥已安全保存"))
 	} else {
+		c.runAsyncStatus(c.refreshSecretsStatus)
 		c.toastError(firstNonEmpty(res.Message, "保存密钥失败"))
 	}
 }
@@ -663,7 +853,7 @@ func (c *controller) handleClearOCRSecret() {
 		c.secretTimer = time.AfterFunc(armedWindowDuration, c.disarmClearSecret)
 		c.mu.Unlock()
 
-		c.invalidate()
+		c.scheduleSync()
 		c.toastWarning("再次点击以确认清除已保存的 OCR API Key")
 		return
 	}
@@ -681,11 +871,15 @@ func (c *controller) handleClearOCRSecret() {
 		Kind:    "ai_api_key",
 		Confirm: true,
 	})
-	c.refreshSecretsStatus()
-	c.invalidate()
 	if res.OK {
+		c.mu.Lock()
+		c.sessionOCRKey = ""
+		c.mu.Unlock()
+		c.scheduleSync()
+		c.runAsyncStatus(c.refreshSecretsStatus)
 		c.toastSuccess(firstNonEmpty(res.Message, "密钥已清除"))
 	} else {
+		c.runAsyncStatus(c.refreshSecretsStatus)
 		c.toastError(firstNonEmpty(res.Message, "清除密钥失败"))
 	}
 }
@@ -698,7 +892,7 @@ func (c *controller) disarmClearSecret() {
 	c.statusMu.Lock()
 	c.status.clearSecretArmed = false
 	c.statusMu.Unlock()
-	c.invalidate()
+	c.scheduleSync()
 }
 
 func (c *controller) refreshOCRStatus() {

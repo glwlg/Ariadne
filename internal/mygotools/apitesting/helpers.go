@@ -2,17 +2,20 @@ package apitestingui
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"fmt"
-	"net/url"
+	"mime"
+	"sort"
 	"strings"
 	"time"
 
 	"fancun/internal/apitesting"
+	"fancun/internal/mygoui"
 
-	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/field"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/syntax"
 )
 
 var httpMethods = []string{
@@ -30,12 +33,15 @@ var bodyModes = []struct {
 	Label string
 }{
 	{Value: "none", Label: "无 (none)"},
-	{Value: "json", Label: "JSON (json)"},
-	{Value: "text", Label: "纯文本 (text)"},
+	{Value: "json", Label: "JSON (application/json)"},
+	{Value: "text", Label: "纯文本 (text/plain)"},
 	{Value: "form", Label: "表单 (form-urlencoded)"},
-	{Value: "xml", Label: "XML (xml)"},
+	{Value: "multipart", Label: "多部分表单 (multipart/form-data)"},
+	{Value: "xml", Label: "XML (application/xml)"},
 	{Value: "graphql", Label: "GraphQL"},
 }
+
+var bodyModeValues = []string{"none", "json", "text", "form", "multipart", "xml", "graphql"}
 
 var authModes = []struct {
 	Value string
@@ -48,6 +54,9 @@ var authModes = []struct {
 	{Value: "apikey", Label: "API Key"},
 }
 
+var authModeValues = []string{"none", "inherit", "bearer", "basic", "apikey"}
+var colAuthModeValues = []string{"none", "bearer", "basic", "apikey"}
+
 var apiKeyLocations = []struct {
 	Value string
 	Label string
@@ -56,36 +65,116 @@ var apiKeyLocations = []struct {
 	{Value: "query", Label: "Query 参数"},
 }
 
-func httpMethodOptions() []field.SelectOption {
-	opts := make([]field.SelectOption, len(httpMethods))
-	for i, m := range httpMethods {
-		opts[i] = field.SelectOption{Value: m, Label: m}
+var apiKeyInValues = []string{"header", "query"}
+
+var paramTypeValues = []string{"query", "path"}
+var formFieldTypeValues = []string{"text", "file"}
+var assertionKindValues = []string{"status", "json", "header", "body", "response_time"}
+var assertionOpValues = []string{"equals", "not_equals", "contains", "not_contains", "matches", "exists", "less_than", "greater_than"}
+var varExtractSourceValues = []string{"json", "header", "body", "status"}
+var varExtractScopeValues = []string{"environment", "collection"}
+
+func bodyModeLabel(v string) string {
+	for _, m := range bodyModes {
+		if m.Value == v {
+			return m.Label
+		}
 	}
-	return opts
+	return v
 }
 
-func bodyModeOptions() []field.SelectOption {
-	opts := make([]field.SelectOption, len(bodyModes))
-	for i, m := range bodyModes {
-		opts[i] = field.SelectOption{Value: m.Value, Label: m.Label}
+func authModeLabel(v string) string {
+	for _, m := range authModes {
+		if m.Value == v {
+			return m.Label
+		}
 	}
-	return opts
+	return v
 }
 
-func authModeOptions() []field.SelectOption {
-	opts := make([]field.SelectOption, len(authModes))
-	for i, m := range authModes {
-		opts[i] = field.SelectOption{Value: m.Value, Label: m.Label}
+func apiKeyInLabel(v string) string {
+	for _, m := range apiKeyLocations {
+		if m.Value == v {
+			return m.Label
+		}
 	}
-	return opts
+	return v
 }
 
-func apiKeyInOptions() []field.SelectOption {
-	opts := make([]field.SelectOption, len(apiKeyLocations))
-	for i, m := range apiKeyLocations {
-		opts[i] = field.SelectOption{Value: m.Value, Label: m.Label}
+func paramTypeLabel(v string) string {
+	if v == "path" {
+		return "Path"
 	}
-	return opts
+	return "Query"
+}
+
+func formFieldTypeLabel(v string) string {
+	if v == "file" {
+		return "文件"
+	}
+	return "文本"
+}
+
+func assertionKindLabel(v string) string {
+	switch v {
+	case "status":
+		return "状态码"
+	case "json":
+		return "JSON 路径"
+	case "header":
+		return "响应头"
+	case "body":
+		return "响应体"
+	case "response_time":
+		return "耗时(ms)"
+	default:
+		return v
+	}
+}
+
+func assertionOpLabel(v string) string {
+	switch v {
+	case "equals":
+		return "等于"
+	case "not_equals":
+		return "不等于"
+	case "contains":
+		return "包含"
+	case "not_contains":
+		return "不包含"
+	case "matches":
+		return "正则匹配"
+	case "exists":
+		return "存在"
+	case "less_than":
+		return "小于"
+	case "greater_than":
+		return "大于"
+	default:
+		return v
+	}
+}
+
+func varExtractSourceLabel(v string) string {
+	switch v {
+	case "json":
+		return "JSON"
+	case "header":
+		return "Header"
+	case "body":
+		return "Body"
+	case "status":
+		return "Status"
+	default:
+		return v
+	}
+}
+
+func varExtractScopeLabel(v string) string {
+	if v == "collection" {
+		return "集合"
+	}
+	return "环境"
 }
 
 func normalizeMethod(method string) string {
@@ -101,10 +190,12 @@ func normalizeMethod(method string) string {
 func normalizeBodyMode(mode string) string {
 	lower := strings.ToLower(strings.TrimSpace(mode))
 	switch lower {
-	case "json", "text", "form", "xml", "graphql":
+	case "json", "text", "form", "multipart", "xml", "graphql":
 		return lower
 	case "form-urlencoded", "urlencoded":
 		return "form"
+	case "multipart-form", "form-data", "formdata":
+		return "multipart"
 	case "raw":
 		return "text"
 	default:
@@ -131,41 +222,41 @@ func normalizeAPIKeyIn(in string) string {
 	return "header"
 }
 
-// methodTagColor maps an HTTP method to a Lobe TagColor preset.
-func methodTagColor(method string) display.TagColor {
+// methodTagColor maps an HTTP method to a mygoui.TagColor preset.
+func methodTagColor(method string) mygoui.TagColor {
 	switch normalizeMethod(method) {
 	case "GET":
-		return display.TagBlue
+		return mygoui.TagBlue
 	case "POST":
-		return display.TagCyan
+		return mygoui.TagCyan
 	case "PUT", "PATCH":
-		return display.TagOrange
+		return mygoui.TagOrange
 	case "DELETE":
-		return display.TagRed
+		return mygoui.TagError
 	default:
-		return display.TagGray
+		return mygoui.TagDefault
 	}
 }
 
-// responseStatusSummary returns a concise status pill label and Lobe TagColor.
-func responseStatusSummary(res *apitesting.RunResult, running bool) (label string, color display.TagColor) {
+// responseStatusSummary returns a concise status pill label and mygoui.TagColor.
+func responseStatusSummary(res *apitesting.RunResult, running bool) (label string, color mygoui.TagColor) {
 	if running {
 		if res != nil && res.StatusCode > 0 {
 			if res.Streaming {
-				return fmt.Sprintf("%d · 流式接收中", res.StatusCode), display.TagProcessing
+				return fmt.Sprintf("%d · 流式接收中", res.StatusCode), mygoui.TagInfo
 			}
-			return fmt.Sprintf("%d · 接收中...", res.StatusCode), display.TagProcessing
+			return fmt.Sprintf("%d · 接收中...", res.StatusCode), mygoui.TagInfo
 		}
-		return "请求中...", display.TagProcessing
+		return "请求中...", mygoui.TagInfo
 	}
 	if res == nil {
-		return "就绪", display.TagGray
+		return "就绪", mygoui.TagDefault
 	}
 	if !res.OK && res.StatusCode == 0 {
 		if strings.TrimSpace(res.Message) != "" {
-			return res.Message, display.TagError
+			return res.Message, mygoui.TagError
 		}
-		return "请求失败", display.TagError
+		return "请求失败", mygoui.TagError
 	}
 	text := strings.TrimSpace(res.StatusText)
 	if text == "" && res.StatusCode > 0 {
@@ -176,15 +267,15 @@ func responseStatusSummary(res *apitesting.RunResult, running bool) (label strin
 	}
 	switch {
 	case !res.OK || res.Failed > 0 || res.StatusCode >= 500:
-		return text, display.TagError
+		return text, mygoui.TagError
 	case res.StatusCode >= 400:
-		return text, display.TagWarning
+		return text, mygoui.TagWarning
 	case res.StatusCode >= 300:
-		return text, display.TagInfo
+		return text, mygoui.TagInfo
 	case res.StatusCode >= 200:
-		return text, display.TagSuccess
+		return text, mygoui.TagSuccess
 	default:
-		return text, display.TagGray
+		return text, mygoui.TagDefault
 	}
 }
 
@@ -401,12 +492,7 @@ func ParseVariablesText(text string, existing []apitesting.Variable) []apitestin
 	return out
 }
 
-// FormatAssertionsText serializes assertions to concise per-line expressions:
-//   - status equals 200
-//   - json $.ok equals true
-//   - header Content-Type contains application/json
-//   - response_time less_than 1000
-// Disabled entries are prefixed with `# `.
+// FormatAssertionsText serializes assertions to concise per-line expressions.
 func FormatAssertionsText(assertions []apitesting.Assertion) string {
 	lines := make([]string, 0, len(assertions))
 	for _, a := range assertions {
@@ -618,130 +704,22 @@ func FormatJSON(raw string) (string, error) {
 	return string(val), nil
 }
 
-// BuildCurlCommand constructs a portable curl invocation for req with variable interpolation.
-func BuildCurlCommand(req apitesting.Request, vars map[string]string, colAuth *apitesting.AuthConfig, colHeaders []apitesting.Header) string {
-	resolve := func(s string) string {
-		out := s
-		for k, v := range vars {
-			out = strings.ReplaceAll(out, "{{"+k+"}}", v)
-		}
-		return out
+// MinifyJSON compacts a JSON document while preserving exact numeric precision.
+func MinifyJSON(raw string) (string, error) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+	if trimmed == "" {
+		return "", nil
 	}
-
-	method := normalizeMethod(req.Method)
-	rawURL := strings.TrimSpace(resolve(req.URL))
-	if rawURL == "" {
-		rawURL = "https://example.com"
+	val := jsontext.Value(trimmed)
+	if err := val.Compact(); err != nil {
+		return raw, err
 	}
-
-	// Substitute path params and append enabled query params.
-	queryPairs := make([][2]string, 0)
-	for _, p := range req.Params {
-		if !p.Enabled || strings.TrimSpace(p.Name) == "" {
-			continue
-		}
-		val := resolve(p.Value)
-		if p.Type == "path" {
-			rawURL = strings.ReplaceAll(rawURL, ":"+p.Name, url.PathEscape(val))
-			rawURL = strings.ReplaceAll(rawURL, "{"+p.Name+"}", url.PathEscape(val))
-		} else {
-			queryPairs = append(queryPairs, [2]string{p.Name, val})
-		}
-	}
-	if len(queryPairs) > 0 {
-		if parsed, err := url.Parse(rawURL); err == nil {
-			q := parsed.Query()
-			for _, kv := range queryPairs {
-				q.Add(kv[0], kv[1])
-			}
-			parsed.RawQuery = q.Encode()
-			rawURL = parsed.String()
-		}
-	}
-
-	var parts []string
-	parts = append(parts, "curl", "-X", method)
-
-	// Merge collection headers + request headers (request takes precedence).
-	seenHeader := make(map[string]bool)
-	appendHeader := func(name, value string) {
-		k := strings.ToLower(strings.TrimSpace(name))
-		if k == "" || seenHeader[k] {
-			return
-		}
-		seenHeader[k] = true
-		parts = append(parts, "-H", shellQuote(fmt.Sprintf("%s: %s", strings.TrimSpace(name), value)))
-	}
-	for _, h := range req.Headers {
-		if h.Enabled {
-			appendHeader(h.Name, resolve(h.Value))
-		}
-	}
-	for _, h := range colHeaders {
-		if h.Enabled {
-			appendHeader(h.Name, resolve(h.Value))
-		}
-	}
-
-	// Apply effective auth.
-	effAuth := req.Auth
-	if effAuth != nil && normalizeAuthType(effAuth.Type) == "inherit" {
-		effAuth = colAuth
-	}
-	if effAuth != nil {
-		switch normalizeAuthType(effAuth.Type) {
-		case "bearer":
-			if tok := strings.TrimSpace(resolve(effAuth.Token)); tok != "" {
-				appendHeader("Authorization", "Bearer "+tok)
-			}
-		case "basic":
-			u := resolve(effAuth.Username)
-			p := resolve(effAuth.Password)
-			if u != "" || p != "" {
-				parts = append(parts, "-u", shellQuote(u+":"+p))
-			}
-		case "apikey":
-			k := strings.TrimSpace(resolve(effAuth.Key))
-			v := resolve(effAuth.Value)
-			if k != "" {
-				if normalizeAPIKeyIn(effAuth.In) == "query" {
-					if parsed, err := url.Parse(rawURL); err == nil {
-						q := parsed.Query()
-						q.Set(k, v)
-						parsed.RawQuery = q.Encode()
-						rawURL = parsed.String()
-					}
-				} else {
-					appendHeader(k, v)
-				}
-			}
-		}
-	}
-
-	bodyMode := normalizeBodyMode(req.BodyType)
-	if bodyMode != "none" && method != "GET" && method != "HEAD" {
-		body := resolve(req.Body)
-		if body != "" {
-			switch bodyMode {
-			case "json":
-				appendHeader("Content-Type", "application/json")
-			case "xml":
-				appendHeader("Content-Type", "application/xml")
-			case "form":
-				appendHeader("Content-Type", "application/x-www-form-urlencoded")
-			case "text":
-				appendHeader("Content-Type", "text/plain; charset=utf-8")
-			}
-			parts = append(parts, "--data-raw", shellQuote(body))
-		}
-	}
-
-	parts = append(parts, shellQuote(rawURL))
-	return strings.Join(parts, " ")
+	return string(val), nil
 }
 
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+// BuildCurlCommand delegates to apitesting.BuildCurlCommand for consistent cURL generation.
+func BuildCurlCommand(req apitesting.Request, vars map[string]string, colAuth *apitesting.AuthConfig, colHeaders []apitesting.Header) string {
+	return apitesting.BuildCurlCommand(req, vars, colAuth, colHeaders)
 }
 
 // FilterRequests filters requests case-insensitively across name, method, URL, and folder.
@@ -767,6 +745,9 @@ func FilterRequests(requests []apitesting.Request, query string) []apitesting.Re
 // FormatRunnerSummary builds a concise one-line summary of a batch collection run.
 func FormatRunnerSummary(res *apitesting.CollectionRunResult, running bool) string {
 	if running {
+		if res != nil && res.Total > 0 {
+			return fmt.Sprintf("正在批量运行 (%d/%d) · 通过 %d / 失败 %d...", len(res.Items), res.Total, res.Passed, res.Failed)
+		}
 		return "正在批量运行集合中的请求..."
 	}
 	if res == nil {
@@ -793,7 +774,7 @@ func FormatGitStatusSummary(st *apitesting.GitStatus, busy bool) string {
 		return "正在执行 Git 同步操作..."
 	}
 	if st == nil {
-		return "尚未绑定 Git 仓库。填写本地目录并点击「保存配置」即可将集合同步到 Git。"
+		return "尚未绑定 Git 仓库。选择或填写本地目录并点击「保存配置」即可将集合同步到 Git。"
 	}
 	var parts []string
 	state := "已同步"
@@ -824,20 +805,240 @@ func detectResponseLanguage(res *apitesting.RunResult) string {
 	if res == nil {
 		return ""
 	}
-	ct := strings.ToLower(strings.TrimSpace(res.ContentType))
+	mediaType, _, err := mime.ParseMediaType(res.ContentType)
+	if err != nil {
+		mediaType = strings.TrimSpace(strings.Split(res.ContentType, ";")[0])
+	}
+	ct := strings.ToLower(strings.TrimSpace(mediaType))
 	switch {
 	case strings.Contains(ct, "json"):
 		return "json"
-	case strings.Contains(ct, "xml"):
-		return "xml"
 	case strings.Contains(ct, "html"):
 		return "html"
+	case strings.Contains(ct, "xml"):
+		return "xml"
+	case strings.Contains(ct, "javascript") || strings.Contains(ct, "ecmascript"):
+		return "javascript"
+	case strings.Contains(ct, "yaml"):
+		return "yaml"
+	case strings.Contains(ct, "graphql"):
+		return "graphql"
+	case strings.Contains(ct, "css"):
+		return "css"
 	}
 	trimmed := strings.TrimSpace(res.Body)
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		return "json"
 	}
+	if strings.HasPrefix(trimmed, "<!DOCTYPE html") || strings.HasPrefix(strings.ToLower(trimmed), "<html") {
+		return "html"
+	}
+	if strings.HasPrefix(trimmed, "<") {
+		return "xml"
+	}
 	return ""
+}
+
+func syntaxLanguageForBodyMode(mode string) *syntax.Language {
+	switch normalizeBodyMode(mode) {
+	case "json":
+		return syntax.LanguageNamed("json")
+	case "xml":
+		return syntax.LanguageNamed("xml")
+	case "graphql":
+		if lang := syntax.LanguageNamed("graphql"); lang != nil {
+			return lang
+		}
+		return syntax.LanguageNamed("javascript")
+	default:
+		return nil
+	}
+}
+
+func syntaxLanguageForResponse(res *apitesting.RunResult) *syntax.Language {
+	langName := detectResponseLanguage(res)
+	if langName == "" {
+		return nil
+	}
+	if lang := syntax.LanguageNamed(langName); lang != nil {
+		return lang
+	}
+	if langName == "graphql" {
+		return syntax.LanguageNamed("javascript")
+	}
+	return nil
+}
+
+func parsedMediaType(ct string) string {
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		mediaType = strings.TrimSpace(strings.Split(ct, ";")[0])
+	}
+	return strings.ToLower(strings.TrimSpace(mediaType))
+}
+
+func isSVGResponse(res *apitesting.RunResult) bool {
+	if res == nil {
+		return false
+	}
+	return parsedMediaType(res.ContentType) == "image/svg+xml"
+}
+
+func isImageResponse(res *apitesting.RunResult) bool {
+	if res == nil {
+		return false
+	}
+	mt := parsedMediaType(res.ContentType)
+	return strings.HasPrefix(mt, "image/")
+}
+
+func isOpaqueBinaryResponse(res *apitesting.RunResult) bool {
+	if res == nil {
+		return false
+	}
+	return res.BodyBase64 != "" && !isImageResponse(res)
+}
+
+func decodeResponseImage(res *apitesting.RunResult) (ui.ImageSource, bool) {
+	if res == nil {
+		return nil, false
+	}
+	if isSVGResponse(res) {
+		if strings.TrimSpace(res.Body) == "" {
+			return nil, false
+		}
+		if svg, err := ui.ParseSVG([]byte(res.Body)); err == nil && svg != nil {
+			return svg, true
+		}
+		return nil, false
+	}
+	if isImageResponse(res) && res.BodyBase64 != "" {
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(res.BodyBase64))
+		if err != nil || len(raw) == 0 {
+			return nil, false
+		}
+		if bmp := mygoui.DecodeImageBytes(raw); bmp != nil {
+			return bmp, true
+		}
+	}
+	return nil, false
+}
+
+func defaultResponseFilename(res *apitesting.RunResult) string {
+	if res == nil {
+		return "response.txt"
+	}
+	mt := parsedMediaType(res.ContentType)
+	switch {
+	case strings.Contains(mt, "json"):
+		return "response.json"
+	case mt == "image/svg+xml":
+		return "response.svg"
+	case mt == "image/png":
+		return "response.png"
+	case mt == "image/jpeg":
+		return "response.jpg"
+	case mt == "image/gif":
+		return "response.gif"
+	case mt == "image/webp":
+		return "response.webp"
+	case mt == "image/bmp":
+		return "response.bmp"
+	case strings.Contains(mt, "html"):
+		return "response.html"
+	case strings.Contains(mt, "xml"):
+		return "response.xml"
+	case strings.Contains(mt, "yaml"):
+		return "response.yaml"
+	case strings.Contains(mt, "javascript"):
+		return "response.js"
+	case mt == "audio/mpeg":
+		return "response.mp3"
+	case mt == "application/pdf":
+		return "response.pdf"
+	case res.BodyBase64 != "":
+		return "response.bin"
+	default:
+		return "response.txt"
+	}
+}
+
+// reqTreeNode represents either a folder group or a request leaf in the sidebar ui.Tree.
+type reqTreeNode struct {
+	Key      string
+	IsFolder bool
+	Folder   string
+	Label    string
+	Method   string
+	ReqID    string
+	Count    int
+	Children []reqTreeNode
+}
+
+func (n reqTreeNode) Equal(other reqTreeNode) bool {
+	if n.Key != other.Key || n.IsFolder != other.IsFolder || n.Folder != other.Folder ||
+		n.Label != other.Label || n.Method != other.Method || n.ReqID != other.ReqID || n.Count != other.Count {
+		return false
+	}
+	if len(n.Children) != len(other.Children) {
+		return false
+	}
+	for i := range n.Children {
+		if !n.Children[i].Equal(other.Children[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func buildRequestTree(requests []apitesting.Request, query string) ([]reqTreeNode, []string) {
+	filtered := FilterRequests(requests, query)
+	if len(filtered) == 0 {
+		return nil, nil
+	}
+
+	folderOrder := make([]string, 0)
+	byFolder := make(map[string][]reqTreeNode)
+	rootLeaves := make([]reqTreeNode, 0)
+
+	for _, req := range filtered {
+		leaf := reqTreeNode{
+			Key:      req.ID,
+			IsFolder: false,
+			Folder:   strings.TrimSpace(req.Folder),
+			Label:    mygoui.SingleLineText(firstNonEmpty(req.Name, req.URL, "未命名请求")),
+			Method:   normalizeMethod(req.Method),
+			ReqID:    req.ID,
+		}
+		folder := strings.TrimSpace(req.Folder)
+		if folder == "" {
+			rootLeaves = append(rootLeaves, leaf)
+			continue
+		}
+		if _, exists := byFolder[folder]; !exists {
+			folderOrder = append(folderOrder, folder)
+		}
+		byFolder[folder] = append(byFolder[folder], leaf)
+	}
+
+	sort.Strings(folderOrder)
+	roots := make([]reqTreeNode, 0, len(folderOrder)+len(rootLeaves))
+	folderKeys := make([]string, 0, len(folderOrder))
+	for _, folder := range folderOrder {
+		kids := byFolder[folder]
+		fKey := "folder:" + folder
+		folderKeys = append(folderKeys, fKey)
+		roots = append(roots, reqTreeNode{
+			Key:      fKey,
+			IsFolder: true,
+			Folder:   folder,
+			Label:    mygoui.SingleLineText(folder),
+			Count:    len(kids),
+			Children: kids,
+		})
+	}
+	roots = append(roots, rootLeaves...)
+	return roots, folderKeys
 }
 
 func firstNonEmpty(values ...string) string {
@@ -895,12 +1096,12 @@ func cloneRequest(req apitesting.Request) apitesting.Request {
 		out.Auth = &a
 	}
 	if req.Settings != nil {
-		s := *req.Settings
+		st := *req.Settings
 		if req.Settings.FollowRedirects != nil {
 			v := *req.Settings.FollowRedirects
-			s.FollowRedirects = &v
+			st.FollowRedirects = &v
 		}
-		out.Settings = &s
+		out.Settings = &st
 	}
 	if req.Params != nil {
 		out.Params = append([]apitesting.Param(nil), req.Params...)

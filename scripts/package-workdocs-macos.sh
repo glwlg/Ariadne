@@ -34,7 +34,7 @@ echo "Building macOS arm64 binary (${CLEAN_VERSION})..."
 GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build \
   -tags mygo_noinspector \
   -trimpath \
-  -ldflags="-s -w -X main.appVersion=${CLEAN_VERSION}" \
+  -ldflags="-s -w -X main.appVersion=${CLEAN_VERSION} -X github.com/egoist/mygo.production=1" \
   -o "${STAGE_DIR}/${BIN_NAME}-arm64" \
   ./cmd/fancun-workdocs
 
@@ -42,7 +42,7 @@ echo "Building macOS amd64 binary (${CLEAN_VERSION})..."
 GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build \
   -tags mygo_noinspector \
   -trimpath \
-  -ldflags="-s -w -X main.appVersion=${CLEAN_VERSION}" \
+  -ldflags="-s -w -X main.appVersion=${CLEAN_VERSION} -X github.com/egoist/mygo.production=1" \
   -o "${STAGE_DIR}/${BIN_NAME}-amd64" \
   ./cmd/fancun-workdocs
 
@@ -59,6 +59,38 @@ else
   exit 1
 fi
 chmod +x "${APP_DIR}/Contents/MacOS/${BIN_NAME}"
+
+# Bundle Universal native Rust anydoc + PDFium libraries (Contents/Frameworks)
+FRAMEWORKS_DIR="${APP_DIR}/Contents/Frameworks"
+mkdir -p "${FRAMEWORKS_DIR}"
+if [[ -f "${REPO_ROOT}/native/fancun-docparse/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+  echo "Building macOS Universal native Rust anydoc parser (libfancun_docparse.dylib)..."
+  (
+    cd "${REPO_ROOT}/native/fancun-docparse"
+    cargo build --release --target aarch64-apple-darwin
+    cargo build --release --target x86_64-apple-darwin
+  )
+  lipo -create -output "${FRAMEWORKS_DIR}/libfancun_docparse.dylib" \
+    "${REPO_ROOT}/native/fancun-docparse/target/aarch64-apple-darwin/release/libfancun_docparse.dylib" \
+    "${REPO_ROOT}/native/fancun-docparse/target/x86_64-apple-darwin/release/libfancun_docparse.dylib"
+  install_name_tool -id "@rpath/libfancun_docparse.dylib" "${FRAMEWORKS_DIR}/libfancun_docparse.dylib" || true
+fi
+if command -v curl >/dev/null 2>&1; then
+  echo "Downloading pinned PDFium macOS arm64 + x64 binaries (chromium/7713)..."
+  PDFIUM_TMP="${STAGE_DIR}/pdfium-macos"
+  mkdir -p "${PDFIUM_TMP}/arm64" "${PDFIUM_TMP}/x64"
+  if curl -fsSL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F7713/pdfium-mac-arm64.tgz" -o "${PDFIUM_TMP}/arm64.tgz" && \
+     curl -fsSL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F7713/pdfium-mac-x64.tgz" -o "${PDFIUM_TMP}/x64.tgz"; then
+    tar -xzf "${PDFIUM_TMP}/arm64.tgz" -C "${PDFIUM_TMP}/arm64" lib/libpdfium.dylib || true
+    tar -xzf "${PDFIUM_TMP}/x64.tgz" -C "${PDFIUM_TMP}/x64" lib/libpdfium.dylib || true
+    if [[ -f "${PDFIUM_TMP}/arm64/lib/libpdfium.dylib" && -f "${PDFIUM_TMP}/x64/lib/libpdfium.dylib" ]]; then
+      lipo -create -output "${FRAMEWORKS_DIR}/libpdfium.dylib" \
+        "${PDFIUM_TMP}/arm64/lib/libpdfium.dylib" \
+        "${PDFIUM_TMP}/x64/lib/libpdfium.dylib"
+      install_name_tool -id "@rpath/libpdfium.dylib" "${FRAMEWORKS_DIR}/libpdfium.dylib" || true
+    fi
+  fi
+fi
 
 # Build macOS AppIcon.icns from assets/logo-work-docs.png
 ICONSET_DIR="${STAGE_DIR}/AppIcon.iconset"

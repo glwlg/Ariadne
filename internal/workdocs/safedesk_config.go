@@ -19,6 +19,7 @@ type SafeMirrorConfig struct {
 // screenshot redaction, Explorer context menu, Quick Drop, and Safe Mirror).
 // Never contains hardcoded company names, people, or intranet endpoints.
 type SafeDeskConfig struct {
+	ConfigVersion        int                 `json:"configVersion"`
 	SafePasteHotkey      string              `json:"safePasteHotkey"`
 	SafeRestoreHotkey    string              `json:"safeRestoreHotkey"`
 	ScreenshotHotkey     string              `json:"screenshotHotkey"`
@@ -30,15 +31,18 @@ type SafeDeskConfig struct {
 	Mirror               SafeMirrorConfig    `json:"mirror"`
 }
 
+const currentSafeDeskConfigVersion = 2
+
 func DefaultSafeDeskConfig() SafeDeskConfig {
 	return SafeDeskConfig{
+		ConfigVersion:        currentSafeDeskConfigVersion,
 		SafePasteHotkey:      "Ctrl+Shift+V",
 		SafeRestoreHotkey:    "Ctrl+Shift+R",
 		ScreenshotHotkey:     "Ctrl+Shift+A",
 		HotkeysEnabled:       true,
 		ScreenshotAutoRedact: true,
 		ContextMenuEnabled:   true,
-		QuickDropVisible:     false,
+		QuickDropVisible:     true,
 		OCR: EnterpriseOCRConfig{
 			Enabled:  false,
 			Provider: "openai-compatible",
@@ -53,6 +57,13 @@ func DefaultSafeDeskConfig() SafeDeskConfig {
 
 func normalizeSafeDeskConfig(cfg SafeDeskConfig) SafeDeskConfig {
 	def := DefaultSafeDeskConfig()
+	// One-time upgrade from v1 where QuickDropVisible defaulted to false: enable by default
+	// so users discover the bottom-right corner drop widget and auto-registered context menu.
+	if cfg.ConfigVersion < currentSafeDeskConfigVersion {
+		cfg.QuickDropVisible = true
+		cfg.ContextMenuEnabled = true
+		cfg.ConfigVersion = currentSafeDeskConfigVersion
+	}
 	if strings.TrimSpace(cfg.SafePasteHotkey) == "" {
 		cfg.SafePasteHotkey = def.SafePasteHotkey
 	}
@@ -83,7 +94,11 @@ func (s *Service) SafeDeskConfig() SafeDeskConfig {
 // (OCR service sync, global hotkey rebinding, safe mirror start/stop).
 func (s *Service) UpdateSafeDeskConfig(cfg SafeDeskConfig) error {
 	cfg = normalizeSafeDeskConfig(cfg)
-	if err := s.persistConfigValue("safe_desk_config", cfg); err != nil {
+	storedCfg := cfg
+	if s.cipher != nil && storedCfg.OCR.APIKey != "" {
+		storedCfg.OCR.APIKey = s.cipher.Encrypt(storedCfg.OCR.APIKey)
+	}
+	if err := s.persistConfigValue("safe_desk_config", storedCfg); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -202,6 +217,9 @@ func (s *Service) VaultStatus() VaultSecurityStatus {
 // ClearRuntimeTokens wipes session/runtime auto-assigned mappings from SQLite and memory
 // while preserving curated company and personal dictionary entries.
 func (s *Service) ClearRuntimeTokens() error {
+	s.runtimeTokMu.Lock()
+	s.runtimeTokPending = nil
+	s.runtimeTokMu.Unlock()
 	if err := s.clearRuntimeTokensDB(); err != nil {
 		return err
 	}

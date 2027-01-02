@@ -220,6 +220,12 @@ func (s *Service) ApplyEnabled(enabled map[string]bool) {
 	}
 }
 
+func (s *Service) IsEnabled(id string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.pluginEnabledLocked(id)
+}
+
 func (s *Service) Search(query string) []contracts.SearchResult {
 	trimmed := strings.TrimSpace(query)
 	lower := strings.ToLower(trimmed)
@@ -236,6 +242,11 @@ func (s *Service) Search(query string) []contracts.SearchResult {
 	}
 
 	results := s.triggerResults(lower)
+	if s.IsEnabled("calculator") && isImplicitMathExpression(trimmed) {
+		if calcResults := executeCalculator(trimmed); len(calcResults) > 0 && calcResults[0].ID == "calc-result" {
+			results = append(calcResults, results...)
+		}
+	}
 	return results
 }
 
@@ -370,8 +381,20 @@ func executeTimestamp(query string) []contracts.SearchResult {
 		}
 	}
 	if ts, err := strconv.ParseInt(query, 10, 64); err == nil {
-		date := time.Unix(ts, 0).Format("2006-01-02 15:04:05")
-		return []contracts.SearchResult{copyResult("timestamp-to-date", "日期: "+date, "时间戳转换", date, query, []string{"时间戳"})}
+		var parsed time.Time
+		unit := "秒"
+		layout := "2006-01-02 15:04:05"
+		if ts >= 1e12 || ts <= -1e12 {
+			parsed = time.UnixMilli(ts)
+			unit = "毫秒"
+			if ts%1000 != 0 {
+				layout = "2006-01-02 15:04:05.000"
+			}
+		} else {
+			parsed = time.Unix(ts, 0)
+		}
+		date := parsed.Format(layout)
+		return []contracts.SearchResult{copyResult("timestamp-to-date", "日期: "+date, "时间戳转换 ("+unit+")", date, query, []string{"时间戳"})}
 	}
 	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02", "2006/01/02 15:04:05", "2006/01/02"} {
 		if parsed, err := time.ParseInLocation(layout, query, time.Local); err == nil {
@@ -388,12 +411,32 @@ func executeBase64(query string) []contracts.SearchResult {
 		return []contracts.SearchResult{messageResult("base64-help", "输入文本以编码或解码", "base64 <text>", "会尝试解码，并始终提供编码结果。", "info")}
 	}
 	results := []contracts.SearchResult{}
-	if decoded, err := base64.StdEncoding.DecodeString(query); err == nil && utf8.Valid(decoded) {
+	if decoded, ok := decodeBase64Flexible(query); ok {
 		results = append(results, copyResult("base64-decode", "解码结果: "+clip(string(decoded), 96), "Base64", string(decoded), query, []string{"Base64"}))
 	}
 	encoded := base64.StdEncoding.EncodeToString([]byte(query))
 	results = append(results, copyResult("base64-encode", "编码结果: "+clip(encoded, 96), "Base64", encoded, query, []string{"Base64"}))
 	return results
+}
+
+func decodeBase64Flexible(query string) ([]byte, bool) {
+	encodings := []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	for _, enc := range encodings {
+		decoded, err := enc.DecodeString(query)
+		if err != nil {
+			continue
+		}
+		if len(decoded) > 0 && utf8.Valid(decoded) {
+			return decoded, true
+		}
+		return nil, false
+	}
+	return nil, false
 }
 
 func executeHash(query string) []contracts.SearchResult {
@@ -536,7 +579,7 @@ func executeURL(query string) []contracts.SearchResult {
 		return []contracts.SearchResult{messageResult("url-help", "输入 URL 或文本", "url <text-or-url>", "返回编码和可能的解码结果。", "info")}
 	}
 	results := []contracts.SearchResult{}
-	if decoded, err := url.PathUnescape(query); err == nil && decoded != query {
+	if decoded, err := url.QueryUnescape(query); err == nil && decoded != query {
 		results = append(results, copyResult("url-decode", "解码结果: "+clip(decoded, 96), "URL", decoded, query, []string{"URL"}))
 	}
 	encoded := legacyURLQuote(query)
@@ -621,16 +664,20 @@ func executeQRScan(query string) []contracts.SearchResult {
 }
 
 func executeSystem(query string) []contracts.SearchResult {
-	commands := map[string]string{
-		"lock":     "锁定工作站",
-		"sleep":    "进入睡眠模式",
-		"empty":    "清空回收站",
-		"shutdown": "关闭系统",
-		"restart":  "重启系统",
+	commands := []struct {
+		key   string
+		label string
+	}{
+		{key: "lock", label: "锁定工作站"},
+		{key: "sleep", label: "进入睡眠模式"},
+		{key: "empty", label: "清空回收站"},
+		{key: "shutdown", label: "关闭系统"},
+		{key: "restart", label: "重启系统"},
 	}
 	lower := strings.ToLower(strings.TrimSpace(query))
 	results := []contracts.SearchResult{}
-	for key, label := range commands {
+	for _, item := range commands {
+		key, label := item.key, item.label
 		if lower == "" || strings.Contains(key, lower) || strings.Contains(label, query) {
 			kind := contracts.ActionRun
 			if key == "shutdown" || key == "restart" {
@@ -849,6 +896,46 @@ func trimFloat(value float64) string {
 	return strconv.FormatFloat(value, 'f', -1, 64)
 }
 
+func isImplicitMathExpression(input string) bool {
+	trimmed := strings.TrimSpace(input)
+	if len(trimmed) < 3 {
+		return false
+	}
+	// Do not hijack ISO/slash date queries like 2026-03-01 or 2026/03/01.
+	for _, dateLayout := range []string{"2006-01-02", "2006/01/02"} {
+		if _, err := time.Parse(dateLayout, trimmed); err == nil {
+			return false
+		}
+	}
+	hasDigit := false
+	hasBinaryOp := false
+	prevOperand := false
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		switch {
+		case ch >= '0' && ch <= '9':
+			hasDigit = true
+			prevOperand = true
+		case ch == '.':
+			// valid part of a number
+		case ch == ' ' || ch == '\t':
+			// whitespace preserves prevOperand
+		case ch == '(':
+			prevOperand = false
+		case ch == ')':
+			prevOperand = true
+		case ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%' || ch == '^':
+			if prevOperand {
+				hasBinaryOp = true
+			}
+			prevOperand = false
+		default:
+			return false
+		}
+	}
+	return hasDigit && hasBinaryOp
+}
+
 func evalExpression(input string) (float64, error) {
 	parser := mathParser{input: strings.ReplaceAll(input, "x", "*")}
 	value, err := parser.parseExpression()
@@ -858,6 +945,9 @@ func evalExpression(input string) (float64, error) {
 	parser.skipSpaces()
 	if parser.pos != len(parser.input) {
 		return 0, fmt.Errorf("表达式包含无法解析的字符")
+	}
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("计算结果超出有效范围")
 	}
 	return value, nil
 }

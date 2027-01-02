@@ -5,9 +5,10 @@ import (
 	"path/filepath"
 
 	"fancun/internal/imageviewer"
+	"fancun/internal/mygoui/lucide"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
 )
 
 const (
@@ -28,11 +29,8 @@ func (c *Controller) filmstripVisible() bool {
 	return c.showThumbnails && c.nav.Len() > 1
 }
 
-func (c *Controller) handleFilmstripInput(ev ui.InputEvent) bool {
-	if ev.Kind != ui.InputScroll {
-		return false
-	}
-	if ev.Mods&ui.Ctrl != 0 {
+func (c *Controller) handleFilmstripScroll(ev ui.ScrollEvent) bool {
+	if (ev.Mods & (ui.Ctrl | ui.Cmd)) != 0 {
 		return false
 	}
 	delta := ev.DX
@@ -42,25 +40,27 @@ func (c *Controller) handleFilmstripInput(ev ui.InputEvent) bool {
 	if delta == 0 {
 		return false
 	}
-	next := c.thumbScroll.X + delta
+	if c.thumbScroll == nil {
+		return true
+	}
+	next := c.thumbScroll.X() + delta
+	maxX := c.thumbScroll.MaxX()
 	if next < 0 {
 		next = 0
 	}
-	if next > c.thumbScroll.MaxX {
-		next = c.thumbScroll.MaxX
+	if maxX > 0 && next > maxX {
+		next = maxX
 	}
-	c.thumbScroll.X = next
+	c.thumbScroll.ScrollTo(next, 0)
 	// Always consume wheel input over the filmstrip so it never zooms the main canvas.
 	return true
 }
 
-func (c *Controller) renderFilmstrip(ctx *ui.Context, pal *viewerPalette) {
-	siblings, activeIdx := c.nav.Siblings()
+func (c *Controller) ensureActiveThumbVisible(siblings []string, activeIdx int) {
 	n := len(siblings)
-	if n <= 1 {
+	if n <= 1 || activeIdx < 0 || activeIdx >= n || c.thumbScroll == nil {
 		return
 	}
-
 	viewW := c.thumbStripRect.W
 	if viewW <= 0 {
 		viewW = c.canvasRect.W
@@ -68,167 +68,214 @@ func (c *Controller) renderFilmstrip(ctx *ui.Context, pal *viewerPalette) {
 	if viewW <= 0 {
 		viewW = 1120
 	}
-
 	itemsTotalW := float32(n)*thumbTileW + float32(n-1)*thumbTileGap
 	totalContentW := itemsTotalW + thumbStripPadX*2
-	fitsInViewport := totalContentW <= viewW
-
-	// Auto-center/reveal active thumbnail whenever the active image changes or filmstrip opens.
-	if activeIdx >= 0 && activeIdx < n && (c.thumbEnsureVisible || activeIdx != c.thumbLastTrackedIdx) {
-		if fitsInViewport {
-			c.thumbScroll.X = 0
-		} else {
-			maxScroll := max(float32(0), totalContentW-viewW)
-			tileCenter := thumbStripPadX + float32(activeIdx)*thumbTileStep + thumbTileW*0.5
-			targetX := tileCenter - viewW*0.5
-			if targetX < 0 {
-				targetX = 0
-			}
-			if targetX > maxScroll {
-				targetX = maxScroll
-			}
-			c.thumbScroll.X = targetX
-		}
-		c.thumbLastTrackedIdx = activeIdx
-		if c.thumbStripRect.W > 0 {
-			c.thumbEnsureVisible = false
-		}
+	if totalContentW <= viewW {
+		c.thumbScroll.ScrollTo(0, 0)
+		return
 	}
-
-	// Determine visible tile window (+ overscan) so directories with thousands of images
-	// only decode & lay out thumbnails near the viewport.
-	scrollX := c.thumbScroll.X
-	if fitsInViewport || scrollX < 0 {
-		scrollX = 0
+	maxScroll := max(float32(0), totalContentW-viewW)
+	tileCenter := thumbStripPadX + float32(activeIdx)*thumbTileStep + thumbTileW*0.5
+	targetX := tileCenter - viewW*0.5
+	if targetX < 0 {
+		targetX = 0
 	}
-	firstVisible := int(math.Floor(float64((scrollX - thumbStripPadX) / thumbTileStep)))
-	lastVisible := int(math.Ceil(float64((scrollX + viewW - thumbStripPadX) / thumbTileStep)))
-	startIdx := max(0, firstVisible-thumbOverscan)
-	endIdx := min(n-1, lastVisible+thumbOverscan)
-	if startIdx > endIdx {
-		startIdx, endIdx = 0, min(n-1, 16)
+	if targetX > maxScroll {
+		targetX = maxScroll
 	}
+	c.thumbScroll.ScrollTo(targetX, 0)
+}
 
-	scroll := ui.ScrollHorizontal(ctx.Key("filmstrip-scroll")).
-		Height(thumbStripHeight).
-		FillWidth().
-		Padding(0, thumbStripPadX).
-		AlignItems(ui.Center).
-		Background(pal.chromeBg).
-		Scrollbars(false).
-		TrackScroll(&c.thumbScroll).
-		HandleInput(c.handleFilmstripInput).
-		Shrink(0)
-	if fitsInViewport {
-		scroll.Justify(ui.Center)
-	} else {
-		scroll.Justify(ui.Start)
-	}
+func (c *Controller) buildFilmstrip() {
+	ui.Show(func() bool {
+		return c.showThumbnailsSig.Get() && len(c.siblingsSig.Get()) > 1
+	}, func() {
+		pal := func() *viewerPalette { return paletteFor(c.darkThemeSig.Get()) }
 
-	scroll.Children(func() {
-		if startIdx > 0 {
-			ui.Box(ctx.Key("filmstrip-pad-l")).
-				Width(float32(startIdx) * thumbTileStep).
-				Height(1).
-				Shrink(0)
-		}
+		var stripEl ui.Element
+		stripEl = ui.Row().
+			TrackScroll(c.thumbScroll).
+			Scrollbars(false).
+			OnScroll(c.handleFilmstripScroll).
+			Style(
+				s.Height(thumbStripHeight),
+				s.Width(s.Fill),
+				s.Padding(0, thumbStripPadX),
+				s.Align(s.Center),
+				s.Overflow(s.ScrollX),
+				s.NoShrink(true),
+				s.Dynamic(func() s.Attr {
+					p := pal()
+					siblings := c.siblingsSig.Get()
+					n := len(siblings)
+					viewW := c.thumbStripRect.W
+					if viewW <= 0 {
+						viewW = c.canvasRect.W
+					}
+					if viewW <= 0 {
+						viewW = 1120
+					}
+					itemsTotalW := float32(n)*thumbTileW + float32(n-1)*thumbTileGap
+					totalW := itemsTotalW + thumbStripPadX*2
+					justify := s.Start
+					if totalW <= viewW {
+						justify = s.Center
+					}
+					return s.Of(
+						s.Background(p.chromeBg),
+						s.Justify(justify),
+						s.BorderWidth(1, 0, 0, 0),
+						s.BorderColor(p.border),
+					)
+				}),
+			)
 
-		for i := startIdx; i <= endIdx; i++ {
-			idx := i
-			path := siblings[idx]
-			active := idx == activeIdx
-			baseName := filepath.Base(path)
-			label := imageviewer.MiddleTruncateFilename(baseName, thumbLabelMaxRunes)
+		stripEl.Children(func() {
+			ui.Dynamic(func() {
+				p := pal()
+				siblings := c.siblingsSig.Get()
+				activeIdx := c.activeIdxSig.Get()
+				_ = c.thumbTickSig.Get()
+				scrollX := c.thumbScroll.X()
 
-			tile := ui.Column(ctx.Key(idx)).
-				Width(thumbTileW).
-				Height(thumbTileH).
-				Padding(4).
-				Gap(2).
-				Radius(6).
-				AlignItems(ui.Center).
-				Justify(ui.Center).
-				Shrink(0).
-				Cursor(ui.CursorPointer).
-				Tooltip(baseName)
-			if idx < endIdx {
-				tile.Margin(0, thumbTileGap, 0, 0)
-			}
-
-			if active {
-				tile.Background(pal.thumbActiveBg).Border(1.5, pal.accent).
-					Shadow(0, 1, 4, 0, pal.accent.Alpha(0.22))
-			} else if tile.Hovered() {
-				tile.Background(pal.hoverBg).Border(1, pal.border)
-			} else {
-				tile.Border(1, ui.Transparent)
-			}
-
-			var thumbSrc ui.ImageSource
-			if c.thumbs != nil {
-				thumbSrc, _ = c.thumbs.GetOrRequest(path)
-			}
-
-			tile.Children(func() {
-				// Top thumbnail preview frame (68×46)
-				ui.Box(ctx).
-					Width(thumbImageW).
-					Height(thumbImageH).
-					Radius(4).
-					Background(pal.surfaceBg).
-					AlignItems(ui.Center).
-					Justify(ui.Center).
-					Clip().
-					Shrink(0).
-					Children(func() {
-						if thumbSrc != nil {
-							ui.Image(ctx, thumbSrc).
-								Size(thumbImageW, thumbImageH).
-								Fit(ui.Contain)
-						} else {
-							ui.Icon(ctx, lucide.Image()).
-								Size(18, 18).
-								TextColor(pal.textMuted)
-						}
-					})
-
-				// Bottom compact filename label (16px)
-				labelColor := pal.textMuted
-				if active {
-					labelColor = pal.text
+				if b := stripEl.Bounds(); b.W > 0 {
+					c.thumbStripRect = b
 				}
-				ui.Box(ctx).
-					Height(thumbLabelH).
-					Width(thumbTileW-8).
-					AlignItems(ui.Center).
-					Justify(ui.Center).
-					Shrink(0).
-					Children(func() {
-						ui.Text(ctx, label).
-							FontSize(10.5).
-							FontWeight(boolWeight(active, 600, 400)).
-							TextColor(labelColor).
-							TextAlign(ui.Center).
-							SingleLine().
-							Ellipsis("…").
-							MaxWidth(thumbTileW - 8)
-					})
+
+				n := len(siblings)
+				if n <= 1 {
+					return
+				}
+				viewW := c.thumbStripRect.W
+				if viewW <= 0 {
+					viewW = c.canvasRect.W
+				}
+				if viewW <= 0 {
+					viewW = 1120
+				}
+				itemsTotalW := float32(n)*thumbTileW + float32(n-1)*thumbTileGap
+				totalContentW := itemsTotalW + thumbStripPadX*2
+				fitsInViewport := totalContentW <= viewW
+
+				if fitsInViewport || scrollX < 0 {
+					scrollX = 0
+				}
+				firstVisible := int(math.Floor(float64((scrollX - thumbStripPadX) / thumbTileStep)))
+				lastVisible := int(math.Ceil(float64((scrollX + viewW - thumbStripPadX) / thumbTileStep)))
+				startIdx := max(0, firstVisible-thumbOverscan)
+				endIdx := min(n-1, lastVisible+thumbOverscan)
+				if startIdx > endIdx {
+					startIdx, endIdx = 0, min(n-1, 16)
+				}
+
+				if startIdx > 0 {
+					ui.Box().Style(s.Width(float32(startIdx)*thumbTileStep), s.Height(1), s.NoShrink(true))
+				}
+
+				for i := startIdx; i <= endIdx; i++ {
+					idx := i
+					path := siblings[idx]
+					active := idx == activeIdx
+					baseName := filepath.Base(path)
+					label := imageviewer.MiddleTruncateFilename(baseName, thumbLabelMaxRunes)
+
+					var thumbSrc ui.ImageSource
+					if c.thumbs != nil {
+						thumbSrc, _ = c.thumbs.GetOrRequest(path)
+					}
+
+					var marginR float32
+					if idx < endIdx {
+						marginR = thumbTileGap
+					}
+
+					tileStyle := s.Of(
+						s.Width(thumbTileW),
+						s.Height(thumbTileH),
+						s.Padding(4),
+						s.Gap(2),
+						s.Radius(6),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.NoShrink(true),
+						s.Cursor(s.CursorPointer),
+						s.Margin(0, marginR, 0, 0),
+					)
+					if active {
+						tileStyle = s.Of(
+							tileStyle,
+							s.Background(p.thumbActiveBg),
+							s.BorderWidth(1.5),
+							s.BorderColor(p.accent),
+							s.Shadow(s.BoxShadow{Y: 1, Blur: 4, Color: p.accent.Alpha(0.22)}),
+						)
+					} else {
+						tileStyle = s.Of(
+							tileStyle,
+							s.BorderWidth(1),
+							s.BorderColor(s.Transparent),
+							s.Hover(s.Background(p.hoverBg), s.BorderColor(p.border)),
+						)
+					}
+
+					ui.Column().
+						Style(tileStyle).
+						Tooltip(baseName).
+						OnClick(func() {
+							c.jumpToIndex(idx)
+						}).
+						Children(func() {
+							ui.Box().Style(
+								s.Width(thumbImageW),
+								s.Height(thumbImageH),
+								s.Radius(4),
+								s.Background(p.surfaceBg),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.Overflow(s.Clip),
+								s.NoShrink(true),
+							).Children(func() {
+								if thumbSrc != nil {
+									src := thumbSrc
+									ui.Image(func() ui.ImageSource { return src }).
+										Fit(ui.Contain).
+										Style(s.Width(thumbImageW), s.Height(thumbImageH))
+								} else {
+									ui.Icon(lucide.Image()).Style(s.Width(18), s.Height(18), s.TextColor(p.textMuted))
+								}
+							})
+
+							labelColor := p.textMuted
+							weight := s.Weight(400)
+							if active {
+								labelColor = p.text
+								weight = s.Semibold
+							}
+							ui.Box().Style(
+								s.Height(thumbLabelH),
+								s.Width(thumbTileW-8),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.NoShrink(true),
+							).Children(func() {
+								ui.Text(label).Style(
+									s.FontSize(10.5),
+									s.FontWeight(weight),
+									s.TextColor(labelColor),
+									s.TextAlign(s.Center),
+									s.NoWrap(true),
+									s.Ellipsis("…"),
+									s.MaxWidth(thumbTileW-8),
+								)
+							})
+						})
+				}
+
+				if endIdx < n-1 {
+					ui.Box().Style(s.Width(float32(n-1-endIdx)*thumbTileStep), s.Height(1), s.NoShrink(true))
+				}
 			})
-
-			if tile.Clicked() {
-				c.jumpToIndex(idx)
-			}
-		}
-
-		if endIdx < n-1 {
-			ui.Box(ctx.Key("filmstrip-pad-r")).
-				Width(float32(n-1-endIdx) * thumbTileStep).
-				Height(1).
-				Shrink(0)
-		}
+		})
+		c.thumbStripEl = stripEl
 	})
-
-	if b := scroll.Bounds(); b.W > 0 {
-		c.thumbStripRect = b
-	}
 }

@@ -217,3 +217,50 @@ func TestControlLaunchErrorsAreReported(t *testing.T) {
 		t.Fatal("failed launch must not report success")
 	}
 }
+
+func TestStopAlsoStopsControlProcessCleanly(t *testing.T) {
+	s := testService(t, "listen")
+	s.queryControl = func() (ControlStatus, error) { return ControlStatus{}, os.ErrNotExist }
+	if err := os.MkdirAll(filepath.Dir(s.controlExecutable()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.controlExecutable(), []byte("helper"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	receiverCommand := s.command
+	s.command = func(path string, args ...string) *exec.Cmd {
+		if path != s.controlExecutable() {
+			return receiverCommand(path, args...)
+		}
+		return exec.Command(os.Args[0], "-test.run=^TestControlHelper$", "--", "--control-helper-wait")
+	}
+
+	if res := s.Start(); !res.OK {
+		t.Fatal(res.Message)
+	}
+	if res := s.OpenControl(); !res.OK {
+		t.Fatal(res.Message)
+	}
+
+	s.mu.Lock()
+	ctrlProc := s.controlProcess
+	s.mu.Unlock()
+	if ctrlProc == nil {
+		t.Fatal("expected running control process before Stop()")
+	}
+
+	if res := s.Stop(); !res.OK {
+		t.Fatalf("Stop() failed: %+v", res)
+	}
+
+	select {
+	case <-ctrlProc.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Service.Stop() did not terminate controlProcess")
+	}
+
+	st := s.Status()
+	if st.Running || st.Control.Running || st.Control.Phase == "exited" || st.Control.LastError != "" {
+		t.Fatalf("Stop() left running or errored control state: %+v", st)
+	}
+}

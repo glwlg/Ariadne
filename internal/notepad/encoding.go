@@ -19,6 +19,7 @@ const (
 	EncodingGBK     Encoding = "GBK"
 	EncodingUTF16LE Encoding = "UTF-16 LE"
 	EncodingUTF16BE Encoding = "UTF-16 BE"
+	EncodingLatin1  Encoding = "ISO-8859-1"
 )
 
 var AllEncodings = []Encoding{
@@ -32,15 +33,23 @@ var AllEncodings = []Encoding{
 type EOL string
 
 const (
-	EOLCRLF EOL = "CRLF"
-	EOLLF   EOL = "LF"
+	EOLCRLF  EOL = "CRLF"
+	EOLLF    EOL = "LF"
+	EOLCR    EOL = "CR"
+	EOLMixed EOL = "MIXED"
 )
 
 func (e EOL) Label() string {
-	if e == EOLLF {
+	switch e {
+	case EOLLF:
 		return "Unix (LF)"
+	case EOLCR:
+		return "Mac (CR)"
+	case EOLMixed:
+		return "Mixed"
+	default:
+		return "Windows (CR LF)"
 	}
-	return "Windows (CR LF)"
 }
 
 type Language string
@@ -152,16 +161,24 @@ func NormalizeEncoding(enc Encoding) Encoding {
 		return EncodingUTF16LE
 	case EncodingUTF16BE, "UTF-16BE":
 		return EncodingUTF16BE
+	case EncodingLatin1, "LATIN1", "LATIN-1", "ISO8859-1", "WINDOWS-1252":
+		return EncodingLatin1
 	default:
 		return EncodingUTF8
 	}
 }
 
 func NormalizeEOL(eol EOL) EOL {
-	if strings.EqualFold(strings.TrimSpace(string(eol)), string(EOLLF)) {
+	switch strings.ToUpper(strings.TrimSpace(string(eol))) {
+	case string(EOLLF):
 		return EOLLF
+	case string(EOLCR):
+		return EOLCR
+	case string(EOLMixed):
+		return EOLMixed
+	default:
+		return EOLCRLF
 	}
-	return EOLCRLF
 }
 
 func NormalizeLanguage(lang Language) Language {
@@ -194,13 +211,43 @@ func NormalizeLanguage(lang Language) Language {
 }
 
 func DetectEOL(text string) EOL {
-	if strings.Contains(text, "\r\n") {
+	var hasCRLF, hasLF, hasCR bool
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '\r':
+			if i+1 < len(text) && text[i+1] == '\n' {
+				hasCRLF = true
+				i++
+			} else {
+				hasCR = true
+			}
+		case '\n':
+			hasLF = true
+		}
+		kinds := 0
+		if hasCRLF {
+			kinds++
+		}
+		if hasLF {
+			kinds++
+		}
+		if hasCR {
+			kinds++
+		}
+		if kinds > 1 {
+			return EOLMixed
+		}
+	}
+	switch {
+	case hasCRLF:
+		return EOLCRLF
+	case hasLF:
+		return EOLLF
+	case hasCR:
+		return EOLCR
+	default:
 		return EOLCRLF
 	}
-	if strings.Contains(text, "\n") {
-		return EOLLF
-	}
-	return EOLCRLF
 }
 
 func NormalizeNewlinesToLF(text string) string {
@@ -209,6 +256,116 @@ func NormalizeNewlinesToLF(text string) string {
 	}
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	return strings.ReplaceAll(text, "\r", "\n")
+}
+
+// looksLikeBinary reports whether raw contains NUL bytes or a high proportion of
+// non-whitespace control bytes typical of binary formats (images, archives, executables).
+func looksLikeBinary(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	limit := len(raw)
+	if limit > 64*1024 {
+		limit = 64 * 1024
+	}
+	ctrl := 0
+	for i := 0; i < limit; i++ {
+		b := raw[i]
+		if b == 0x00 {
+			return true
+		}
+		if b < 0x20 && b != '\t' && b != '\n' && b != '\r' && b != '\v' && b != '\f' && b != 0x1B {
+			ctrl++
+		}
+	}
+	if ctrl*10 > limit {
+		return true
+	}
+	if limit >= 16 && ctrl >= 8 && ctrl*20 > limit {
+		return true
+	}
+	return false
+}
+
+// looksLikeGBK validates that high bytes in sample conform to GBK/GB18030 multibyte sequences
+// and contain genuine GB2312/GB18030 CJK/punctuation sequences rather than Latin-1/ISO-8859-1 prose.
+func looksLikeGBK(sample []byte, truncated bool) bool {
+	if len(sample) == 0 {
+		return false
+	}
+	gb2312Pairs := 0
+	extPairs := 0
+	gb18030Quads := 0
+	for i := 0; i < len(sample); {
+		b := sample[i]
+		if b < 0x80 {
+			i++
+			continue
+		}
+		if b < 0x81 || b > 0xFE {
+			return false
+		}
+		if i+1 >= len(sample) {
+			if truncated {
+				break
+			}
+			return false
+		}
+		b2 := sample[i+1]
+		if b2 >= 0x30 && b2 <= 0x39 {
+			if i+3 >= len(sample) {
+				if truncated {
+					break
+				}
+				return false
+			}
+			b3, b4 := sample[i+2], sample[i+3]
+			if b3 >= 0x81 && b3 <= 0xFE && b4 >= 0x30 && b4 <= 0x39 {
+				gb18030Quads++
+				i += 4
+				continue
+			}
+			return false
+		}
+		if (b2 >= 0x40 && b2 <= 0x7E) || (b2 >= 0x80 && b2 <= 0xFE) {
+			if b >= 0xA1 && b <= 0xF7 && b2 >= 0xA1 && b2 <= 0xFE {
+				gb2312Pairs++
+			} else {
+				extPairs++
+			}
+			i += 2
+			continue
+		}
+		return false
+	}
+	if gb2312Pairs == 0 && gb18030Quads == 0 {
+		return false
+	}
+	if gb18030Quads == 0 && extPairs > gb2312Pairs*3 {
+		return false
+	}
+	return true
+}
+
+func decodeLatin1(raw []byte) string {
+	var b strings.Builder
+	b.Grow(len(raw) + len(raw)/8)
+	for _, ch := range raw {
+		b.WriteRune(rune(ch))
+	}
+	return b.String()
+}
+
+func encodeLatin1(text string) []byte {
+	out := make([]byte, 0, len(text))
+	for _, r := range text {
+		if r <= 0xFF {
+			out = append(out, byte(r))
+		} else {
+			out = append(out, '?')
+		}
+	}
+	return out
 }
 
 // DetectAndDecode detects encoding and EOL from raw file bytes and returns normalized LF text.
@@ -231,16 +388,28 @@ func DetectAndDecode(raw []byte) (string, Encoding, EOL) {
 			return NormalizeNewlinesToLF(decoded), EncodingUTF16BE, DetectEOL(decoded)
 		}
 	}
+	if looksLikeBinary(raw) {
+		fallback := string(raw)
+		return NormalizeNewlinesToLF(fallback), EncodingUTF8, DetectEOL(fallback)
+	}
 	if utf8.Valid(raw) {
 		decoded := string(raw)
 		return NormalizeNewlinesToLF(decoded), EncodingUTF8, DetectEOL(decoded)
 	}
-	decoded, err := DecodeWithEncoding(raw, EncodingGBK)
-	if err == nil {
-		return NormalizeNewlinesToLF(decoded), EncodingGBK, DetectEOL(decoded)
+	sample := raw
+	truncated := false
+	if len(sample) > 64*1024 {
+		sample = sample[:64*1024]
+		truncated = true
 	}
-	fallback := string(raw)
-	return NormalizeNewlinesToLF(fallback), EncodingUTF8, DetectEOL(fallback)
+	if looksLikeGBK(sample, truncated) {
+		decoded, err := DecodeWithEncoding(raw, EncodingGBK)
+		if err == nil {
+			return NormalizeNewlinesToLF(decoded), EncodingGBK, DetectEOL(decoded)
+		}
+	}
+	decoded := decodeLatin1(raw)
+	return NormalizeNewlinesToLF(decoded), EncodingLatin1, DetectEOL(decoded)
 }
 
 // DecodeWithEncoding decodes raw bytes using a caller-specified encoding (preserving raw EOL for inspection).
@@ -271,6 +440,8 @@ func DecodeWithEncoding(raw []byte, enc Encoding) (string, error) {
 			return "", err
 		}
 		return string(out), nil
+	case EncodingLatin1:
+		return decodeLatin1(raw), nil
 	default:
 		return string(raw), nil
 	}
@@ -281,8 +452,11 @@ func Encode(text string, enc Encoding, eol EOL) ([]byte, error) {
 	enc = NormalizeEncoding(enc)
 	eol = NormalizeEOL(eol)
 	normalized := NormalizeNewlinesToLF(text)
-	if eol == EOLCRLF {
+	switch eol {
+	case EOLCRLF, EOLMixed:
 		normalized = strings.ReplaceAll(normalized, "\n", "\r\n")
+	case EOLCR:
+		normalized = strings.ReplaceAll(normalized, "\n", "\r")
 	}
 	switch enc {
 	case EncodingUTF8:
@@ -303,6 +477,8 @@ func Encode(text string, enc Encoding, eol EOL) ([]byte, error) {
 		encoder := xunicode.UTF16(xunicode.BigEndian, xunicode.ExpectBOM).NewEncoder()
 		out, _, err := transform.Bytes(encoder, []byte(normalized))
 		return out, err
+	case EncodingLatin1:
+		return encodeLatin1(normalized), nil
 	default:
 		return []byte(normalized), nil
 	}
@@ -381,6 +557,8 @@ func ComputeStats(text string, eol EOL, anchorRune, caretRune int) Stats {
 type URLMatch struct {
 	StartRune int
 	EndRune   int
+	StartByte int
+	EndByte   int
 	URL       string
 }
 
@@ -442,6 +620,8 @@ func FindURLRanges(text string) []URLMatch {
 			matches = append(matches, URLMatch{
 				StartRune: startRune,
 				EndRune:   endRune,
+				StartByte: startByte,
+				EndByte:   actualEndByte,
 				URL:       raw,
 			})
 			searchFrom = actualEndByte
@@ -459,6 +639,16 @@ func ExtractURLAtRuneOffset(text string, anchorRune, caretRune int) string {
 	}
 	for _, m := range FindURLRanges(text) {
 		if caretRune >= m.StartRune && anchorRune <= m.EndRune {
+			return m.URL
+		}
+	}
+	return ""
+}
+
+// ExtractURLAtByteOffset returns the URL containing byteOffset, if any.
+func ExtractURLAtByteOffset(text string, byteOffset int) string {
+	for _, m := range FindURLRanges(text) {
+		if byteOffset >= m.StartByte && byteOffset <= m.EndByte {
 			return m.URL
 		}
 	}

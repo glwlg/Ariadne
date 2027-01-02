@@ -2,6 +2,7 @@ package apitesting
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,12 +10,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
 )
 
 const gitCollectionFileName = "fancun-api-collection.json"
+
+var (
+	gitCommandTimeout   = 30 * time.Second
+	pureTemplatePattern = regexp.MustCompile(`^\{\{\s*[A-Za-z0-9_$.-]+\s*\}\}$`)
+)
 
 type GitConfig struct {
 	Path   string `json:"path,omitempty"`
@@ -296,6 +303,8 @@ func writeCollectionToGit(collection Collection) error {
 type gitFileCollectionPayload struct {
 	ID                  string        `json:"id"`
 	Name                string        `json:"name"`
+	Auth                *AuthConfig   `json:"auth,omitempty"`
+	Headers             []Header      `json:"headers,omitempty"`
 	Variables           []Variable    `json:"variables"`
 	Environments        []Environment `json:"environments"`
 	Requests            []Request     `json:"requests"`
@@ -305,16 +314,73 @@ type gitFileCollectionPayload struct {
 }
 
 func gitFileCollection(collection Collection) gitFileCollectionPayload {
+	var headers []Header
+	if collection.Headers != nil {
+		headers = append([]Header(nil), collection.Headers...)
+	}
 	return gitFileCollectionPayload{
 		ID:                  collection.ID,
 		Name:                collection.Name,
+		Auth:                redactGitAuth(collection.Auth),
+		Headers:             headers,
 		Variables:           redactGitVariables(collection.Variables),
 		Environments:        redactGitEnvironments(collection.Environments),
-		Requests:            collection.Requests,
+		Requests:            redactGitRequests(collection.Requests),
 		ActiveEnvironmentID: collection.ActiveEnvironmentID,
 		ActiveRequestID:     collection.ActiveRequestID,
 		UpdatedAt:           collection.UpdatedAt,
 	}
+}
+
+func redactGitSecretField(val string) string {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return ""
+	}
+	if pureTemplatePattern.MatchString(trimmed) {
+		return trimmed
+	}
+	return ""
+}
+
+func redactGitAuth(auth *AuthConfig) *AuthConfig {
+	if auth == nil {
+		return nil
+	}
+	copied := *auth
+	copied.Token = redactGitSecretField(copied.Token)
+	copied.Password = redactGitSecretField(copied.Password)
+	copied.Value = redactGitSecretField(copied.Value)
+	return &copied
+}
+
+func redactGitRequests(requests []Request) []Request {
+	if requests == nil {
+		return nil
+	}
+	out := make([]Request, len(requests))
+	for i, req := range requests {
+		copied := req
+		copied.Auth = redactGitAuth(req.Auth)
+		copied.Settings = cloneSettings(req.Settings)
+		if req.FormFields != nil {
+			copied.FormFields = append([]FormField(nil), req.FormFields...)
+		}
+		if req.Params != nil {
+			copied.Params = append([]Param(nil), req.Params...)
+		}
+		if req.Headers != nil {
+			copied.Headers = append([]Header(nil), req.Headers...)
+		}
+		if req.Vars != nil {
+			copied.Vars = append([]VarExtract(nil), req.Vars...)
+		}
+		if req.Assertions != nil {
+			copied.Assertions = append([]Assertion(nil), req.Assertions...)
+		}
+		out[i] = copied
+	}
+	return out
 }
 
 func redactGitVariables(variables []Variable) []Variable {
@@ -415,13 +481,26 @@ func currentGitBranch(path string) string {
 }
 
 func runGit(path string, args ...string) (string, error) {
-	command := exec.Command("git", append([]string{"-C", path}, args...)...)
+	return runGitWithTimeout(path, gitCommandTimeout, args...)
+}
+
+func runGitWithTimeout(path string, timeout time.Duration, args ...string) (string, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	command := exec.CommandContext(ctx, "git", append([]string{"-C", path}, args...)...)
+	command.WaitDelay = 500 * time.Millisecond
 	configureGitCommand(command)
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	command.Stdout = &stdout
 	command.Stderr = &stderr
 	if err := command.Run(); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return strings.TrimSpace(stdout.String()), fmt.Errorf("git 命令超时 (%s)", timeout)
+		}
 		detail := strings.TrimSpace(stderr.String())
 		if detail == "" {
 			detail = err.Error()

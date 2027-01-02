@@ -14,9 +14,12 @@ func TestCommandLineEscapesArguments(t *testing.T) {
 	}
 }
 
-func TestRunasUsesVisibleFiniteProcessWait(t *testing.T) {
+func TestRunasUsesVisibleFiniteProcessWaitAndSupportsHiddenHelper(t *testing.T) {
 	if shellExecuteShowCommand() != swShowNormal {
 		t.Fatalf("runas should not request a hidden elevated window")
+	}
+	if shellExecuteHiddenShowCommand() != swHide {
+		t.Fatalf("hidden runas helper should use SW_HIDE (0), got %d", shellExecuteHiddenShowCommand())
 	}
 	if shellExecuteMask() != seeMaskNoCloseProcess {
 		t.Fatalf("runas should only keep a process handle for bounded waiting, mask=%#x", shellExecuteMask())

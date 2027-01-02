@@ -4,10 +4,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"regexp"
 	"strings"
 
 	wd "fancun/internal/workdocs"
 )
+
+var (
+	reSVGUnsafeTag  = regexp.MustCompile(`(?is)<\s*(script|iframe|object|embed|foreignObject)\b[^>]*>.*?<\s*/\s*(script|iframe|object|embed|foreignObject)\s*>|<\s*(script|iframe|object|embed|link|meta|base|foreignObject)\b[^>]*/?>`)
+	reSVGEventAttr  = regexp.MustCompile(`(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)`)
+	reSVGUnsafeHref = regexp.MustCompile(`(?i)\s+(xlink:)?(href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data:text/html):[^"]*"|'\s*(?:javascript|vbscript|data:text/html):[^']*')`)
+)
+
+func sanitizeRawSVG(raw string) string {
+	s := reSVGUnsafeTag.ReplaceAllString(raw, "")
+	s = reSVGEventAttr.ReplaceAllString(s, "")
+	s = reSVGUnsafeHref.ReplaceAllString(s, "")
+	return s
+}
 
 func safeInlineJSON(v any) string {
 	raw, _ := json.Marshal(v)
@@ -72,32 +86,32 @@ func buildDrawioViewerHTML(title, xmlContent, saveURL string, redacted bool) str
   <div class="tb">
     <span class="badge">Draw.io</span>
     <div class="seg">
-      <button id="btnModeEmbed" class="active">完整引擎 (可编辑)</button>
-      <button id="btnModeOffline">离线矢量 (可选字)</button>
+      <button id="btnModeOffline" class="active">离线矢量 (可选字)</button>
+      <button id="btnModeEmbed">在线编辑 (需外连)</button>
     </div>
     <span id="dirtyBadge" class="dirty">● 未保存</span>
-    <button id="btnSave" class="btn primary" disabled>保存</button>
-    <div id="offlineControls" class="zoom-controls" style="display:none;">
+    <button id="btnSave" class="btn primary" disabled style="display:none;">保存</button>
+    <div id="offlineControls" class="zoom-controls">
       <button id="btnZoomOut" class="btn" title="缩小">−</button>
       <span id="zoomVal" class="zoom-val">100%%</span>
       <button id="btnZoomIn" class="btn" title="放大">+</button>
       <button id="btnFit" class="btn">适应窗口</button>
       <button id="btnExportSvg" class="btn">导出 SVG</button>
     </div>
-    <span id="statusText" class="status">正在连接 Draw.io 引擎…</span>
+    <span id="statusText" class="status">离线矢量渲染 · 默认不联网</span>
   </div>
 
   <div class="stage">
-    <div id="embedWrap" class="active">
+    <div id="embedWrap">
       <div id="embedLoading" class="loading-mask">
         <div class="spinner"></div>
         <div style="font-size:13px;color:#44403C;font-weight:500;">正在加载 Draw.io 矢量画布…</div>
-        <button id="btnFastOffline" class="btn">立即切到离线矢量视图</button>
+        <button id="btnFastOffline" class="btn">立即切回离线矢量视图</button>
       </div>
       <iframe id="drawioFrame" allow="clipboard-read; clipboard-write"></iframe>
     </div>
 
-    <div id="offlineWrap">
+    <div id="offlineWrap" class="active">
       <div id="viewport" class="canvas-viewport">
         <div id="canvasLayer" class="canvas-layer"></div>
       </div>
@@ -113,7 +127,7 @@ func buildDrawioViewerHTML(title, xmlContent, saveURL string, redacted bool) str
   var currentXML = %s || '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel>';
   var saveURL = %s;
   var startRedacted = %t;
-  var mode = startRedacted ? 'offline' : 'embed';
+  var mode = 'offline';
   var embedInited = false;
   var dirty = false;
   var saving = false;
@@ -207,7 +221,13 @@ func buildDrawioViewerHTML(title, xmlContent, saveURL string, redacted bool) str
     }, 5500);
   }
 
-  btnModeEmbed.addEventListener('click', function() { switchMode('embed'); });
+  if (startRedacted) {
+    btnModeEmbed.style.display = 'none';
+  }
+  btnModeEmbed.addEventListener('click', function() {
+    if (startRedacted) return;
+    switchMode('embed');
+  });
   btnModeOffline.addEventListener('click', function() { switchMode('offline'); });
   document.getElementById('btnFastOffline').addEventListener('click', function() {
     switchMode('offline');
@@ -346,11 +366,39 @@ func buildDrawioViewerHTML(title, xmlContent, saveURL string, redacted bool) str
     return out;
   }
 
+  function isSafeURI(val) {
+    var v = String(val || '').replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+    if (!v) return true;
+    if (v.indexOf('javascript:') === 0 || v.indexOf('vbscript:') === 0 || v.indexOf('data:text/html') === 0 || v.indexOf('data:image/svg+xml') === 0) {
+      return false;
+    }
+    return true;
+  }
+
   function sanitizeLabelHTML(raw) {
     if (!raw) return '';
+    var tpl = document.createElement('template');
+    tpl.innerHTML = String(raw);
+    var root = tpl.content;
+    root.querySelectorAll('script,style,iframe,object,embed,svg,math,link,meta,base,form').forEach(function(el) { el.remove(); });
+    var all = root.querySelectorAll('*');
+    for (var i = 0; i < all.length; i++) {
+      var el = all[i];
+      var attrs = Array.from(el.attributes);
+      for (var j = 0; j < attrs.length; j++) {
+        var name = attrs[j].name.toLowerCase();
+        var val = attrs[j].value;
+        if (name.indexOf('on') === 0 || name === 'srcdoc') {
+          el.removeAttribute(attrs[j].name);
+          continue;
+        }
+        if ((name === 'href' || name === 'xlink:href' || name === 'src' || name === 'action' || name === 'formaction') && !isSafeURI(val)) {
+          el.removeAttribute(attrs[j].name);
+        }
+      }
+    }
     var div = document.createElement('div');
-    div.innerHTML = raw;
-    div.querySelectorAll('script,style,iframe,object,embed').forEach(function(el) { el.remove(); });
+    div.appendChild(root);
     return div.innerHTML;
   }
 
@@ -392,7 +440,11 @@ func buildDrawioViewerHTML(title, xmlContent, saveURL string, redacted bool) str
       activePageIdx = Math.min(activePageIdx, Math.max(0, parsedPages.length - 1));
       drawOfflinePage(activePageIdx);
     } catch (err) {
-      canvasLayer.innerHTML = '<div style="padding:36px;color:#736C65;">离线解析失败：' + (err && err.message ? err.message : err) + '</div>';
+      canvasLayer.textContent = '';
+      var errDiv = document.createElement('div');
+      errDiv.style.cssText = 'padding:36px;color:#736C65;';
+      errDiv.textContent = '离线解析失败：' + (err && err.message ? err.message : String(err));
+      canvasLayer.appendChild(errDiv);
     }
   }
 
@@ -647,12 +699,12 @@ func buildDrawioViewerHTML(title, xmlContent, saveURL string, redacted bool) str
     requestAnimationFrame(fitCanvas);
   }
 
-  // In redacted view, default straight to instant offline vector rendering (zero leak to external servers);
-  // in original view, start official Draw.io embed immediately (with auto-fallback to offline vector if blocked).
+  // Always default to 100%% offline local vector rendering (zero unsolicited external requests).
+  // Users can explicitly click "在线编辑 (需外连)" when viewing non-redacted diagrams.
   if (startRedacted) {
     switchMode('offline', '脱敏矢量视图 · 敏感词已本地替换为令牌，未外传第三方');
   } else {
-    startEmbed();
+    switchMode('offline', '离线矢量视图 · 默认不联网（可按需点击开启在线编辑）');
   }
 })();
 </script>
@@ -862,6 +914,9 @@ func buildMermaidViewerHTML(title, code, mermaidJSURL, saveURL string) string {
 // with pan/zoom/text-selection + optional online excalidraw.com embed mode.
 func buildExcalidrawViewerHTML(title, rawContent string, isSVG bool) string {
 	safeTitle := html.EscapeString(title)
+	if isSVG {
+		rawContent = sanitizeRawSVG(rawContent)
+	}
 	rawJSON := safeInlineJSON(rawContent)
 
 	return fmt.Sprintf(`<!DOCTYPE html>
@@ -963,9 +1018,29 @@ func buildExcalidrawViewerHTML(title, rawContent string, isSVG bool) string {
   };
 
   if (isSVG) {
-    layer.innerHTML = raw;
-    var s = layer.querySelector('svg');
-    if (s) { bw = parseFloat(s.getAttribute('width')) || 800; bh = parseFloat(s.getAttribute('height')) || 500; }
+    try {
+      var docSVG = new DOMParser().parseFromString(String(raw || ''), 'image/svg+xml');
+      var parsedSVG = docSVG.querySelector('svg');
+      if (parsedSVG) {
+        parsedSVG.querySelectorAll('script,iframe,object,embed,link,meta,base,foreignObject').forEach(function(el) { el.remove(); });
+        var nodes = parsedSVG.querySelectorAll('*');
+        for (var si = 0; si < nodes.length; si++) {
+          var attrs = Array.from(nodes[si].attributes);
+          for (var sj = 0; sj < attrs.length; sj++) {
+            var an = attrs[sj].name.toLowerCase();
+            var av = String(attrs[sj].value || '').replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+            if (an.indexOf('on') === 0 || ((an === 'href' || an === 'xlink:href' || an === 'src') && (av.indexOf('javascript:') === 0 || av.indexOf('vbscript:') === 0 || av.indexOf('data:text/html') === 0))) {
+              nodes[si].removeAttribute(attrs[sj].name);
+            }
+          }
+        }
+        var imported = document.importNode(parsedSVG, true);
+        layer.textContent = '';
+        layer.appendChild(imported);
+        bw = parseFloat(imported.getAttribute('width')) || 800;
+        bh = parseFloat(imported.getAttribute('height')) || 500;
+      }
+    } catch (_) {}
     requestAnimationFrame(fit);
     return;
   }
@@ -1023,7 +1098,11 @@ func buildExcalidrawViewerHTML(title, rawContent string, isSVG bool) string {
     layer.appendChild(svg);
     requestAnimationFrame(fit);
   } catch (e) {
-    layer.innerHTML = '<div style="padding:36px;color:#736C65;">无法解析 Excalidraw JSON：' + (e.message || e) + '</div>';
+    layer.textContent = '';
+    var errEl = document.createElement('div');
+    errEl.style.cssText = 'padding:36px;color:#736C65;';
+    errEl.textContent = '无法解析 Excalidraw JSON：' + (e && e.message ? e.message : String(e));
+    layer.appendChild(errEl);
   }
 })();
 </script>
@@ -1090,7 +1169,7 @@ func buildXMindViewerHTML(title string, sheets []wd.XMindRenderSheet, tokenMap m
   var sheets = %s || [];
   var tokenMap = %s || {};
   var isRedacted = %t;
-  var tokRe = /(⟪[A-Z]+_\d{3,}(?:_\d{2,})?⟫)/g;
+  var tokRe = /(⟪[^⟪⟫\r\n]{1,64}⟫)/g;
   function fillNodeText(el, txt) {
     var s = String(txt || '');
     if (!isRedacted || s.indexOf('⟪') < 0) { el.textContent = s; return; }
@@ -1618,13 +1697,20 @@ func buildMarkdownRichHTML(title, mdText, mermaidJSURL string, tokenMap map[stri
   var md = %s || '';
   var tokenMap = %s || {};
   var isRedacted = %t;
-  function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+  function esc(s) {
+    return String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
   function inline(s) {
     s = esc(s);
     s = s.replace(/` + "`([^`]+)`" + `/g, '<code>$1</code>');
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" style="color:#B4691E;">$1</a>');
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s"'<>)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" style="color:#B4691E;">$1</a>');
     return s;
   }
 
@@ -1683,7 +1769,7 @@ func buildMarkdownRichHTML(title, mdText, mermaidJSURL string, tokenMap map[stri
   document.getElementById('root').innerHTML = out.join('\n');
 
   if (isRedacted) {
-    var tokRe = /(⟪[A-Z]+_\d{3,}(?:_\d{2,})?⟫)/g;
+    var tokRe = /(⟪[^⟪⟫\r\n]{1,64}⟫)/g;
     var walker = document.createTreeWalker(document.getElementById('root'), NodeFilter.SHOW_TEXT, null);
     var textNodes = [];
     var cur;
@@ -1741,7 +1827,7 @@ func injectRedactedHTMLTokenHighlighter(rawHTML string, tokenMap map[string]stri
 .fc-tok{display:inline-flex;align-items:center;padding:0 5px;margin:0 1px;border-radius:4px;background:#FFFBEB;border:1px solid #F59E0B;color:#92400E;font-family:"JetBrainsMono NF",Consolas,monospace;font-size:.9em;font-weight:600;cursor:pointer;}
 .fc-tok:hover{background:#FEF3C7;}
 .fc-tok.revealed{background:#EEF2FF;border-color:#6366F1;color:#312E81;font-family:inherit;}
-</style><script>(function(){var m=%s||{};var re=/(⟪[A-Z]+_\d{3,}(?:_\d{2,})?⟫)/g;function run(){if(!document.body)return;var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,null),nodes=[],n;while((n=w.nextNode())){var p=n.parentNode;if(!p||p.tagName==='SCRIPT'||p.tagName==='STYLE'||p.tagName==='TEXTAREA')continue;if(n.nodeValue&&n.nodeValue.indexOf('⟪')>=0)nodes.push(n);}nodes.forEach(function(tn){var f=document.createDocumentFragment();tn.nodeValue.split(re).forEach(function(seg){if(!seg)return;if(seg.charAt(0)==='⟪'&&seg.charAt(seg.length-1)==='⟫'){var sp=document.createElement('span');sp.className='fc-tok';sp.textContent=seg;var orig=m[seg]||'';if(orig){sp.title='真实明文：'+orig+'（点击切换）';sp.onclick=function(e){e.stopPropagation();var r=sp.classList.toggle('revealed');sp.textContent=r?orig:seg;};}f.appendChild(sp);}else{f.appendChild(document.createTextNode(seg));}});if(tn.parentNode)tn.parentNode.replaceChild(f,tn);});}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run);else run();})();</script>`, safeInlineJSON(tokenMap))
+</style><script>(function(){var m=%s||{};var re=/(⟪[^⟪⟫\r\n]{1,64}⟫)/g;function run(){if(!document.body)return;var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,null),nodes=[],n;while((n=w.nextNode())){var p=n.parentNode;if(!p||p.tagName==='SCRIPT'||p.tagName==='STYLE'||p.tagName==='TEXTAREA')continue;if(n.nodeValue&&n.nodeValue.indexOf('⟪')>=0)nodes.push(n);}nodes.forEach(function(tn){var f=document.createDocumentFragment();tn.nodeValue.split(re).forEach(function(seg){if(!seg)return;if(seg.charAt(0)==='⟪'&&seg.charAt(seg.length-1)==='⟫'){var sp=document.createElement('span');sp.className='fc-tok';sp.textContent=seg;var orig=m[seg]||'';if(orig){sp.title='真实明文：'+orig+'（点击切换）';sp.onclick=function(e){e.stopPropagation();var r=sp.classList.toggle('revealed');sp.textContent=r?orig:seg;};}f.appendChild(sp);}else{f.appendChild(document.createTextNode(seg));}});if(tn.parentNode)tn.parentNode.replaceChild(f,tn);});}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run);else run();})();</script>`, safeInlineJSON(tokenMap))
 	lower := strings.ToLower(rawHTML)
 	if idx := strings.LastIndex(lower, "</body>"); idx >= 0 {
 		return rawHTML[:idx] + snippet + rawHTML[idx:]
@@ -1801,7 +1887,14 @@ func buildJSONTreeHTML(title, rawJSON string) string {
   var stat = document.getElementById('stat');
   var parsed = null;
   try { parsed = JSON.parse(raw); } catch (e) {
-    wrap.innerHTML = '<pre style="color:#BE123C;">JSON 解析失败：' + e.message + '</pre><pre>' + raw.replace(/</g,'&lt;') + '</pre>';
+    wrap.textContent = '';
+    var pErr = document.createElement('pre');
+    pErr.style.color = '#BE123C';
+    pErr.textContent = 'JSON 解析失败：' + (e && e.message ? e.message : String(e));
+    var pRaw = document.createElement('pre');
+    pRaw.textContent = String(raw || '');
+    wrap.appendChild(pErr);
+    wrap.appendChild(pRaw);
     return;
   }
 
@@ -2050,7 +2143,7 @@ func buildOfficeRichHTML(title string, doc wd.RichOfficeDoc, tokenMap map[string
   var tokenMap = %s || {};
   var tocItems = %s || [];
   var isRedacted = %t;
-  var tokRe = /(⟪[A-Z]+_\d{3,}(?:_\d{2,})?⟫)/g;
+  var tokRe = /(⟪[^⟪⟫\r\n]{1,64}⟫)/g;
   var paper = document.getElementById('paper');
   var tocEl = document.getElementById('toc');
   var bToc = document.getElementById('bToc');
@@ -2086,7 +2179,9 @@ func buildOfficeRichHTML(title string, doc wd.RichOfficeDoc, tokenMap map[string
 
   function tokenBase(tok) {
     var m = /^⟪([A-Z]+_\d{3,})(?:_\d{2,})?⟫$/.exec(tok);
-    return m ? m[1] : '';
+    if (m) return m[1];
+    var sm = /^⟪([^⟪⟫_\r\n]+)_\d{2,}⟫$/.exec(tok);
+    return sm ? sm[1] : '';
   }
 
   if (isRedacted) {
@@ -2109,7 +2204,7 @@ func buildOfficeRichHTML(title string, doc wd.RichOfficeDoc, tokenMap map[string
           if (orig) {
             sp.dataset.orig = orig;
             var base = tokenBase(seg);
-            var isAlias = /^⟪[A-Z]+_\d{3,}_\d{2,}⟫$/.test(seg);
+            var isAlias = /^⟪[A-Z]+_\d{3,}_\d{2,}⟫$/.test(seg) || /^⟪[^⟪⟫_\r\n]+_\d{2,}⟫$/.test(seg);
             sp.title = (isAlias && base ? ('同组实体 [' + base + '] · ') : '') + '真实明文：' + orig + '（点击切换）';
             sp.onclick = function(ev) {
               ev.stopPropagation();

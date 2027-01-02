@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"fancun/internal/capturehistory"
 	"fancun/internal/clipboardhistory"
@@ -443,4 +444,53 @@ type fakeAIClient struct {
 func (f *fakeAIClient) RecognizeImageOCR(_ context.Context, job AIOCRJob) (AIResult, error) {
 	f.jobs = append(f.jobs, job)
 	return f.result, f.err
+}
+
+func TestRunConfiguredOCRFallbackGetsFreshLocalTimeoutBudget(t *testing.T) {
+	imagePath := testImage(t)
+	service := NewService(nil, nil)
+
+	var fallbackDeadline time.Time
+	var fallbackHasDeadline bool
+	service.runner = func(ctx context.Context, _ string) (bridgeOutput, Status) {
+		if ctx.Err() != nil {
+			return bridgeOutput{OK: false, Error: ctx.Err().Error()}, Status{Available: true, Provider: "local-rapidocr"}
+		}
+		fallbackDeadline, fallbackHasDeadline = ctx.Deadline()
+		return bridgeOutput{OK: true, Provider: "local-rapidocr", Text: "fallback ok"}, Status{Available: true, Provider: "local-rapidocr"}
+	}
+
+	RegisterAIClient(service, &fakeAIClient{err: context.DeadlineExceeded})
+	policy := AIOCRPolicy{
+		Enabled:  true,
+		Provider: "openai-compatible",
+		BaseURL:  "http://127.0.0.1:18000/v1",
+		Model:    "test-vision",
+	}
+	service.ApplyAIOCRPolicy(policy)
+
+	// Simulate an already nearly-expired parent context that would fail local OCR unless refreshed.
+	parentCtx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	time.Sleep(10 * time.Millisecond)
+
+	out, _ := service.runConfiguredOCR(parentCtx, imagePath, policy, regionNone)
+	if !out.OK || out.Text != "fallback ok" {
+		t.Fatalf("expected fresh-budget local fallback to succeed, got %#v", out)
+	}
+	if !fallbackHasDeadline || time.Until(fallbackDeadline) < 20*time.Second {
+		t.Fatalf("expected ~30s local fallback deadline, got remaining=%v", time.Until(fallbackDeadline))
+	}
+}
+
+func TestComputeRuneAdvancesWeightsCJKWiderThanASCII(t *testing.T) {
+	adv := ComputeRuneAdvances([]rune("中文ab"))
+	if len(adv) != 5 {
+		t.Fatalf("expected len(adv)=5, got %d", len(adv))
+	}
+	cjkWidth := adv[1] - adv[0]
+	asciiWidth := adv[3] - adv[2]
+	if cjkWidth <= asciiWidth*1.4 {
+		t.Fatalf("expected CJK rune width (%f) > 1.4x ASCII width (%f)", cjkWidth, asciiWidth)
+	}
 }

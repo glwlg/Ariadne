@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,9 +17,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
-
-	"fancun/internal/elevation"
 )
 
 const mcpProtocolVersion = "2025-03-26"
@@ -85,16 +85,19 @@ func (s *Service) StartMCP() error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp", s.handleMCPHTTP)
+	mux.HandleFunc("/mcp/upload", s.handleMCPUpload)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		setMCPCORSHeaders(w)
+		s.mu.RLock()
+		lan := s.mcpConfig.AllowLAN
+		s.mu.RUnlock()
+		if !validateAndSetMCPCORS(w, r, lan) {
+			return
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		s.mu.RLock()
-		lan := s.mcpConfig.AllowLAN
-		s.mu.RUnlock()
 		_, _ = fmt.Fprintf(w, `{"ok":true,"service":"fancun-workdocs-mcp","lan":%t}`, lan)
 	})
 
@@ -136,11 +139,52 @@ func (s *Service) StopMCP() {
 	s.notifyChange()
 }
 
-func setMCPCORSHeaders(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+func isAllowedMCPOrigin(origin string, allowLAN bool) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") || isLoopbackIPString(host) {
+		return true
+	}
+	if !allowLAN {
+		return false
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		for _, localIP := range DiscoverLANIPv4s() {
+			if localIP == ip4.String() {
+				return true
+			}
+		}
+		return ip4.IsPrivate()
+	}
+	return ip.IsPrivate()
+}
+
+// validateAndSetMCPCORS enforces strict Origin checks (anti-DNS-rebinding & no wildcard "*")
+// while allowing non-browser MCP clients (empty Origin) and loopback/authorized LAN origins.
+func validateAndSetMCPCORS(w http.ResponseWriter, r *http.Request, allowLAN bool) bool {
+	w.Header().Add("Vary", "Origin")
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		if !isAllowedMCPOrigin(origin, allowLAN) {
+			http.Error(w, "forbidden: unauthorized origin", http.StatusForbidden)
+			return false
+		}
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+	}
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-MCP-Client, Mcp-Session-Id")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-MCP-Client, X-File-Name, Mcp-Session-Id")
 	w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
+	return true
 }
 
 func remoteHostIP(remoteAddr string) string {
@@ -161,20 +205,11 @@ func matchesBearerToken(authHeader, expectedToken string) bool {
 	if len(authHeader) < 7 || !strings.EqualFold(authHeader[:7], "Bearer ") {
 		return false
 	}
-	return strings.TrimSpace(authHeader[7:]) == expectedToken
+	got := strings.TrimSpace(authHeader[7:])
+	return len(got) == len(expectedToken) && subtle.ConstantTimeCompare([]byte(got), []byte(expectedToken)) == 1
 }
 
 func (s *Service) handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
-	setMCPCORSHeaders(w)
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	if r.Method == http.MethodDelete {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-
 	remoteIP := remoteHostIP(r.RemoteAddr)
 	fromRemote := remoteIP != "" && !isLoopbackIPString(remoteIP)
 
@@ -183,8 +218,25 @@ func (s *Service) handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
 	allowLAN := s.mcpConfig.AllowLAN
 	s.mu.RUnlock()
 
+	if !validateAndSetMCPCORS(w, r, allowLAN) {
+		return
+	}
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
 	if fromRemote && !allowLAN {
 		http.Error(w, "forbidden: lan access disabled", http.StatusForbidden)
+		return
+	}
+
+	if r.Method == http.MethodDelete {
+		if token != "" && !matchesBearerToken(r.Header.Get("Authorization"), token) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 
@@ -238,6 +290,10 @@ func (s *Service) handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
 			Error:   &mcpError{Code: -32700, Message: "parse error: " + err.Error()},
 		})
 		return
+	}
+
+	if req.Method == "initialize" && strings.TrimSpace(r.Header.Get("Mcp-Session-Id")) == "" {
+		w.Header().Set("Mcp-Session-Id", "mcp_"+randomHex(12))
 	}
 
 	resp, respond := s.HandleMCPRequest(req, clientName)
@@ -322,7 +378,8 @@ func RunStdioMCP(ctx context.Context, stdin io.Reader, stdout io.Writer, svc *Se
 		return RunStdioMCPBridge(ctx, stdin, stdout, remoteURL, strings.TrimSpace(os.Getenv("FANCUN_MCP_TOKEN")))
 	}
 	if svc == nil {
-		svc = NewService(nil)
+		svc = NewServiceHeadless("", nil)
+		defer svc.Close()
 	}
 	scanner := bufio.NewScanner(stdin)
 	scanner.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
@@ -518,15 +575,18 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "docs_overwrite_file",
-			"description": "Full-file overwrite: transmit the complete written file content (using redacted tokens from docs_read) to overwrite an existing document by doc_id or create/overwrite at workspace_id + rel_path. Fancun automatically rehydrates reversible tokens back to real plaintext locally, backs up the previous file to a rollback snapshot, and atomically overwrites the target file.",
+			"description": "Full-file overwrite: overwrite an existing document by doc_id or create/overwrite at workspace_id + rel_path. Fancun automatically rehydrates reversible ⟪TOKEN⟫ placeholders locally, creates a rollback snapshot, and writes atomically. For large binary documents (.docx/.xlsx/.pptx/.pdf), DO NOT inline large base64 strings; pass `source_file_path` (controlled local or WSL `/mnt/<drive>/...` file path) or upload raw bytes via authenticated `POST /mcp/upload` and pass `upload_id` (optionally with `expected_sha256` for byte-level integrity verification).",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"doc_id":         map[string]any{"type": "string", "description": "Target existing document ID to overwrite"},
-					"workspace_id":   map[string]any{"type": "string", "description": "Workspace ID when creating/overwriting by rel_path"},
-					"rel_path":       map[string]any{"type": "string", "description": "Relative path within workspace when doc_id is omitted"},
-					"content":        map[string]any{"type": "string", "description": "Complete UTF-8 file content to write (reversible ⟪TOKEN⟫ placeholders will be rehydrated locally)"},
-					"content_base64": map[string]any{"type": "string", "description": "Optional base64-encoded complete binary file payload (e.g. generated .docx/.xlsx)"},
+					"doc_id":           map[string]any{"type": "string", "description": "Target existing document ID to overwrite"},
+					"workspace_id":     map[string]any{"type": "string", "description": "Workspace ID when creating/overwriting by rel_path"},
+					"rel_path":         map[string]any{"type": "string", "description": "Relative path within workspace when doc_id is omitted"},
+					"source_file_path": map[string]any{"type": "string", "description": "RECOMMENDED for local/WSL2 large binary files (.docx/.xlsx/.pptx/.pdf): absolute local path (or WSL `/mnt/<drive>/...` path on Windows) to the complete generated file. Subject to strict extension-match & vault/denied-dir security guardrails."},
+					"upload_id":        map[string]any{"type": "string", "description": "RECOMMENDED for remote/LAN/container/WSL-internal binary files: opaque upload ID returned by authenticated `POST /mcp/upload` raw binary upload."},
+					"expected_sha256":  map[string]any{"type": "string", "description": "Optional 64-hex SHA-256 checksum of the raw input payload (before local token rehydration). Overwrite fails closed if checksum differs."},
+					"content":          map[string]any{"type": "string", "description": "Complete UTF-8 text file content to write (reversible ⟪TOKEN⟫ placeholders will be rehydrated locally)"},
+					"content_base64":   map[string]any{"type": "string", "description": "Small binary file fallback only (avoid for files >24KB; prefer source_file_path or upload_id to prevent LLM base64 corruption)"},
 				},
 			},
 		},
@@ -568,6 +628,20 @@ func mcpToolDefinitions() []map[string]any {
 	}
 }
 
+func (s *Service) redactTagsForMCP(tags []string) ([]string, int) {
+	if len(tags) == 0 {
+		return nil, 0
+	}
+	out := make([]string, len(tags))
+	hits := 0
+	for i, t := range tags {
+		r := s.RedactText(t)
+		out[i] = r.RedactedText
+		hits += r.HitCount
+	}
+	return out, hits
+}
+
 func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName string) (any, bool) {
 	switch name {
 	case "docs_list_workspaces":
@@ -589,7 +663,10 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 			TargetDisplay: fmt.Sprintf("%d 个工作区", len(items)),
 			Status:        "ok",
 		})
-		return map[string]any{"workspaces": items}, false
+		return map[string]any{
+			"workspaces":      items,
+			"upload_endpoint": s.mcpUploadEndpoint(),
+		}, false
 
 	case "docs_list_tree":
 		var args struct {
@@ -602,9 +679,10 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 		if args.Limit <= 0 || args.Limit > 300 {
 			args.Limit = 100
 		}
+		restoredDirRel := normalizeRelPath(s.RehydrateText(args.DirRel).RestoredText)
 		hits := s.ListDocuments(ListFilter{
 			WorkspaceID: args.WorkspaceID,
-			DirRel:      normalizeRelPath(args.DirRel),
+			DirRel:      restoredDirRel,
 			Kind:        DocKind(strings.ToLower(strings.TrimSpace(args.Kind))),
 		})
 		items := make([]map[string]any, 0, min(len(hits), args.Limit))
@@ -616,7 +694,9 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 			redPath := s.redactor.RedactRelPath(h.Doc.RelPath)
 			redName := s.redactor.RedactRelPath(h.Doc.Name)
 			redExc := s.RedactText(h.Doc.Excerpt)
-			redactedHits += redExc.HitCount
+			redTags, tagHits := s.redactTagsForMCP(h.Doc.Tags)
+			redVer := s.RedactText(h.Doc.VersionLabel)
+			redactedHits += redExc.HitCount + tagHits + redVer.HitCount
 			items = append(items, map[string]any{
 				"doc_id":        h.Doc.ID,
 				"workspace_id":  h.Doc.WorkspaceID,
@@ -626,8 +706,8 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 				"size":          h.Doc.Size,
 				"mod_time":      h.Doc.ModTime,
 				"cloud_only":    h.Doc.CloudOnly,
-				"tags":          h.Doc.Tags,
-				"version_label": h.Doc.VersionLabel,
+				"tags":          redTags,
+				"version_label": redVer.RedactedText,
 				"excerpt":       redExc.RedactedText,
 				"access":        s.ResolveDirAccess(h.Doc.WorkspaceID, h.Doc.RelPath),
 			})
@@ -670,7 +750,9 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 				continue
 			}
 			redSnip := s.RedactText(h.Snippet)
-			totalRedacted += redSnip.HitCount
+			redTags, tagHits := s.redactTagsForMCP(h.Doc.Tags)
+			redLoc := s.RedactText(h.LocationTag)
+			totalRedacted += redSnip.HitCount + tagHits + redLoc.HitCount
 			results = append(results, map[string]any{
 				"doc_id":       h.Doc.ID,
 				"workspace_id": h.Doc.WorkspaceID,
@@ -678,9 +760,9 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 				"virtual_path": s.redactor.RedactRelPath(h.Doc.RelPath),
 				"kind":         h.Doc.Kind,
 				"match_kind":   h.MatchKind,
-				"location":     h.LocationTag,
+				"location":     redLoc.RedactedText,
 				"snippet":      redSnip.RedactedText,
-				"tags":         h.Doc.Tags,
+				"tags":         redTags,
 			})
 			if len(results) >= args.Limit {
 				break
@@ -733,6 +815,11 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 			} else {
 				content = "（图片未建立 OCR 索引；出于脱敏保护不返回原始图片二进制，请在 Fancun 中先执行 OCR）"
 			}
+		} else if doc.Kind == KindPDF && strings.TrimSpace(content) == "" && !doc.OCRIndexed && s.ocr != nil {
+			if ocrDoc, err := s.RunDocumentOCR(doc.ID); err == nil {
+				doc = ocrDoc
+				content = doc.ExtractedText
+			}
 		}
 		red := s.RedactText(content)
 		runes := []rune(red.RedactedText)
@@ -768,6 +855,7 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 			Detail:        fmt.Sprintf("自动脱敏 %d 处敏感实体", red.HitCount),
 		})
 		chunkText := string(runes[start:end])
+		redTags, _ := s.redactTagsForMCP(doc.Tags)
 		resp := map[string]any{
 			"doc_id":         doc.ID,
 			"name":           s.redactor.RedactRelPath(doc.Name),
@@ -779,7 +867,7 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 			"has_more":       end < len(runes),
 			"redacted_count": red.HitCount,
 			"content":        chunkText,
-			"tags":           doc.Tags,
+			"tags":           redTags,
 			"note":           s.RedactText(doc.Note).RedactedText,
 		}
 		if groups := ExtractSameEntityGroups(chunkText); len(groups) > 0 {
@@ -790,37 +878,118 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 
 	case "docs_overwrite_file":
 		var args struct {
-			DocID         string `json:"doc_id"`
-			WorkspaceID   string `json:"workspace_id"`
-			RelPath       string `json:"rel_path"`
-			Content       string `json:"content"`
-			ContentBase64 string `json:"content_base64"`
+			DocID          string  `json:"doc_id"`
+			WorkspaceID    string  `json:"workspace_id"`
+			RelPath        string  `json:"rel_path"`
+			Content        *string `json:"content"`
+			ContentBase64  string  `json:"content_base64"`
+			SourceFilePath string  `json:"source_file_path"`
+			UploadID       string  `json:"upload_id"`
+			ExpectedSHA256 string  `json:"expected_sha256"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return map[string]any{"error": "参数解析失败: " + err.Error()}, true
 		}
+
+		docID := strings.TrimSpace(args.DocID)
+		workspaceID := strings.TrimSpace(args.WorkspaceID)
+		relPath := strings.TrimSpace(args.RelPath)
+		if relPath != "" {
+			relPath = s.RehydrateText(relPath).RestoredText
+		}
+		sourcePath := strings.TrimSpace(args.SourceFilePath)
+		uploadID := strings.TrimSpace(args.UploadID)
+		contentB64 := strings.TrimSpace(args.ContentBase64)
+		hasContent := args.Content != nil
+
+		inputModes := 0
+		if sourcePath != "" {
+			inputModes++
+		}
+		if uploadID != "" {
+			inputModes++
+		}
+		if contentB64 != "" {
+			inputModes++
+		}
+		if hasContent {
+			inputModes++
+		}
+		if inputModes == 0 {
+			return map[string]any{"error": "缺少写入载荷：请提供 source_file_path、upload_id、content 或 content_base64 之一"}, true
+		}
+		if inputModes > 1 {
+			return map[string]any{"error": "source_file_path、upload_id、content_base64、content 每次仅能提供一种输入方式"}, true
+		}
+
+		targetPath, err := s.resolveOverwriteTargetPath(docID, workspaceID, relPath)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+
 		var payload []byte
 		isBinary := false
-		if strings.TrimSpace(args.ContentBase64) != "" {
-			decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(args.ContentBase64))
+		transferMode := "content"
+		consumedUploadID := ""
+
+		switch {
+		case sourcePath != "":
+			transferMode = "source_file_path"
+			data, _, err := s.readControlledSourceFile(sourcePath, targetPath)
+			if err != nil {
+				return map[string]any{"error": err.Error()}, true
+			}
+			payload = data
+			isBinary = payloadShouldBeBinary(targetPath, payload)
+		case uploadID != "":
+			transferMode = "upload_id"
+			data, meta, err := s.readStagedMCPUpload(uploadID)
+			if err != nil {
+				return map[string]any{"error": err.Error()}, true
+			}
+			if meta.FileName != "" && filepath.Ext(meta.FileName) != "" {
+				if err := validateMatchingSourceExtension(meta.FileName, targetPath); err != nil {
+					return map[string]any{"error": err.Error()}, true
+				}
+			}
+			payload = data
+			isBinary = payloadShouldBeBinary(targetPath, payload)
+			consumedUploadID = uploadID
+		case contentB64 != "":
+			transferMode = "content_base64"
+			decoded, err := base64.StdEncoding.DecodeString(stripBase64Whitespace(contentB64))
 			if err != nil {
 				return map[string]any{"error": "content_base64 解码失败: " + err.Error()}, true
 			}
 			payload = decoded
 			isBinary = true
-		} else {
-			payload = []byte(args.Content)
+		default:
+			transferMode = "content"
+			payload = []byte(*args.Content)
+			isBinary = false
 		}
+
+		payloadSHA256, err := verifyExpectedSHA256(payload, args.ExpectedSHA256)
+		if err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+		if err := validateOverwritePayloadIntegrity(targetPath, payload); err != nil {
+			return map[string]any{"error": err.Error()}, true
+		}
+
 		doc, snap, err := s.OverwriteDocumentFile(
-			strings.TrimSpace(args.DocID),
-			strings.TrimSpace(args.WorkspaceID),
-			strings.TrimSpace(args.RelPath),
+			docID,
+			workspaceID,
+			relPath,
 			payload,
 			isBinary,
 			clientName,
 		)
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true
+		}
+		if consumedUploadID != "" {
+			s.deleteStagedMCPUpload(consumedUploadID)
 		}
 		return map[string]any{
 			"ok":              true,
@@ -832,6 +1001,8 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 			"after_bytes":     snap.AfterBytes,
 			"added_lines":     snap.AddedLines,
 			"removed_lines":   snap.RemovedLines,
+			"transfer_mode":   transferMode,
+			"payload_sha256":  payloadSHA256,
 		}, false
 
 	case "docs_update_metadata":
@@ -858,12 +1029,19 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 				return map[string]any{"error": "该文档位于禁止 Agent 访问的隔离目录"}, true
 			}
 		}
+		var restoredTags []string
+		if args.Tags != nil {
+			restoredTags = make([]string, len(args.Tags))
+			for i, t := range args.Tags {
+				restoredTags[i] = s.RehydrateText(t).RestoredText
+			}
+		}
 		var restoredNote *string
 		if args.Note != nil {
 			v := s.RehydrateText(*args.Note).RestoredText
 			restoredNote = &v
 		}
-		doc, err := s.UpdateMetadata(docID, args.Tags, restoredNote)
+		doc, err := s.UpdateMetadata(docID, restoredTags, restoredNote)
 		if err != nil {
 			return map[string]any{"error": err.Error()}, true
 		}
@@ -876,7 +1054,8 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 			Status:        "ok",
 			Detail:        "已更新本地标签与摘要备注",
 		})
-		return map[string]any{"ok": true, "doc_id": doc.ID, "tags": doc.Tags}, false
+		redTags, _ := s.redactTagsForMCP(doc.Tags)
+		return map[string]any{"ok": true, "doc_id": doc.ID, "tags": redTags}, false
 
 	case "docs_get_outline":
 		var args struct {
@@ -914,6 +1093,8 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 			redHits += r.HitCount
 			redSheets = append(redSheets, r.RedactedText)
 		}
+		redTags, tagHits := s.redactTagsForMCP(doc.Tags)
+		redHits += tagHits
 		s.recordAudit(AuditEntry{
 			ClientName:    clientName,
 			Tool:          "docs_get_outline",
@@ -933,7 +1114,7 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 			"page_count":   doc.PageCount,
 			"sheet_names":  redSheets,
 			"outline":      redOutline,
-			"tags":         doc.Tags,
+			"tags":         redTags,
 		}, false
 
 	case "docs_list_snapshots":
@@ -974,9 +1155,26 @@ func (s *Service) callMCPTool(name string, rawArgs json.RawMessage, clientName s
 	}
 }
 
+var (
+	lanIPCacheMu sync.Mutex
+	lanIPCache   []string
+	lanIPCacheAt time.Time
+)
+
+const lanIPCacheTTL = 30 * time.Second
+
 // DiscoverLANIPv4s detects active non-loopback IPv4 addresses on this machine,
 // placing the default-route physical LAN address first and virtual adapters last.
+// Results are cached with a 30s TTL to avoid live UDP dials on frequent status reads.
 func DiscoverLANIPv4s() []string {
+	lanIPCacheMu.Lock()
+	if !lanIPCacheAt.IsZero() && time.Since(lanIPCacheAt) < lanIPCacheTTL {
+		out := append([]string(nil), lanIPCache...)
+		lanIPCacheMu.Unlock()
+		return out
+	}
+	lanIPCacheMu.Unlock()
+
 	type cand struct {
 		ip    string
 		score int
@@ -1038,6 +1236,11 @@ func DiscoverLANIPv4s() []string {
 	for _, c := range list {
 		out = append(out, c.ip)
 	}
+
+	lanIPCacheMu.Lock()
+	lanIPCache = append([]string(nil), out...)
+	lanIPCacheAt = time.Now()
+	lanIPCacheMu.Unlock()
 	return out
 }
 
@@ -1091,32 +1294,6 @@ func scoreLANIPv4(ip4 net.IP) int {
 	default:
 		return 20
 	}
-}
-
-// ConfigureMCPFirewall creates or updates a scoped Windows Defender Firewall inbound rule
-// allowing LAN/private-subnet devices to reach Fancun's MCP port.
-func (s *Service) ConfigureMCPFirewall() error {
-	cfg := s.MCPConfig()
-	port := cfg.Port
-	if port <= 0 || port > 65535 {
-		port = 18765
-	}
-	exePath, err := os.Executable()
-	if err != nil || strings.TrimSpace(exePath) == "" {
-		return errors.New("无法定位当前程序路径")
-	}
-	escaped := strings.ReplaceAll(filepath.Clean(exePath), "'", "''")
-	script := fmt.Sprintf(
-		"$ErrorActionPreference='Stop'; "+
-			"$rule=Get-NetFirewallRule -Name 'Fancun-WorkDocs-MCP' -ErrorAction SilentlyContinue; "+
-			"if ($rule) { $rule | Remove-NetFirewallRule }; "+
-			"New-NetFirewallRule -Name 'Fancun-WorkDocs-MCP' -DisplayName 'Fancun 工作文档 MCP 局域网服务' "+
-			"-Direction Inbound -Action Allow -Enabled True -Protocol TCP -LocalPort %d "+
-			"-Profile Private,Domain,Public -RemoteAddress LocalSubnet,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10 "+
-			"-Program '%s' | Out-Null",
-		port, escaped,
-	)
-	return elevation.RunasWait("powershell.exe", []string{"-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script})
 }
 
 // ClientConfigJSON generates ready-to-paste MCP client configuration JSON.

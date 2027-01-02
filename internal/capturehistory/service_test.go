@@ -457,3 +457,47 @@ func TestCaptureHistoryVirtualizedStatusCacheAvoidsRepeatedGlobs(t *testing.T) {
 		t.Fatalf("expected cached virtualized status, got %#v", status2)
 	}
 }
+
+func TestRegisterEntryObserverWithCleanupUnregisters(t *testing.T) {
+	root := t.TempDir()
+	service := NewServiceWithPaths(filepath.Join(root, "capture_history.json"), filepath.Join(root, "capture_images"))
+	var hits int
+	unreg := RegisterEntryObserverWithCleanup(service, func(_ Entry) {
+		hits++
+	})
+	service.AddPNG(mustPNG(t), 32, 32, "obs-1", "", nil)
+	if hits != 1 {
+		t.Fatalf("expected 1 observer callback, got %d", hits)
+	}
+	unreg()
+	service.AddPNG(mustPNG(t), 32, 32, "obs-2", "", nil)
+	if hits != 1 {
+		t.Fatalf("expected no callback after unregister, got %d", hits)
+	}
+}
+
+func TestAddVideoPersistsMediaKindAndDuration(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "capture_history.json")
+	imageDir := filepath.Join(root, "capture_images")
+	videoPath := filepath.Join(root, "clip.mp4")
+	if err := os.WriteFile(videoPath, []byte("fake-mp4-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	service := NewServiceWithPaths(path, imageDir)
+	status := service.AddVideo(videoPath, 1280, 720, 4500, "screen_record", []string{"record"}, nil)
+	if status.Count != 1 || len(status.Entries) != 1 {
+		t.Fatalf("expected 1 video entry, got %#v", status)
+	}
+	entry := status.Entries[0]
+	if !entry.IsVideo() || entry.MediaKind != MediaKindVideo || entry.DurationMS != 4500 {
+		t.Fatalf("unexpected video entry metadata: %#v", entry)
+	}
+
+	reloaded := NewServiceWithPaths(path, imageDir)
+	items := reloaded.List("", 10)
+	if len(items) != 1 || !items[0].IsVideo() || items[0].DurationMS != 4500 {
+		t.Fatalf("expected reloaded video metadata, got %#v", items)
+	}
+}

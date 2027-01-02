@@ -31,7 +31,7 @@ func main() {
 		debug.SetGCPercent(30)
 	}
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(96 << 20)
+		debug.SetMemoryLimit(256 << 20)
 	}
 
 	mygo.App.SetName("Fancun 看图")

@@ -38,7 +38,6 @@ func makeSolidWhiteDataURL(t *testing.T, w, h int) (string, string) {
 }
 
 func TestOCRLineLayoutSortingAndMultiLineSelection(t *testing.T) {
-	// Intentionally pass lines out of reading order, including two segments on row 1.
 	raw := []ocr.Line{
 		{Text: "第二行内容", Rect: ocr.Rect{X: 20, Y: 100, Width: 200, Height: 30}},
 		{Text: "World", Rect: ocr.Rect{X: 160, Y: 22, Width: 100, Height: 28}},
@@ -52,13 +51,11 @@ func TestOCRLineLayoutSortingAndMultiLineSelection(t *testing.T) {
 		t.Fatalf("unexpected reading order / SameRow flags: %+v", layouts)
 	}
 
-	// Select across same-row segments ("llo World") -> joined by space.
 	sameRowSel := ocrSelection{Active: true, AnchorLine: 0, AnchorChar: 2, FocusLine: 1, FocusChar: 5}
 	if got := sameRowSel.selectedText(layouts); got != "llo World" {
 		t.Fatalf("expected %q, got %q", "llo World", got)
 	}
 
-	// Backward drag across row boundary (row 2 -> row 0) -> joined by newline between rows.
 	backSel := ocrSelection{Active: true, AnchorLine: 2, AnchorChar: 3, FocusLine: 0, FocusChar: 0}
 	if got := backSel.selectedText(layouts); got != "Hello World\n第二行" {
 		t.Fatalf("expected %q, got %q", "Hello World\n第二行", got)
@@ -68,7 +65,6 @@ func TestOCRLineLayoutSortingAndMultiLineSelection(t *testing.T) {
 	if len(rects) != 3 {
 		t.Fatalf("expected 3 highlight rects, got %d", len(rects))
 	}
-	// Last line has 5 CJK runes of equal weight, so first 3 runes span 60% of line width.
 	wantW := layouts[2].Rect.W * 0.6
 	if diff := rects[2].W - wantW; diff < -0.01 || diff > 0.01 {
 		t.Fatalf("expected 60%% width %.4f for 3/5 CJK chars, got %.4f", wantW, rects[2].W)
@@ -76,6 +72,7 @@ func TestOCRLineLayoutSortingAndMultiLineSelection(t *testing.T) {
 }
 
 func TestPinnedInPlaceOCRSelectionInteractionAndRendering(t *testing.T) {
+	ui.TakeTurn(t)
 	dataURL, imgPath := makeSolidWhiteDataURL(t, 400, 200)
 	pin := pinnedimage.PinnedImage{
 		ID:        "pin-ocr-select",
@@ -117,7 +114,7 @@ func TestPinnedInPlaceOCRSelectionInteractionAndRendering(t *testing.T) {
 			return true
 		},
 	}, pin, metrics)
-	c.shadowEnabled = false // 1:1 client coordinates = image coordinates (400x200)
+	c.toggleShadow() // 1:1 client coordinates = image coordinates (400x200)
 
 	c.runOCR()
 	deadline := time.Now().Add(3 * time.Second)
@@ -156,7 +153,8 @@ func TestPinnedInPlaceOCRSelectionInteractionAndRendering(t *testing.T) {
 
 	// Render frame via headless MyGo tester and verify the blue highlight actually paints
 	// inside the selected half of line 1, while empty image background remains pure white.
-	tt := ui.NewTester(c.render, 400, 200)
+	tt := ui.NewTester(c.buildView, 400, 200)
+	defer tt.Close()
 	tt.Frame()
 	img := tt.Image()
 	bgPx := img.RGBAAt(15, 15)
@@ -168,10 +166,10 @@ func TestPinnedInPlaceOCRSelectionInteractionAndRendering(t *testing.T) {
 		t.Fatalf("expected visible blue selection highlight at (140,140), got %+v", selPx)
 	}
 
-	// Ctrl+C copies ONLY the selected substring, not the full OCR text or image!
+	// Cmd+C copies ONLY the selected substring, not the full OCR text or image!
 	c.handleCopyShortcut()
 	if len(copied) == 0 || copied[len(copied)-1] != "直接划" {
-		t.Fatalf("expected Ctrl+C to copy selected substring %q, got %q", "直接划", copied)
+		t.Fatalf("expected Cmd+C to copy selected substring %q, got %q", "直接划", copied)
 	}
 
 	// First Escape clears selection without closing the pin.
@@ -190,7 +188,7 @@ func TestPinnedInPlaceOCRSelectionInteractionAndRendering(t *testing.T) {
 		t.Fatalf("expected full line 0 selected, got %q", got)
 	}
 
-	// Ctrl+A selects all OCR text across all lines.
+	// Cmd+A selects all OCR text across all lines.
 	if !c.selectAllOCR() {
 		t.Fatal("expected selectAllOCR to succeed")
 	}
@@ -200,12 +198,16 @@ func TestPinnedInPlaceOCRSelectionInteractionAndRendering(t *testing.T) {
 
 	// Toggling overlay OFF clears selection and disables line hit-testing.
 	c.toggleOCROverlay()
+	tt.Frame()
 	if c.menuState().OCROverlayActive || c.hasOCRSelection() || c.isPointOnOCRLine(150, 70, 400, 200) {
 		t.Fatal("expected OCR overlay off to clear selection and disable line hit-testing")
 	}
+
+	assertZeroReactiveIssues(t, tt)
 }
 
 func TestPinnedOCRFallsBackToSelectableDrawerWithoutGeometry(t *testing.T) {
+	ui.TakeTurn(t)
 	dataURL, imgPath := makeSolidWhiteDataURL(t, 320, 180)
 	pin := pinnedimage.PinnedImage{
 		ID:        "pin-ocr-fallback",

@@ -705,3 +705,62 @@ func TestThumbnailCacheAsyncDecodeAndLRUEviction(t *testing.T) {
 		t.Fatalf("expected bounded LRU <= 3, got %d", gotLen)
 	}
 }
+
+func TestAnnotationRedoBlurEncodeJPEGAndDiskReload(t *testing.T) {
+	base := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			if x < 32 {
+				base.SetRGBA(x, y, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+			} else {
+				base.SetRGBA(x, y, color.RGBA{R: 0, G: 0, B: 255, A: 255})
+			}
+		}
+	}
+
+	var stack AnnotationStack
+	stack.Add(Annotation{Tool: ToolBlur, X0: 16, Y0: 16, X1: 48, Y1: 48, MosaicBlock: 16})
+	if !stack.Undo() || stack.Len() != 0 || !stack.CanRedo() {
+		t.Fatalf("expected undo + redo available: len=%d canRedo=%v", stack.Len(), stack.CanRedo())
+	}
+	if !stack.Redo() || stack.Len() != 1 || stack.CanRedo() {
+		t.Fatalf("expected redo to restore item: len=%d canRedo=%v", stack.Len(), stack.CanRedo())
+	}
+
+	out := RenderAnnotated(base, stack.Clone())
+	boundaryPx := out.RGBAAt(32, 32)
+	if boundaryPx.R < 40 || boundaryPx.B < 40 {
+		t.Fatalf("expected ToolBlur to blend red/blue across boundary, got %+v", boundaryPx)
+	}
+
+	jpgBytes, err := EncodeJPEG(out, 88)
+	if err != nil || len(jpgBytes) < 16 {
+		t.Fatalf("EncodeJPEG failed: err=%v len=%d", err, len(jpgBytes))
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(jpgBytes)); err != nil {
+		t.Fatalf("EncodeJPEG produced invalid JPEG: %v", err)
+	}
+
+	// Verify DecodeFile does not retain rawData in RAM and ReleasePixelsWith reloads from disk.
+	p := filepath.Join(t.TempDir(), "photo.png")
+	if err := os.WriteFile(p, makeTestPNG(t, 24, 16, color.RGBA{R: 40, G: 180, B: 90, A: 255}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dec, err := DecodeFile(p)
+	if err != nil {
+		t.Fatalf("DecodeFile: %v", err)
+	}
+	if len(dec.rawData) != 0 {
+		t.Fatalf("expected disk-backed DecodeFile to clear rawData, got len=%d", len(dec.rawData))
+	}
+	dec.ReleasePixels()
+	raw, err := dec.EnsureRawRGBA()
+	if err != nil || raw == nil || raw.RGBAAt(4, 4).G != 180 {
+		t.Fatalf("expected EnsureRawRGBA to reload from disk after ReleasePixels, err=%v", err)
+	}
+
+	meta := ExtractImageMeta(p, dec)
+	if meta.Width != 24 || meta.Height != 16 || meta.Format != "PNG" || meta.FileSize <= 0 {
+		t.Fatalf("unexpected ExtractImageMeta: %+v", meta)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -180,10 +181,23 @@ func shortHex(seed string) string {
 }
 
 func randomHex(nBytes int) string {
+	if nBytes <= 0 {
+		return ""
+	}
 	buf := make([]byte, nBytes)
 	if _, err := rand.Read(buf); err != nil {
-		sum := sha256.Sum256([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
-		return hex.EncodeToString(sum[:nBytes])
+		out := make([]byte, 0, nBytes)
+		seed := fmt.Sprintf("%d", time.Now().UnixNano())
+		for len(out) < nBytes {
+			sum := sha256.Sum256([]byte(seed))
+			need := nBytes - len(out)
+			if need > len(sum) {
+				need = len(sum)
+			}
+			out = append(out, sum[:need]...)
+			seed = hex.EncodeToString(sum[:])
+		}
+		return hex.EncodeToString(out)
 	}
 	return hex.EncodeToString(buf)
 }
@@ -282,11 +296,20 @@ FROM wd_documents;`, &sqlitex.ExecOptions{
 				rawPlain := stmt.ColumnText(1)
 				plain := rawPlain
 				wasLegacy := false
-				if s.cipher != nil {
-					if dec, legacy, decErr := s.cipher.Decrypt(rawPlain); decErr == nil {
-						plain = dec
-						wasLegacy = legacy
+				if strings.HasPrefix(rawPlain, encryptedValuePrefix) {
+					if s.cipher == nil {
+						log.Printf("workdocs: skipping encrypted redaction entry %s because vault cipher is unavailable", stmt.ColumnText(0))
+						return nil
 					}
+					dec, legacy, decErr := s.cipher.Decrypt(rawPlain)
+					if decErr != nil {
+						log.Printf("workdocs: failed to decrypt redaction entry %s: %v", stmt.ColumnText(0), decErr)
+						return nil
+					}
+					plain = dec
+					wasLegacy = legacy
+				} else if s.cipher != nil {
+					wasLegacy = true
 				}
 				src := strings.TrimSpace(stmt.ColumnText(4))
 				if src == "" {
@@ -340,9 +363,27 @@ FROM wd_documents;`, &sqlitex.ExecOptions{
 		// (e.g. category changed from term -> org while token remained ⟪TERM_001⟫).
 		for i := range entries {
 			if entries[i].Category != "" && !tokenMatchesCategory(entries[i].Token, entries[i].Category) {
-				entries[i].Token = nextTokenForEntries(entries, entries[i].Category)
+				if reclaimed := findOrphanedGroupRootToken(entries, entries[i].ID, entries[i].Plaintext, entries[i].Category); reclaimed != "" {
+					entries[i].Token = reclaimed
+				} else {
+					entries[i].Token = nextTokenForEntries(entries, entries[i].Category)
+				}
 				_ = sqlitex.Execute(conn, `UPDATE wd_redaction_entries SET token = ?1 WHERE id = ?2;`, &sqlitex.ExecOptions{
 					Args: []any{entries[i].Token, entries[i].ID},
+				})
+			}
+		}
+		// Auto-repair any standalone entry whose token drifted away from its orphaned child
+		// alias group (e.g. `⟪ORG_021⟫` or `⟪集团总部⟫` alongside orphaned `⟪ORG_001_001⟫/002/003`).
+		if repairedIdxs := repairOrphanedGroupRoots(entries); len(repairedIdxs) > 0 {
+			for _, idx := range repairedIdxs {
+				_ = sqlitex.Execute(conn, `UPDATE wd_redaction_entries SET token = ?1 WHERE id = ?2;`, &sqlitex.ExecOptions{
+					Args: []any{"__tmp__" + entries[idx].ID, entries[idx].ID},
+				})
+			}
+			for _, idx := range repairedIdxs {
+				_ = sqlitex.Execute(conn, `UPDATE wd_redaction_entries SET token = ?1 WHERE id = ?2;`, &sqlitex.ExecOptions{
+					Args: []any{entries[idx].Token, entries[idx].ID},
 				})
 			}
 		}
@@ -382,7 +423,10 @@ FROM wd_documents;`, &sqlitex.ExecOptions{
 				case "local_model_config":
 					_ = json.Unmarshal([]byte(stmt.ColumnText(1)), &localModelCfg)
 				case "safe_desk_config":
-					_ = json.Unmarshal([]byte(stmt.ColumnText(1)), &safeDeskCfg)
+					loaded := DefaultSafeDeskConfig()
+					loaded.ConfigVersion = 0
+					_ = json.Unmarshal([]byte(stmt.ColumnText(1)), &loaded)
+					safeDeskCfg = loaded
 				case "excluded_dirs":
 					_ = json.Unmarshal([]byte(stmt.ColumnText(1)), &excludedDirs)
 				case "ui_state":
@@ -392,6 +436,28 @@ FROM wd_documents;`, &sqlitex.ExecOptions{
 			},
 		})
 		safeDeskCfg = normalizeSafeDeskConfig(safeDeskCfg)
+		// Decrypt OCR.APIKey and transparently migrate legacy plaintext API key to encrypted form.
+		if rawKey := safeDeskCfg.OCR.APIKey; rawKey != "" {
+			if strings.HasPrefix(rawKey, encryptedValuePrefix) {
+				if s.cipher == nil {
+					log.Printf("workdocs: vault cipher unavailable; clearing undecryptable OCR.APIKey")
+					safeDeskCfg.OCR.APIKey = ""
+				} else if dec, _, decErr := s.cipher.Decrypt(rawKey); decErr != nil {
+					log.Printf("workdocs: failed to decrypt OCR.APIKey: %v", decErr)
+					safeDeskCfg.OCR.APIKey = ""
+				} else {
+					safeDeskCfg.OCR.APIKey = dec
+				}
+			} else if s.cipher != nil {
+				migratedCfg := safeDeskCfg
+				migratedCfg.OCR.APIKey = s.cipher.Encrypt(rawKey)
+				if rawJSON, mErr := json.Marshal(migratedCfg); mErr == nil {
+					_ = sqlitex.Execute(conn, `INSERT OR REPLACE INTO wd_config(key, value) VALUES('safe_desk_config', ?1);`, &sqlitex.ExecOptions{
+						Args: []any{string(rawJSON)},
+					})
+				}
+			}
+		}
 		localModelCfg.Threshold = clampModelThreshold(localModelCfg.Threshold)
 		if mcpCfg.Token == "" {
 			mcpCfg.Token = "fc_mcp_" + randomHex(16)
@@ -474,11 +540,20 @@ FROM wd_audit_log ORDER BY timestamp DESC LIMIT 300;`, &sqlitex.ExecOptions{
 				rawPlain := stmt.ColumnText(1)
 				plain := rawPlain
 				wasLegacy := false
-				if s.cipher != nil {
-					if dec, legacy, decErr := s.cipher.Decrypt(rawPlain); decErr == nil {
-						plain = dec
-						wasLegacy = legacy
+				if strings.HasPrefix(rawPlain, encryptedValuePrefix) {
+					if s.cipher == nil {
+						log.Printf("workdocs: skipping encrypted runtime token %s because vault cipher is unavailable", stmt.ColumnText(0))
+						return nil
 					}
+					dec, legacy, decErr := s.cipher.Decrypt(rawPlain)
+					if decErr != nil {
+						log.Printf("workdocs: failed to decrypt runtime token %s: %v", stmt.ColumnText(0), decErr)
+						return nil
+					}
+					plain = dec
+					wasLegacy = legacy
+				} else if s.cipher != nil {
+					wasLegacy = true
 				}
 				e := RedactionEntry{
 					Token:        stmt.ColumnText(0),
@@ -666,6 +741,49 @@ func (s *Service) persistRuntimeToken(e RedactionEntry) error {
 INSERT OR IGNORE INTO wd_runtime_tokens(token, plaintext, category, rehydratable, created_at)
 VALUES(?1,?2,?3,?4,?5);`, &sqlitex.ExecOptions{
 			Args: []any{e.Token, storedPlain, string(e.Category), appdb.BoolInt(e.Rehydratable), e.CreatedAt},
+		})
+	})
+}
+
+func (s *Service) persistRuntimeTokensBatch(entries []RedactionEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	return s.withDB(func(conn *sqlite.Conn) error {
+		return appdb.Immediate(conn, func() error {
+			for _, e := range entries {
+				if !e.Rehydratable || e.Category == CatSecret || strings.TrimSpace(e.Token) == "" || strings.TrimSpace(e.Plaintext) == "" {
+					continue
+				}
+				storedPlain := e.Plaintext
+				if s.cipher != nil {
+					storedPlain = s.cipher.Encrypt(e.Plaintext)
+				}
+				if err := sqlitex.Execute(conn, `
+INSERT OR IGNORE INTO wd_runtime_tokens(token, plaintext, category, rehydratable, created_at)
+VALUES(?1,?2,?3,?4,?5);`, &sqlitex.ExecOptions{
+					Args: []any{e.Token, storedPlain, string(e.Category), appdb.BoolInt(e.Rehydratable), e.CreatedAt},
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
+}
+
+func (s *Service) deleteSnapshotsByIDs(ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return s.withDB(func(conn *sqlite.Conn) error {
+		return appdb.Immediate(conn, func() error {
+			for _, id := range ids {
+				if err := sqlitex.Execute(conn, `DELETE FROM wd_snapshots WHERE id = ?1;`, &sqlitex.ExecOptions{Args: []any{id}}); err != nil {
+					return err
+				}
+			}
+			return nil
 		})
 	})
 }

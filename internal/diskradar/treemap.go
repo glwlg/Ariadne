@@ -60,18 +60,50 @@ func ComputeTreemapWithMetric(
 		return nil
 	}
 
-	// Assign a minimal visual weight (~1.5% of average or 1.0) to cloud-only 0B placeholders if requested.
+	// Assign a strictly bounded visual weight budget to 0B cloud-only placeholders so
+	// even dozens/hundreds of cloud placeholders never distort real local files' visual area.
 	var totalWeight float64
 	if showCloudPlaceholders {
-		baseFloor := float64(totalVal) * 0.012
-		if baseFloor < 1 {
-			baseFloor = 1
-		}
+		cloudCount := 0
 		for i := range items {
 			if items[i].weight == 0 {
-				items[i].weight = baseFloor
+				cloudCount++
 			}
-			totalWeight += items[i].weight
+		}
+		if cloudCount > 0 {
+			if totalVal == 0 {
+				for i := range items {
+					if items[i].weight == 0 {
+						w := float64(items[i].node.LogicalBytes)
+						if w < 1 {
+							w = 1
+						}
+						items[i].weight = w
+					}
+					totalWeight += items[i].weight
+				}
+			} else {
+				const (
+					maxPerCloudFrac   = 0.012
+					maxTotalCloudFrac = 0.06
+				)
+				perCloud := float64(totalVal) * maxPerCloudFrac
+				capped := (float64(totalVal) * maxTotalCloudFrac) / float64(cloudCount)
+				if capped < perCloud {
+					perCloud = capped
+				}
+				if perCloud <= 0 {
+					perCloud = 1e-6
+				}
+				for i := range items {
+					if items[i].weight == 0 {
+						items[i].weight = perCloud
+					}
+					totalWeight += items[i].weight
+				}
+			}
+		} else {
+			totalWeight = float64(totalVal)
 		}
 	} else {
 		totalWeight = float64(totalVal)
@@ -477,12 +509,14 @@ func matchesNodeSelf(node *Node, terms []filterTerm) bool {
 	}
 	nameLower := strings.ToLower(node.Name)
 	pathLower := NormalizePathLower(node.Path)
-	isLeafOrEmptyDir := !node.IsDir || len(node.Children) == 0
 
 	for _, t := range terms {
 		switch t.kind {
 		case filterSize:
-			if !isLeafOrEmptyDir {
+			// Size predicates apply strictly to actual files — never to directories (including
+			// pruned depth-capped folders whose aggregate PhysicalBytes sums thousands of tiny files)
+			// and never to synthetic small-file aggregate buckets.
+			if node.IsDir || node.Synthetic {
 				return false
 			}
 			sz := node.PhysicalBytes

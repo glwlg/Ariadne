@@ -39,7 +39,7 @@ func (s *Service) CaptureAndRedactScreenshotMacOS(autoRedact bool) (int, error) 
 		imgRedactor := s.imageRedactor
 		s.mu.RUnlock()
 		if imgRedactor == nil {
-			reason := "未配置可用的 OCR 视觉打码服务，已按 Fail-Closed 策略阻止复制未打码截图"
+			reason := "未配置可用的识图打码服务，为避免原图外泄已阻止复制截图"
 			s.RecordScreenshotRedactionEvent(0, reason)
 			return 0, errors.New(reason)
 		}

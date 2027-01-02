@@ -14,11 +14,16 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Masterminds/semver/v3"
 )
 
-const updateRepository = "glwlg/Ariadne"
+const (
+	updateRepository   = "glwlg/Ariadne"
+	updateStagePrefix  = "fancun-update-"
+	staleUpdateMaxAge  = 24 * time.Hour
+)
 
 type State string
 
@@ -73,6 +78,7 @@ type githubReleasePayload struct {
 }
 
 func Configure(currentVersion string, preparations ...func() error) (*Service, error) {
+	cleanupStaleUpdateDirs(os.TempDir(), staleUpdateMaxAge, "")
 	newService := func(updaterClient updaterClient) *Service {
 		service := NewServiceWithPreparation(currentVersion, updaterClient, launchInstaller, nil)
 		if len(preparations) > 0 {
@@ -259,7 +265,15 @@ func (u *githubUpdater) DownloadAndInstall(ctx context.Context) error {
 		return fmt.Errorf("download installer HTTP %d", resp.StatusCode)
 	}
 
-	stageDir, err := os.MkdirTemp("", "fancun-update-*")
+	u.mu.RLock()
+	prevDownloaded := u.downloadedPath
+	u.mu.RUnlock()
+	if prevDir := filepath.Dir(strings.TrimSpace(prevDownloaded)); prevDownloaded != "" && strings.HasPrefix(filepath.Base(prevDir), updateStagePrefix) {
+		_ = os.RemoveAll(prevDir)
+	}
+	cleanupStaleUpdateDirs(os.TempDir(), staleUpdateMaxAge, "")
+
+	stageDir, err := os.MkdirTemp("", updateStagePrefix+"*")
 	if err != nil {
 		u.setState(StateAvailable)
 		return err
@@ -267,6 +281,7 @@ func (u *githubUpdater) DownloadAndInstall(ctx context.Context) error {
 	destPath := filepath.Join(stageDir, filepath.Base(rel.Artifact.Filename))
 	file, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
+		_ = os.RemoveAll(stageDir)
 		u.setState(StateAvailable)
 		return err
 	}
@@ -274,12 +289,12 @@ func (u *githubUpdater) DownloadAndInstall(ctx context.Context) error {
 	_, copyErr := io.Copy(io.MultiWriter(file, hasher), resp.Body)
 	closeErr := file.Close()
 	if copyErr != nil {
-		_ = os.Remove(destPath)
+		_ = os.RemoveAll(stageDir)
 		u.setState(StateAvailable)
 		return copyErr
 	}
 	if closeErr != nil {
-		_ = os.Remove(destPath)
+		_ = os.RemoveAll(stageDir)
 		u.setState(StateAvailable)
 		return closeErr
 	}
@@ -287,7 +302,7 @@ func (u *githubUpdater) DownloadAndInstall(ctx context.Context) error {
 	u.setState(StateVerifying)
 	actual := hasher.Sum(nil)
 	if hex.EncodeToString(actual) != hex.EncodeToString(rel.Verification.Digest) {
-		_ = os.Remove(destPath)
+		_ = os.RemoveAll(stageDir)
 		u.setState(StateAvailable)
 		return fmt.Errorf("SHA-256 checksum mismatch for %s", rel.Artifact.Filename)
 	}
@@ -375,4 +390,36 @@ func parseSHA256Sums(r io.Reader, targetName string) ([]byte, error) {
 		return nil, err
 	}
 	return nil, nil
+}
+
+func cleanupStaleUpdateDirs(baseDir string, maxAge time.Duration, keepDir string) {
+	baseDir = strings.TrimSpace(baseDir)
+	if baseDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return
+	}
+	keepClean := ""
+	if strings.TrimSpace(keepDir) != "" {
+		keepClean = filepath.Clean(keepDir)
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), updateStagePrefix) {
+			continue
+		}
+		full := filepath.Join(baseDir, entry.Name())
+		if keepClean != "" && strings.EqualFold(filepath.Clean(full), keepClean) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if maxAge <= 0 || info.ModTime().Before(cutoff) {
+			_ = os.RemoveAll(full)
+		}
+	}
 }

@@ -9,6 +9,7 @@ import (
 
 	"fancun/internal/imageviewer"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -39,6 +40,10 @@ func clamp01f(v float32) float32 {
 	return v
 }
 
+func colorFromRGBA(c color.RGBA) s.Color {
+	return s.RGBA(c.R, c.G, c.B, float32(c.A)/255.0)
+}
+
 func (c *Controller) orientedSize(img *imageviewer.DecodedImage) (float32, float32) {
 	if img == nil || img.Width <= 0 || img.Height <= 0 {
 		return 1, 1
@@ -58,11 +63,11 @@ func (c *Controller) fitScaleFor(canvas ui.Rect, img *imageviewer.DecodedImage) 
 	ow, oh := c.orientedSize(img)
 	availW := max(float32(32), canvas.W-36)
 	availH := max(float32(32), canvas.H-36)
-	s := min(availW/ow, availH/oh)
-	if s > 8.0 {
-		s = 8.0
+	sc := min(availW/ow, availH/oh)
+	if sc > 8.0 {
+		sc = 8.0
 	}
-	return clampZoom(s)
+	return clampZoom(sc)
 }
 
 func (c *Controller) effectiveZoom(canvas ui.Rect, img *imageviewer.DecodedImage) float32 {
@@ -72,27 +77,10 @@ func (c *Controller) effectiveZoom(canvas ui.Rect, img *imageviewer.DecodedImage
 	return clampZoom(c.zoom)
 }
 
-// imagePlacement returns the untransformed image rectangle (centered at cx+panX, cy+panY)
-// and the active zoom factor. Rotation/flip is applied around the rectangle's center.
-func (c *Controller) imagePlacement(canvas ui.Rect, img *imageviewer.DecodedImage) (dst ui.Rect, cx, cy, zoom float32) {
-	zoom = c.effectiveZoom(canvas, img)
-	if img == nil {
-		return ui.Rect{}, canvas.X + canvas.W*0.5, canvas.Y + canvas.H*0.5, zoom
-	}
-	w := float32(img.Width) * zoom
-	h := float32(img.Height) * zoom
-	cx = canvas.X + canvas.W*0.5 + c.panX
-	cy = canvas.Y + canvas.H*0.5 + c.panY
-	dst = ui.Rect{
-		X: cx - w*0.5,
-		Y: cy - h*0.5,
-		W: w,
-		H: h,
-	}
-	return dst, cx, cy, zoom
-}
-
-func (c *Controller) viewTransformForAngle(rotDeg float32) ui.Transform {
+// viewTransformForAngle builds a projective transform starting strictly from ui.Identity
+// (in mygo 1.0 a zero ui.Matrix collapses the plane!).
+func (c *Controller) viewTransformForAngle(rotDeg float32) ui.Matrix {
+	m := ui.Identity
 	sx, sy := float32(1), float32(1)
 	if c.flipH {
 		sx = -1
@@ -100,25 +88,14 @@ func (c *Controller) viewTransformForAngle(rotDeg float32) ui.Transform {
 	if c.flipV {
 		sy = -1
 	}
-	var t ui.Transform
-	hasScale := sx != 1 || sy != 1
-	if hasScale {
-		t = ui.Scaling(sx, sy)
+	if sx != 1 || sy != 1 {
+		m = m.Then(ui.Scaling(sx, sy))
 	}
 	normRot := float32(math.Mod(float64(rotDeg), 360.0))
 	if math.Abs(float64(normRot)) > 0.05 && math.Abs(float64(math.Abs(float64(normRot))-360.0)) > 0.05 {
-		rot := ui.Rotation(rotDeg)
-		if hasScale {
-			t = t.Then(rot)
-		} else {
-			t = rot
-		}
+		m = m.Then(ui.Rotation(rotDeg))
 	}
-	return t
-}
-
-func (c *Controller) viewTransform() ui.Transform {
-	return c.viewTransformForAngle(float32(((c.rotateDeg % 360) + 360) % 360))
+	return m
 }
 
 func (c *Controller) hasTransformForAngle(rotDeg float32) bool {
@@ -147,11 +124,9 @@ func (c *Controller) localToImageCoords(lx, ly float32) (float32, float32, bool)
 	if zoom <= 0 {
 		return 0, 0, false
 	}
-	// Offset from image center in canvas-local space
 	dx := lx - (c.canvasRect.W*0.5 + c.panX)
 	dy := ly - (c.canvasRect.H*0.5 + c.panY)
 
-	// Invert rotation (clockwise deg -> rotate by -deg)
 	deg := ((c.rotateDeg % 360) + 360) % 360
 	switch deg {
 	case 90:
@@ -161,7 +136,6 @@ func (c *Controller) localToImageCoords(lx, ly float32) (float32, float32, bool)
 	case 270:
 		dx, dy = -dy, dx
 	}
-	// Invert flip
 	if c.flipH {
 		dx = -dx
 	}
@@ -182,65 +156,117 @@ func (c *Controller) nearCompareDivider(lx float32) bool {
 	return math.Abs(float64(lx-divX)) <= dividerHitMargin
 }
 
-func (c *Controller) handleCanvasInput(ev ui.InputEvent) bool {
+func (c *Controller) currentCanvasCursor() s.CursorShape {
+	img := c.currentImage()
+	switch {
+	case c.draggingDivider || (c.compareMode && c.canvasHovered && c.nearCompareDivider(c.hoverX)):
+		return s.CursorResizeEW
+	case c.annotateMode && c.activeTool != imageviewer.ToolNone && img != nil:
+		return s.CursorCrosshair
+	case c.panning:
+		return s.CursorGrabbing
+	case img != nil:
+		return s.CursorGrab
+	default:
+		return s.CursorDefault
+	}
+}
+
+func (c *Controller) syncCanvasCursor() {
+	c.canvasCursorSig.Set(c.currentCanvasCursor())
+}
+
+func (c *Controller) handleCanvasScroll(ev ui.ScrollEvent) bool {
+	img := c.currentImage()
+	if img == nil {
+		return false
+	}
+	// Precision trackpad (macOS / Windows Precision Touchpad):
+	// 2-finger drag pans smoothly, while Ctrl/Cmd+scroll zooms around cursor!
+	if ev.Precise && (ev.Mods&(ui.Ctrl|ui.Cmd)) == 0 {
+		if ev.DX == 0 && ev.DY == 0 {
+			return false
+		}
+		if c.fitMode {
+			c.zoom = c.effectiveZoom(c.canvasRect, img)
+			c.fitMode = false
+		}
+		c.panX += ev.DX
+		c.panY += ev.DY
+		c.animPanX = c.panX
+		c.animPanY = c.panY
+		c.syncZoomBadgeOnUI()
+		c.repaintCanvas()
+		return true
+	}
+
+	if ev.DY == 0 {
+		return false
+	}
+	// Plain discrete mouse wheel (or Ctrl/Cmd+precise scroll) zooms smoothly around cursor!
+	factor := float32(math.Pow(1.15, float64(-ev.DY)/40.0))
+	c.zoomAroundCanvasLocal(factor, ev.X, ev.Y)
+	return true
+}
+
+func (c *Controller) handleCanvasPinch(ev ui.Pinch) {
+	img := c.currentImage()
+	if img == nil || ev.Scale <= 0 {
+		return
+	}
+	c.zoomAroundCanvasLocal(ev.Scale, ev.X, ev.Y)
+}
+
+func (c *Controller) handleCanvasPointer(ev ui.PointerEvent) {
 	img := c.currentImage()
 
 	switch ev.Kind {
-	case ui.InputScroll:
-		if img == nil || ev.DY == 0 {
-			return false
-		}
-		// Plain mouse wheel zooms smoothly around the exact cursor pixel (no Ctrl required).
-		factor := float32(math.Pow(1.15, float64(-ev.DY)/40.0))
-		c.zoomAroundCanvasLocal(factor, ev.X, ev.Y)
-		return true
-
-	case ui.InputZoom:
-		if img == nil || ev.Scale <= 0 {
-			return false
-		}
-		c.zoomAroundCanvasLocal(ev.Scale, ev.X, ev.Y)
-		return true
-
-	case ui.InputPointerMove:
+	case ui.PointerMove:
 		c.hoverX, c.hoverY = ev.X, ev.Y
 		c.canvasHovered = true
 
 		if c.draggingDivider {
 			if c.canvasRect.W > 0 {
 				c.compareSplit = clamp01f(ev.X / c.canvasRect.W)
+				c.repaintCanvas()
 			}
-			return true
+			c.syncCanvasCursor()
+			return
 		}
 		if c.draftAnn != nil {
 			if ix, iy, ok := c.localToImageCoords(ev.X, ev.Y); ok {
 				c.draftAnn.X1 = ix
 				c.draftAnn.Y1 = iy
+				c.repaintCanvas()
 			}
-			return true
+			c.syncCanvasCursor()
+			return
 		}
 		if c.panning {
 			c.panX = c.panOriginX + (ev.X - c.panStartX)
 			c.panY = c.panOriginY + (ev.Y - c.panStartY)
-			return true
+			c.animPanX = c.panX
+			c.animPanY = c.panY
+			c.repaintCanvas()
+			c.syncCanvasCursor()
+			return
 		}
-		return false
+		c.syncCanvasCursor()
 
-	case ui.InputPointerDown:
+	case ui.PointerPress:
 		if ev.Button != 0 {
-			return false
+			return
 		}
 		c.hoverX, c.hoverY = ev.X, ev.Y
 		c.canvasHovered = true
 
-		// Compare mode curtain handle grab has highest priority
 		if c.compareMode && c.nearCompareDivider(ev.X) {
 			c.draggingDivider = true
-			return true
+			c.syncCanvasCursor()
+			return
 		}
-
 		if img == nil {
-			return false
+			return
 		}
 
 		// Annotate mode starts a live stroke
@@ -256,14 +282,15 @@ func (c *Controller) handleCanvasInput(ev ui.InputEvent) bool {
 					StrokeWidth: c.activeStroke,
 					MosaicBlock: imageviewer.DefaultMosaicBlock,
 				}
-				return true
+				c.repaintCanvas()
+				return
 			}
 		}
 
 		// Double-click toggles Fit-to-Window <-> 1:1 original pixels
 		if ev.Clicks >= 2 {
 			c.toggleFitOrActual()
-			return true
+			return
 		}
 
 		// Left-drag pans the canvas
@@ -273,33 +300,34 @@ func (c *Controller) handleCanvasInput(ev ui.InputEvent) bool {
 		c.panOriginX = c.panX
 		c.panOriginY = c.panY
 		if c.fitMode {
-			// Preserve exact current scale when starting a pan from fit mode
 			c.zoom = c.effectiveZoom(c.canvasRect, img)
 			c.fitMode = false
+			c.syncZoomBadgeOnUI()
 		}
-		return true
+		c.syncCanvasCursor()
 
-	case ui.InputPointerUp:
+	case ui.PointerRelease, ui.PointerCancel:
+		canceled := ev.Kind == ui.PointerCancel
 		if c.draggingDivider {
 			c.draggingDivider = false
-			return true
+			c.syncCanvasCursor()
+			return
 		}
 		if c.draftAnn != nil {
 			ann := *c.draftAnn
 			c.draftAnn = nil
-			if !ev.Canceled && !ann.IsDegenerate() {
+			if !canceled && !ann.IsDegenerate() {
 				c.annotations.Add(ann)
+				c.syncAnnotationSignalsOnUI()
 			}
-			return true
+			c.repaintCanvas()
+			return
 		}
 		if c.panning {
 			c.panning = false
-			return true
+			c.syncCanvasCursor()
 		}
-		return false
 	}
-
-	return false
 }
 
 // zoomAroundCanvasLocal zooms smoothly around canvas-local cursor point (lx, ly)
@@ -314,6 +342,8 @@ func (c *Controller) zoomAroundCanvasLocal(factor, lx, ly float32) {
 	if math.Abs(float64(newZoom-oldZoom)) < 1e-4 {
 		c.fitMode = false
 		c.zoom = newZoom
+		c.syncZoomBadgeOnUI()
+		c.startFrameLoop()
 		return
 	}
 	ratio := newZoom / oldZoom
@@ -325,10 +355,158 @@ func (c *Controller) zoomAroundCanvasLocal(factor, lx, ly float32) {
 	c.panY = ly - centerY - dy*ratio
 	c.zoom = newZoom
 	c.fitMode = false
+	c.syncZoomBadgeOnUI()
+	c.startFrameLoop()
+	c.repaintCanvas()
 }
 
-func (c *Controller) drawCanvas(p *ui.Painter, bounds ui.Rect, pal *viewerPalette) {
+// stepFrameAnimation advances smooth logarithmic zoom/pan/rotation interpolation and
+// animated GIF / streaming APNG frame playback inside ui.OnFrame (0% idle CPU when settled).
+func (c *Controller) stepFrameAnimation(f ui.Frame) bool {
+	c.mu.Lock()
+	img := c.current
+	curSeq := c.loadSeq
+	c.mu.Unlock()
+	if img == nil {
+		return false
+	}
+
+	needMore := false
+	needRepaint := false
+
+	// Deferred CPU pixel release 1 frame after GPU texture upload so resident RAM stays minimal.
+	if !img.IsSVG && curSeq > 0 && c.renderedCurrentSeq == curSeq && c.releasedCurrentSeq != curSeq {
+		if !c.annotateMode {
+			img.ReleasePixels()
+			c.releasedCurrentSeq = curSeq
+		}
+	}
+
+	// Animated GIF / streaming GIF & APNG playback
+	if img.IsAnimated() {
+		now := f.Now
+		if c.gifLastTick.IsZero() {
+			c.gifLastTick = now
+		}
+		var delay time.Duration
+		if img.IsStreamingAnimated() {
+			delay = img.CurrentFrameDelay()
+			if delay < 20*time.Millisecond {
+				delay = 100 * time.Millisecond
+			}
+			if now.Sub(c.gifLastTick) >= delay {
+				if _, ok := img.StepAnimationFrame(); ok {
+					c.gifFrameIdx++
+					needRepaint = true
+				}
+				c.gifLastTick = now
+			}
+		} else if len(img.Delays) > 0 {
+			idx := c.gifFrameIdx % len(img.Delays)
+			delay = img.Delays[idx]
+			if delay < 20*time.Millisecond {
+				delay = 100 * time.Millisecond
+			}
+			if now.Sub(c.gifLastTick) >= delay {
+				c.gifFrameIdx = (c.gifFrameIdx + 1) % len(img.Delays)
+				c.gifLastTick = now
+				needRepaint = true
+			}
+		}
+		needMore = true
+	}
+
+	// Smooth critically-damped viewport interpolation (logarithmic zoom, pan, 90° rotation)
+	bounds := c.canvasRect
+	if bounds.W > 0 && bounds.H > 0 {
+		targetZoom := c.effectiveZoom(bounds, img)
+		targetPanX := c.panX
+		targetPanY := c.panY
+		targetRot := float32(c.rotateDeg)
+
+		if !c.animInit || c.animSeq != curSeq {
+			c.animZoom = targetZoom
+			c.animPanX = targetPanX
+			c.animPanY = targetPanY
+			c.animRotDeg = targetRot
+			c.animSeq = curSeq
+			c.animInit = true
+			needRepaint = true
+		} else {
+			dt := f.Delta.Seconds()
+			if dt <= 0 || dt > 0.05 {
+				dt = 0.016
+			}
+			k := float64(1.0 - math.Exp(-18.0*dt))
+			kf := float32(k)
+
+			if c.panning {
+				c.animPanX = targetPanX
+				c.animPanY = targetPanY
+			}
+
+			// Logarithmic zoom interpolation feels perceptually uniform from 5% to 3200%!
+			if c.animZoom <= 0 {
+				c.animZoom = targetZoom
+			}
+			lnCur := math.Log(float64(c.animZoom))
+			lnTgt := math.Log(float64(targetZoom))
+			if math.Abs(lnTgt-lnCur) < 0.001 {
+				if c.animZoom != targetZoom {
+					c.animZoom = targetZoom
+					needRepaint = true
+				}
+			} else {
+				c.animZoom = float32(math.Exp(lnCur + (lnTgt-lnCur)*k))
+				needMore = true
+				needRepaint = true
+			}
+
+			dpx := targetPanX - c.animPanX
+			dpy := targetPanY - c.animPanY
+			if math.Abs(float64(dpx)) < 0.35 && math.Abs(float64(dpy)) < 0.35 {
+				if c.animPanX != targetPanX || c.animPanY != targetPanY {
+					c.animPanX = targetPanX
+					c.animPanY = targetPanY
+					needRepaint = true
+				}
+			} else {
+				c.animPanX += dpx * kf
+				c.animPanY += dpy * kf
+				needMore = true
+				needRepaint = true
+			}
+
+			dRot := targetRot - c.animRotDeg
+			for dRot > 180 {
+				dRot -= 360
+			}
+			for dRot < -180 {
+				dRot += 360
+			}
+			if math.Abs(float64(dRot)) < 0.25 {
+				if c.animRotDeg != targetRot {
+					c.animRotDeg = targetRot
+					needRepaint = true
+				}
+			} else {
+				c.animRotDeg += dRot * kf
+				needMore = true
+				needRepaint = true
+			}
+		}
+	}
+
+	if needRepaint {
+		c.repaintCanvas()
+	}
+	return needMore
+}
+
+// drawCanvas paints the viewport using ONLY non-subscribing state (zero signal .Get() calls!).
+func (c *Controller) drawCanvas(p *ui.Painter, bounds ui.Rect) {
 	c.canvasRect = bounds
+	pal := paletteFor(c.darkThemeSig.Peek())
 	p.Fill(bounds, pal.canvasBg, 0)
 
 	c.mu.Lock()
@@ -339,119 +517,24 @@ func (c *Controller) drawCanvas(p *ui.Painter, bounds ui.Rect, pal *viewerPalett
 		return
 	}
 
-	// After the first frame uploads the GPU texture, drop CPU pixels on the next frame
-	// so resident RAM stays minimal while GPU rendering continues at full frame rate.
-	if !imgA.IsSVG && curSeq > 0 {
-		if c.renderedCurrentSeq == curSeq && c.releasedCurrentSeq != curSeq {
-			imgA.ReleasePixels()
-			c.releasedCurrentSeq = curSeq
-		} else if c.renderedCurrentSeq != curSeq {
-			c.renderedCurrentSeq = curSeq
-			p.After(50 * time.Millisecond)
-		}
+	if !imgA.IsSVG && curSeq > 0 && c.renderedCurrentSeq != curSeq {
+		c.renderedCurrentSeq = curSeq
 	}
 
-	// Advance animated GIF frame cleanly using Painter.Now() + Painter.After()
-	if imgA.IsAnimated() {
-		now := p.Now()
-		if c.gifLastTick.IsZero() {
-			c.gifLastTick = now
-		}
-		idx := c.gifFrameIdx % len(imgA.Delays)
-		delay := imgA.Delays[idx]
-		if delay < 20*1e6 { // 20ms safety floor
-			delay = 100 * 1e6
-		}
-		elapsed := now.Sub(c.gifLastTick)
-		if elapsed >= delay {
-			c.gifFrameIdx = (c.gifFrameIdx + 1) % len(imgA.Delays)
-			c.gifLastTick = now
-			delay = imgA.Delays[c.gifFrameIdx]
-		} else {
-			delay = delay - elapsed
-		}
-		p.After(delay)
-	}
-
-	// Advance smooth 60fps critically-damped viewport animation (zoom, pan, 90° rotation)
-	now := p.Now()
 	targetZoom := c.effectiveZoom(bounds, imgA)
-	targetPanX := c.panX
-	targetPanY := c.panY
-	targetRot := float32(c.rotateDeg)
-
 	if !c.animInit || c.animSeq != curSeq {
 		c.animZoom = targetZoom
-		c.animPanX = targetPanX
-		c.animPanY = targetPanY
-		c.animRotDeg = targetRot
+		c.animPanX = c.panX
+		c.animPanY = c.panY
+		c.animRotDeg = float32(c.rotateDeg)
 		c.animSeq = curSeq
 		c.animInit = true
-		c.animLastTick = now
-	} else {
-		dt := float64(0.012)
-		if !c.animLastTick.IsZero() && now.After(c.animLastTick) {
-			rawDt := now.Sub(c.animLastTick).Seconds()
-			if rawDt > 0.10 {
-				dt = 0.012
-			} else if rawDt < 0.001 {
-				dt = 0.001
-			} else if rawDt > 0.033 {
-				dt = 0.033
-			} else {
-				dt = rawDt
-			}
-		}
-		c.animLastTick = now
-
-		if c.panning {
-			// Direct 1:1 zero-latency pan while dragging
-			c.animPanX = targetPanX
-			c.animPanY = targetPanY
-		}
-
-		k := float32(1.0 - math.Exp(-16.0*dt))
-		animating := false
-
-		dz := targetZoom - c.animZoom
-		if math.Abs(float64(dz)) < 0.0008 {
-			c.animZoom = targetZoom
-		} else {
-			c.animZoom += dz * k
-			animating = true
-		}
-
-		dpx := targetPanX - c.animPanX
-		dpy := targetPanY - c.animPanY
-		if math.Abs(float64(dpx)) < 0.35 && math.Abs(float64(dpy)) < 0.35 {
-			c.animPanX = targetPanX
-			c.animPanY = targetPanY
-		} else {
-			c.animPanX += dpx * k
-			c.animPanY += dpy * k
-			animating = true
-		}
-
-		dRot := targetRot - c.animRotDeg
-		for dRot > 180 {
-			dRot -= 360
-		}
-		for dRot < -180 {
-			dRot += 360
-		}
-		if math.Abs(float64(dRot)) < 0.25 {
-			c.animRotDeg = targetRot
-		} else {
-			c.animRotDeg += dRot * k
-			animating = true
-		}
-
-		if animating {
-			p.After(12 * time.Millisecond)
-		}
 	}
 
 	zoom := c.animZoom
+	if zoom <= 0 {
+		zoom = targetZoom
+	}
 	w := float32(imgA.Width) * zoom
 	h := float32(imgA.Height) * zoom
 	cx := bounds.X + bounds.W*0.5 + c.animPanX
@@ -483,7 +566,6 @@ func (c *Controller) drawSingleImage(
 	drawAnnotations bool,
 ) {
 	renderInner := func() {
-		// Checkerboard transparency backdrop clipped to image rect
 		drawCheckerboard(p, dst, clipRect, pal.checkerA, pal.checkerB)
 
 		if img.IsSVG && img.SVG != nil {
@@ -504,7 +586,7 @@ func (c *Controller) drawSingleImage(
 
 	p.Clip(clipRect, 0, func() {
 		if c.hasTransformForAngle(c.animRotDeg) {
-			p.Transform(c.viewTransformForAngle(c.animRotDeg), cx, cy, renderInner)
+			p.Transform(c.viewTransformForAngle(c.animRotDeg).Around(cx, cy), renderInner)
 		} else {
 			renderInner()
 		}
@@ -524,16 +606,13 @@ func (c *Controller) drawCompareCanvas(
 	leftClip := ui.Rect{X: bounds.X, Y: bounds.Y, W: max(0, divX-bounds.X), H: bounds.H}
 	rightClip := ui.Rect{X: divX, Y: bounds.Y, W: max(0, bounds.X+bounds.W-divX), H: bounds.H}
 
-	// Left side: Image A
 	if leftClip.W > 0 {
 		c.drawSingleImage(p, leftClip, imgA, dstA, cx, cy, zoom, pixelated, pal, false)
 	}
 
-	// Right side: Image B (aligned cleanly to Image A's viewport box for pixel-to-pixel comparison)
 	imgB := c.compareImage()
 	if rightClip.W > 0 {
 		if imgB != nil {
-			// Fit Image B into dstA preserving B's aspect ratio if aspect differs
 			dstB := fitRectInside(dstA, float32(imgB.Width), float32(imgB.Height))
 			c.drawSingleImage(p, rightClip, imgB, dstB, cx, cy, zoom, pixelated, pal, false)
 		} else {
@@ -543,7 +622,7 @@ func (c *Controller) drawCompareCanvas(
 		}
 	}
 
-	// Crisp vertical curtain divider line + centered drag handle
+	// Vertical curtain divider line (vertical so p.Line is exact)
 	p.Line(divX, bounds.Y, divX, bounds.Y+bounds.H, 2, pal.dividerLine)
 
 	handleR := float32(16)
@@ -553,11 +632,10 @@ func (c *Controller) drawCompareCanvas(
 		W: handleR * 2,
 		H: handleR * 2,
 	}
-	p.Shadow(handleBox, handleR, 0, 2, 8, 0, ui.RGBA(0, 0, 0, 0.44))
+	p.Shadow(handleBox, handleR, 0, 2, 8, 0, s.RGBA(0, 0, 0, 0.44))
 	p.Fill(handleBox, pal.handleBg, handleR)
-	p.Stroke(handleBox, pal.dividerLine, handleR, 1.5)
+	p.Border(handleBox, pal.dividerLine, 1.5, handleR)
 
-	// Draw crisp left/right chevrons inside the handle
 	midY := bounds.Y + bounds.H*0.5
 	var leftChev, rightChev ui.Path
 	leftChev.MoveTo(divX-4, midY-4).LineTo(divX-8, midY).LineTo(divX-4, midY+4)
@@ -565,7 +643,6 @@ func (c *Controller) drawCompareCanvas(
 	p.StrokePath(&leftChev, 1.75, pal.handleFg)
 	p.StrokePath(&rightChev, 1.75, pal.handleFg)
 
-	// Subtle translucent A / B filename badges at top corners
 	nameA := "图 A"
 	if imgA.Path != "" {
 		nameA = "A · " + filepath.Base(imgA.Path)
@@ -585,8 +662,8 @@ func fitRectInside(outer ui.Rect, w, h float32) ui.Rect {
 	if w <= 0 || h <= 0 || outer.W <= 0 || outer.H <= 0 {
 		return outer
 	}
-	scale := min(outer.W/w, outer.H/h)
-	rw, rh := w*scale, h*scale
+	sc := min(outer.W/w, outer.H/h)
+	rw, rh := w*sc, h*sc
 	return ui.Rect{
 		X: outer.X + (outer.W-rw)*0.5,
 		Y: outer.Y + (outer.H-rh)*0.5,
@@ -596,25 +673,28 @@ func fitRectInside(outer ui.Rect, w, h float32) ui.Rect {
 }
 
 func drawCornerBadge(p *ui.Painter, anchorX, anchorY float32, label string, alignRight bool, pal *viewerPalette) {
-	estW := float32(len([]rune(label)))*7.5 + 18
-	if estW < 64 {
-		estW = 64
+	layout := p.ShapeText(label, s.Of(s.FontSize(12)), 260)
+	textW := float32(48)
+	textH := float32(14)
+	if layout != nil {
+		textW = layout.Width
+		textH = layout.Height
 	}
-	if estW > 280 {
-		estW = 280
-	}
+	boxW := min(float32(280), max(float32(64), textW+18))
+	boxH := float32(24)
 	x := anchorX
 	if alignRight {
-		x = anchorX - estW
+		x = anchorX - boxW
 	}
-	r := ui.Rect{X: x, Y: anchorY, W: estW, H: 24}
+	r := ui.Rect{X: x, Y: anchorY, W: boxW, H: boxH}
 	p.Fill(r, pal.badgeBg, 6)
-	p.Stroke(r, pal.border, 6, 1)
-	p.Text(r.X+9, r.Y+5, label, 12, pal.badgeText)
+	p.Border(r, pal.border, 1, 6)
+	if layout != nil {
+		p.Text(layout, r.X+9, r.Y+(boxH-textH)*0.5, pal.badgeText)
+	}
 }
 
-func drawCheckerboard(p *ui.Painter, dst, clip ui.Rect, colA, colB ui.Color) {
-	// Intersect dst with clip so large zoomed images only draw visible tiles
+func drawCheckerboard(p *ui.Painter, dst, clip ui.Rect, colA, colB s.Color) {
 	ix0 := max(dst.X, clip.X)
 	iy0 := max(dst.Y, clip.Y)
 	ix1 := min(dst.X+dst.W, clip.X+clip.W)
@@ -631,7 +711,6 @@ func drawCheckerboard(p *ui.Painter, dst, clip ui.Rect, colA, colB ui.Color) {
 	startRow := int(math.Floor(float64((iy0 - dst.Y) / tile)))
 	endRow := int(math.Ceil(float64((iy1 - dst.Y) / tile)))
 
-	// Guard tile count on ultra-high-res viewports
 	if (endCol-startCol)*(endRow-startRow) > 25000 {
 		return
 	}
@@ -662,10 +741,9 @@ func drawAnnotationOverlay(p *ui.Painter, dst ui.Rect, zoom float32, img *imagev
 	toScreen := func(ix, iy float32) (float32, float32) {
 		return dst.X + ix*zoom, dst.Y + iy*zoom
 	}
-	col := ui.Color{R: a.Color.R, G: a.Color.G, B: a.Color.B, A: a.Color.A}
+	col := colorFromRGBA(a.Color)
 	if a.Color.A == 0 {
-		c0 := imageviewer.PaletteColors[0]
-		col = ui.Color{R: c0.R, G: c0.G, B: c0.B, A: c0.A}
+		col = colorFromRGBA(imageviewer.PaletteColors[0])
 	}
 	sw := max(float32(1.5), a.StrokeWidth*zoom)
 
@@ -676,7 +754,7 @@ func drawAnnotationOverlay(p *ui.Painter, dst ui.Rect, zoom float32, img *imagev
 		sx1, sy1 := toScreen(x1, y1)
 		r := ui.Rect{X: sx0, Y: sy0, W: sx1 - sx0, H: sy1 - sy0}
 		rad := min(min(r.W, r.H)*0.2, max(float32(3), sw*1.1))
-		p.Stroke(r, col, rad, sw)
+		p.Border(r, col, sw, rad)
 
 	case imageviewer.ToolCircle:
 		x0, y0, x1, y1 := a.NormalizedRect()
@@ -716,7 +794,8 @@ func drawAnnotationOverlay(p *ui.Painter, dst ui.Rect, zoom float32, img *imagev
 		headHalfW := headLen * 0.46
 		shaftEndX := sx1 - ux*(headLen*0.72)
 		shaftEndY := sy1 - uy*(headLen*0.72)
-		p.Line(sx0, sy0, shaftEndX, shaftEndY, sw, col)
+		// p.Line is horizontal/vertical only in mygo 1.0 -> use StrokePolyline for diagonal arrow shafts!
+		p.StrokePolyline([][2]float32{{sx0, sy0}, {shaftEndX, shaftEndY}}, sw, col)
 
 		var head ui.Path
 		head.MoveTo(sx1, sy1)
@@ -730,21 +809,36 @@ func drawAnnotationOverlay(p *ui.Painter, dst ui.Rect, zoom float32, img *imagev
 		if img != nil {
 			raw, _ = img.EnsureRawRGBA()
 		}
-		drawMosaicPreview(p, dst, zoom, raw, a)
+		drawMosaicPreview(p, dst, zoom, raw, a, false)
+
+	case imageviewer.ToolBlur:
+		var raw *image.RGBA
+		if img != nil {
+			raw, _ = img.EnsureRawRGBA()
+		}
+		drawMosaicPreview(p, dst, zoom, raw, a, true)
 	}
 }
 
-func drawMosaicPreview(p *ui.Painter, dst ui.Rect, zoom float32, raw *image.RGBA, a imageviewer.Annotation) {
+func drawMosaicPreview(p *ui.Painter, dst ui.Rect, zoom float32, raw *image.RGBA, a imageviewer.Annotation, softBlur bool) {
 	fx0, fy0, fx1, fy1 := a.NormalizedRect()
 	block := a.MosaicBlock
 	if block < 4 {
 		block = imageviewer.DefaultMosaicBlock
 	}
+	if softBlur {
+		block = max(4, block/2)
+	}
 	if raw == nil {
-		// Fallback grid for SVG or missing raw pixels
 		sx0, sy0 := dst.X+fx0*zoom, dst.Y+fy0*zoom
 		sx1, sy1 := dst.X+fx1*zoom, dst.Y+fy1*zoom
-		p.Fill(ui.Rect{X: sx0, Y: sy0, W: sx1 - sx0, H: sy1 - sy0}, ui.RGBA(0x60, 0x60, 0x68, 0.85), 2)
+		r := ui.Rect{X: sx0, Y: sy0, W: sx1 - sx0, H: sy1 - sy0}
+		if softBlur {
+			p.Fill(r, s.RGBA(0x94, 0xA3, 0xB8, 0.72), 4)
+			p.Border(r, s.RGBA(0xFF, 0xFF, 0xFF, 0.45), 1, 4)
+		} else {
+			p.Fill(r, s.RGBA(0x60, 0x60, 0x68, 0.85), 2)
+		}
 		return
 	}
 	b := raw.Bounds()
@@ -756,31 +850,42 @@ func drawMosaicPreview(p *ui.Painter, dst ui.Rect, zoom float32, raw *image.RGBA
 		return
 	}
 
-	// Keep live preview fast even on huge 8K regions
 	step := block
 	for ((x1-x0)/step)*((y1-y0)/step) > 1600 {
 		step *= 2
+	}
+	rad := float32(0)
+	if softBlur {
+		rad = min(6, float32(step)*zoom*0.35)
 	}
 	for by := y0; by < y1; by += step {
 		byEnd := min(by+step, y1)
 		for bx := x0; bx < x1; bx += step {
 			bxEnd := min(bx+step, x1)
-			c := sampleBlockAverage(raw, bx, by, bxEnd, byEnd)
+			col := sampleBlockAverage(raw, bx, by, bxEnd, byEnd)
 			rect := ui.Rect{
 				X: dst.X + float32(bx)*zoom,
 				Y: dst.Y + float32(by)*zoom,
 				W: float32(bxEnd-bx) * zoom,
 				H: float32(byEnd-by) * zoom,
 			}
-			p.Fill(rect, ui.Color{R: c.R, G: c.G, B: c.B, A: c.A}, 0)
+			p.Fill(rect, colorFromRGBA(col), rad)
 		}
+	}
+	if softBlur {
+		outer := ui.Rect{
+			X: dst.X + float32(x0)*zoom,
+			Y: dst.Y + float32(y0)*zoom,
+			W: float32(x1-x0) * zoom,
+			H: float32(y1-y0) * zoom,
+		}
+		p.Border(outer, s.RGBA(255, 255, 255, 0.32), 1, 2)
 	}
 }
 
 func sampleBlockAverage(raw *image.RGBA, x0, y0, x1, y1 int) color.RGBA {
 	var sr, sg, sb, sa uint64
 	var cnt uint64
-	// Sample up to 4x4 grid per block for ultra-fast live preview
 	stepX := max(1, (x1-x0)/4)
 	stepY := max(1, (y1-y0)/4)
 	for y := y0; y < y1; y += stepY {
@@ -798,9 +903,9 @@ func sampleBlockAverage(raw *image.RGBA, x0, y0, x1, y1 int) color.RGBA {
 		return color.RGBA{R: 128, G: 128, B: 128, A: 255}
 	}
 	return color.RGBA{
-		R: uint8((sr + cnt/2) / cnt),
-		G: uint8((sg + cnt/2) / cnt),
-		B: uint8((sb + cnt/2) / cnt),
-		A: uint8((sa + cnt/2) / cnt),
+		R: uint8(sr / cnt),
+		G: uint8(sg / cnt),
+		B: uint8(sb / cnt),
+		A: uint8(sa / cnt),
 	}
 }

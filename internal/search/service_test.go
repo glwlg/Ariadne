@@ -500,6 +500,36 @@ func TestFileSeedResultKeepsFileActions(t *testing.T) {
 	}
 }
 
+func TestSeedResultsSkipMissingReadmeAndRespectDisabledPlugins(t *testing.T) {
+	// Outside a directory with README.md, seedResults must not emit a broken fake README.md entry.
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyDir := t.TempDir()
+	if err := os.Chdir(emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origDir) })
+
+	for _, r := range seedResults() {
+		if r.ID == "file-readme" {
+			t.Fatalf("seedResults should not expose fake README.md outside repo: %#v", r)
+		}
+	}
+
+	// When plugins.Service disables uuid, search must not surface seed plugin-uuid trigger.
+	pluginSvc := plugins.NewService()
+	pluginSvc.ApplyEnabled(map[string]bool{"uuid": false})
+	svc := NewServiceWithState(NewStateStore(""), pluginSvc)
+	resp := svc.Search(context.Background(), "UUID 生成器")
+	for _, r := range resp.Results {
+		if r.ID == "plugin-uuid" || r.ID == "plugin-trigger-uuid" {
+			t.Fatalf("disabled uuid plugin should not appear via seed results: %#v", r)
+		}
+	}
+}
+
 func hasActionKind(result contracts.SearchResult, kind contracts.PreviewActionKind) bool {
 	for _, action := range result.Actions {
 		if action.Kind == kind {

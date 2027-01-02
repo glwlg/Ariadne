@@ -27,7 +27,7 @@ const (
 // DefaultAssociatedExtensions lists image extensions registered under Windows Open With,
 // Default Photo Viewer capabilities, and Explorer right-click menu.
 var DefaultAssociatedExtensions = []string{
-	".png", ".jpg", ".jpeg", ".webp", ".avif",
+	".png", ".jpg", ".jpeg", ".webp", ".avif", ".heic", ".heif",
 	".gif", ".svg", ".bmp", ".ico", ".tif", ".tiff", ".jfif",
 }
 

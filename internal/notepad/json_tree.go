@@ -113,7 +113,7 @@ func parseJSONNode(dec *jsontext.Decoder, path, key string) (*JSONNode, error) {
 				return nil, err
 			}
 			childKey := keyTok.String()
-			childPath := path + "." + childKey
+			childPath := formatJSONChildPath(path, childKey)
 			child, err := parseJSONNode(dec, childPath, childKey)
 			if err != nil {
 				return nil, err
@@ -176,4 +176,28 @@ func parseJSONNode(dec *jsontext.Decoder, path, key string) (*JSONNode, error) {
 	default:
 		return nil, fmt.Errorf("无法解析 JSON 节点: %q", kind)
 	}
+}
+
+func formatJSONChildPath(parentPath, key string) string {
+	if isSimpleJSONPathKey(key) {
+		return parentPath + "." + key
+	}
+	return parentPath + "[" + strconv.Quote(key) + "]"
+}
+
+func isSimpleJSONPathKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' {
+			continue
+		}
+		if i > 0 && c >= '0' && c <= '9' {
+			continue
+		}
+		return false
+	}
+	return true
 }

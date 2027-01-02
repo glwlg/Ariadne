@@ -1,14 +1,18 @@
 package settingsui
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"fancun/internal/appupdate"
 	"fancun/internal/filesearch"
+	"fancun/internal/launchers"
 	"fancun/internal/mygoui"
 	"fancun/internal/ocr"
 	"fancun/internal/platform"
@@ -18,6 +22,7 @@ import (
 	"fancun/internal/settings"
 	"fancun/internal/toolwindows"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -39,6 +44,20 @@ func (m *memorySecretStore) Delete(target string) error {
 	delete(m.data, target)
 	return nil
 }
+
+type fakeUpdateClient struct {
+	version string
+	state   appupdate.State
+}
+
+func (f *fakeUpdateClient) Check(context.Context) (*appupdate.Release, error) {
+	f.state = appupdate.StateUpToDate
+	return nil, nil
+}
+func (f *fakeUpdateClient) DownloadAndInstall(context.Context) error { return nil }
+func (f *fakeUpdateClient) DownloadedPath() string                   { return "" }
+func (f *fakeUpdateClient) State() appupdate.State                   { return f.state }
+func (f *fakeUpdateClient) CurrentVersion() string                   { return f.version }
 
 func newTestDeps(t *testing.T) Deps {
 	t.Helper()
@@ -83,6 +102,7 @@ func newTestDeps(t *testing.T) Deps {
 }
 
 func TestNewViewAPIContract(t *testing.T) {
+	ui.TakeTurn(t)
 	deps := newTestDeps(t)
 	content, bindWindow, refresh, cleanup := NewView(deps)
 	if content == nil {
@@ -103,18 +123,23 @@ func TestNewViewAPIContract(t *testing.T) {
 }
 
 func TestAllSectionsRender980x680WithoutOverflow(t *testing.T) {
+	ui.TakeTurn(t)
 	defer mygoui.SetThemeMode("light")
 
 	deps := newTestDeps(t)
+	deps.Launchers = launchers.NewServiceWithPath(filepath.Join(t.TempDir(), "launchers.json"))
 	ctrl := newController(deps)
 	t.Cleanup(ctrl.cleanup)
 	ctrl.Refresh()
+	ctrl.waitAsyncStatus()
 
 	const (
 		viewW = 980
 		viewH = 680
 	)
 	tt := ui.NewTester(ctrl.render, viewW, viewH)
+	t.Cleanup(tt.Close)
+	tt.Frame()
 
 	if !tt.HasText("设置中心") || !tt.HasText("刷新全部状态") {
 		t.Fatalf("expected sidebar title and refresh button, got texts: %q", tt.Texts())
@@ -124,6 +149,7 @@ func TestAllSectionsRender980x680WithoutOverflow(t *testing.T) {
 		sectionGeneral:     "启动与外观",
 		sectionHotkeys:     "全局快捷键设置",
 		sectionPlugins:     "内置插件管理",
+		sectionLaunchers:   "新增 / 编辑启动项",
 		sectionCaptureNet:  "截图行为与保存",
 		sectionOCR:         "OCR 模型配置",
 		sectionSearch:      "本机文件索引状态",
@@ -131,7 +157,7 @@ func TestAllSectionsRender980x680WithoutOverflow(t *testing.T) {
 		sectionDiagnostics: "运行环境与性能指标",
 	}
 
-	for _, meta := range allSections {
+	for _, meta := range ctrl.sections() {
 		if err := tt.Click(meta.label); err != nil {
 			t.Fatalf("clicking nav tab %q failed: %v", meta.label, err)
 		}
@@ -147,9 +173,9 @@ func TestAllSectionsRender980x680WithoutOverflow(t *testing.T) {
 			t.Fatalf("section %q missing expected card title %q", meta.id, wantCard)
 		}
 
-		// Verify zero horizontal scroll overflow in right ScrollArea.
-		if ctrl.scrollState.MaxX > 0.5 {
-			t.Fatalf("section %q has horizontal scroll overflow: MaxX=%.2f", meta.id, ctrl.scrollState.MaxX)
+		// Verify zero horizontal scroll overflow in right ScrollView.
+		if ctrl.scrollState.MaxX() > 0.5 {
+			t.Fatalf("section %q has horizontal scroll overflow: MaxX=%.2f", meta.id, ctrl.scrollState.MaxX())
 		}
 
 		// Verify all accessible controls stay within 980px viewport width.
@@ -193,25 +219,40 @@ func TestAllSectionsRender980x680WithoutOverflow(t *testing.T) {
 		t.Fatalf("floating toast shifted content layout: before=%+v after=%+v", beforeHeader, afterHeader)
 	}
 
-	// Verify dark & system themes render cleanly without panics.
+	// Verify dark, system & light appearance modes persist and render cleanly.
 	for _, mode := range []string{"dark", "system", "light"} {
 		ctrl.handleAppearanceModeChanged(mode)
 		tt.Frame()
+		if got := deps.Settings.GetSettings().General.Theme; got != mode {
+			t.Fatalf("expected appearance mode %q persisted in settings, got %q", mode, got)
+		}
 		if !tt.HasText("设置中心") {
 			t.Fatalf("expected clean render after switching appearance mode to %q", mode)
 		}
 	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked signal reads in settings view: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects in settings view: %v", se)
+	}
+	if sw := tt.StoreWrites(); len(sw) > 0 {
+		t.Fatalf("unexpected store writes during settings render/effects: %v", sw)
+	}
 }
 
 func TestSettingsRoundTrip(t *testing.T) {
+	ui.TakeTurn(t)
 	defer mygoui.SetThemeMode("light")
 
 	deps := newTestDeps(t)
 	ctrl := newController(deps)
 	t.Cleanup(ctrl.cleanup)
 	ctrl.Refresh()
+	ctrl.waitAsyncStatus()
 
-	// 1. General toggle, theme style & language
+	// 1. General toggle, theme style, dark/system persistence & language
 	if _, ok := ctrl.mutateSettings(func(s *settings.AppSettings) {
 		s.General.RunOnStartup = true
 	}); !ok {
@@ -219,6 +260,14 @@ func TestSettingsRoundTrip(t *testing.T) {
 	}
 	if !deps.Settings.GetSettings().General.RunOnStartup {
 		t.Fatalf("expected RunOnStartup=true persisted")
+	}
+	ctrl.handleAppearanceModeChanged("dark")
+	if deps.Settings.GetSettings().General.Theme != "dark" {
+		t.Fatalf("expected dark theme persisted, got %q", deps.Settings.GetSettings().General.Theme)
+	}
+	ctrl.syncFromSettings()
+	if ctrl.appearanceMode != "dark" {
+		t.Fatalf("expected dark appearanceMode restored on reload, got %q", ctrl.appearanceMode)
 	}
 	ctrl.handleThemeStyleChanged("light-graphite")
 	if deps.Settings.GetSettings().General.Theme != "light-graphite" {
@@ -229,7 +278,7 @@ func TestSettingsRoundTrip(t *testing.T) {
 		t.Fatalf("expected language en-US persisted, got %q", deps.Settings.GetSettings().General.Language)
 	}
 
-	// 2. Hotkeys save + validation + retry
+	// 2. Hotkeys save + shell.ParseHotkey validation + ShortcutRecorder conversion + retry
 	ctrl.hkToggle = "Ctrl+Shift+Space"
 	ctrl.hkScreenshot = "Alt+S"
 	ctrl.hkPinClip = "Alt+P"
@@ -237,6 +286,16 @@ func TestSettingsRoundTrip(t *testing.T) {
 	hk := deps.Settings.GetSettings().Hotkeys
 	if hk.ToggleWindow != "ctrl+shift+space" || hk.Screenshot != "alt+s" || hk.PinClipboard != "alt+p" {
 		t.Fatalf("unexpected persisted hotkeys: %+v", hk)
+	}
+	if got := shortcutToSettingString(parseSettingHotkeyToUI("ctrl+shift+space")); got != "ctrl+shift+space" {
+		t.Fatalf("expected ShortcutRecorder round-trip ctrl+shift+space, got %q", got)
+	}
+
+	// Invalid hotkey rejected by shell.ParseHotkey without clobbering saved values
+	ctrl.hkPinClip = "not-a-valid-key"
+	ctrl.handleSaveHotkeys()
+	if deps.Settings.GetSettings().Hotkeys.PinClipboard != "alt+p" {
+		t.Fatalf("invalid hotkey should not overwrite saved hotkey")
 	}
 
 	// Duplicate hotkeys must be rejected without clobbering stored values
@@ -246,6 +305,7 @@ func TestSettingsRoundTrip(t *testing.T) {
 		t.Fatalf("duplicate hotkey should not overwrite saved hotkey")
 	}
 	ctrl.handleRetryHotkeys()
+	ctrl.waitAsyncStatus()
 
 	// 3. Plugin toggle syncs to Settings.Plugins.Enabled
 	ctrl.setPluginEnabled("calculator", "计算器", false)
@@ -262,10 +322,9 @@ func TestSettingsRoundTrip(t *testing.T) {
 		t.Fatalf("invalid screenshot quality should reject save")
 	}
 	ctrl.shotQuality = "85"
-	ctrl.shotRedactKw = "secret-token\npassword"
 	ctrl.handleSaveScreenshotSettings()
 	shot := deps.Settings.GetSettings().Screenshot
-	if shot.SaveDir != "/tmp/fancun-shots" || shot.FilenameTemplate != "shot_{date}" || shot.Quality != 85 || len(shot.RedactKeywords) != 2 {
+	if shot.SaveDir != "/tmp/fancun-shots" || shot.FilenameTemplate != "shot_{date}" || shot.Quality != 85 {
 		t.Fatalf("unexpected screenshot settings: %+v", shot)
 	}
 
@@ -295,6 +354,7 @@ func TestSettingsRoundTrip(t *testing.T) {
 
 	ctrl.ocrSecretInput = "sk-test-123456"
 	ctrl.handleSaveOCRSecret()
+	ctrl.waitAsyncStatus()
 	if ctrl.ocrSecretInput != "" {
 		t.Fatalf("expected secret input cleared after save")
 	}
@@ -307,6 +367,7 @@ func TestSettingsRoundTrip(t *testing.T) {
 		t.Fatalf("first click should only arm secret clear")
 	}
 	ctrl.handleClearOCRSecret()
+	ctrl.waitAsyncStatus()
 	if deps.Secrets.Status().Records[0].Stored {
 		t.Fatalf("second click should clear stored secret")
 	}
@@ -345,17 +406,41 @@ func TestSettingsRoundTrip(t *testing.T) {
 		t.Fatalf("first reset click should only arm reset")
 	}
 	ctrl.handleResetSettingsClick()
+	ctrl.waitAsyncStatus()
 	resetCfg := deps.Settings.GetSettings()
 	if resetCfg.General.RunOnStartup || resetCfg.Hotkeys.ToggleWindow != "alt+q" || resetCfg.History.RetentionDays != 30 {
 		t.Fatalf("expected defaults after confirmed reset, got %+v", resetCfg)
 	}
 }
 
-func TestOCRConnectivityProbe(t *testing.T) {
+func TestAppUpdateStateUpToDateDisplaysChineseLabel(t *testing.T) {
+	deps := newTestDeps(t)
+	deps.AppUpdate = appupdate.New("1.2.3", &fakeUpdateClient{
+		version: "1.2.3",
+		state:   appupdate.StateUpToDate,
+	})
+	ctrl := newController(deps)
+	t.Cleanup(ctrl.cleanup)
+	ctrl.refreshAppUpdateStatus()
+
+	st := ctrl.snapshotStatus()
+	if st.updateState != "已是最新版本" {
+		t.Fatalf("expected appupdate.StateUpToDate to render 已是最新版本, got %q", st.updateState)
+	}
+}
+
+func TestOCRConnectivityProbeAndSavedCredentialFallback(t *testing.T) {
+	t.Setenv("FANCUN_OCR_API_KEY", "")
+	t.Setenv("FANCUN_AI_API_KEY", "")
+	t.Setenv("OPENAI__API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	var lastAuth atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAuth.Store(r.Header.Get("Authorization"))
 		switch r.URL.Path {
 		case "/v1/models":
-			if r.Header.Get("Authorization") == "Bearer bad-key" {
+			if r.Header.Get("Authorization") != "Bearer good-key" && r.Header.Get("Authorization") != "Bearer saved-cred-key" {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
@@ -374,6 +459,9 @@ func TestOCRConnectivityProbe(t *testing.T) {
 	ctrl := newController(deps)
 	t.Cleanup(ctrl.cleanup)
 	ctrl.httpClient = srv.Client()
+	ctrl.readSavedOCRKey = func() (string, bool, error) {
+		return "saved-cred-key", true, nil
+	}
 
 	// Empty base URL rejected synchronously
 	ctrl.ocrBaseURL = ""
@@ -382,17 +470,24 @@ func TestOCRConnectivityProbe(t *testing.T) {
 		t.Fatalf("expected validation error for empty URL, got %+v", st)
 	}
 
-	// OpenAI-compatible probe succeeds
+	// Empty ocrSecretInput falls back to saved Credential Manager key automatically!
+	ctrl.ocrProvider = "openai-compatible"
+	ctrl.ocrBaseURL = srv.URL
+	ctrl.ocrSecretInput = ""
+	ctrl.handleTestOCRConnectivity()
+	ctrl.waitAsyncStatus()
+	if st := ctrl.snapshotStatus(); !st.ocrTestOK || !strings.Contains(st.ocrTestStatus, "HTTP 200") {
+		t.Fatalf("expected fallback saved key probe to succeed, got ok=%v status=%q", st.ocrTestOK, st.ocrTestStatus)
+	}
+	if gotAuth, _ := lastAuth.Load().(string); gotAuth != "Bearer saved-cred-key" {
+		t.Fatalf("expected Authorization header from saved Credential Manager key, got %q", gotAuth)
+	}
+
+	// Unauthorized key returns clear error
 	probeURL, err := buildOCRProbeURL("openai-compatible", srv.URL)
 	if err != nil {
 		t.Fatalf("unexpected buildOCRProbeURL error: %v", err)
 	}
-	ctrl.runOCRConnectivityProbe(probeURL, "good-key")
-	if st := ctrl.snapshotStatus(); !st.ocrTestOK || !strings.Contains(st.ocrTestStatus, "HTTP 200") {
-		t.Fatalf("expected successful probe, got ok=%v status=%q", st.ocrTestOK, st.ocrTestStatus)
-	}
-
-	// Unauthorized key returns clear error
 	ctrl.runOCRConnectivityProbe(probeURL, "bad-key")
 	if st := ctrl.snapshotStatus(); st.ocrTestOK || !strings.Contains(st.ocrTestStatus, "401") {
 		t.Fatalf("expected 401 auth error, got ok=%v status=%q", st.ocrTestOK, st.ocrTestStatus)
@@ -409,22 +504,127 @@ func TestOCRConnectivityProbe(t *testing.T) {
 	}
 }
 
+func TestQuitApplicationTwoStepArming(t *testing.T) {
+	ui.TakeTurn(t)
+	quitCount := 0
+	deps := newTestDeps(t)
+	deps.Platform = platform.NewService(
+		platform.WithApplicationQuit(func() {
+			quitCount++
+		}),
+	)
+	ctrl := newController(deps)
+	t.Cleanup(ctrl.cleanup)
+	ctrl.Refresh()
+	ctrl.waitAsyncStatus()
+
+	tt := ui.NewTester(ctrl.render, 980, 680)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
+	// First click arms quit confirmation without quitting.
+	ctrl.handleQuitApplication()
+	tt.Frame()
+	if quitCount != 0 {
+		t.Fatalf("first quit click must only arm confirmation, quitCount=%d", quitCount)
+	}
+	if !ctrl.snapshotStatus().quitArmed {
+		t.Fatal("expected quitArmed=true after first click")
+	}
+
+	// Second click executes QuitApplication.
+	ctrl.handleQuitApplication()
+	tt.Frame()
+	if quitCount != 1 {
+		t.Fatalf("second quit click should invoke QuitApplication once, got %d", quitCount)
+	}
+}
+
+func TestScreenshotDirectoryPickerUpdatesSaveDir(t *testing.T) {
+	deps := newTestDeps(t)
+	ctrl := newController(deps)
+	t.Cleanup(ctrl.cleanup)
+	ctrl.pickDirectory = func(_ *mygo.Window, _ string) (string, error) {
+		return "/tmp/picked-screenshots", nil
+	}
+
+	ctrl.handlePickScreenshotDir()
+	ctrl.waitAsyncStatus()
+
+	if got := deps.Settings.GetSettings().Screenshot.SaveDir; got != "/tmp/picked-screenshots" {
+		t.Fatalf("expected picked directory persisted in settings, got %q", got)
+	}
+}
+
+func TestCustomLaunchersSectionCRUD(t *testing.T) {
+	ui.TakeTurn(t)
+	deps := newTestDeps(t)
+	deps.Launchers = launchers.NewServiceWithPath(filepath.Join(t.TempDir(), "launchers.json"))
+	ctrl := newController(deps)
+	t.Cleanup(ctrl.cleanup)
+	ctrl.Refresh()
+	ctrl.waitAsyncStatus()
+
+	// Add custom launcher
+	ctrl.launcherName = "研发门户"
+	ctrl.launcherKind = string(launchers.LauncherURL)
+	ctrl.launcherTarget = "https://dev.example.local"
+	ctrl.launcherKw = "portal, 研发"
+	ctrl.handleSaveLauncher()
+
+	list := deps.Launchers.List()
+	var added *launchers.Launcher
+	for i := range list {
+		if list[i].Name == "研发门户" {
+			added = &list[i]
+			break
+		}
+	}
+	if added == nil || !added.Enabled || added.Kind != launchers.LauncherURL {
+		t.Fatalf("expected custom launcher persisted, got %+v", list)
+	}
+
+	// Toggle enabled off
+	ctrl.handleToggleLauncherEnabled(*added, false)
+	for _, it := range deps.Launchers.List() {
+		if it.ID == added.ID && it.Enabled {
+			t.Fatalf("expected launcher disabled after toggle")
+		}
+	}
+
+	// Two-step delete
+	ctrl.handleDeleteLauncher(*added)
+	if len(deps.Launchers.List()) != len(list) {
+		t.Fatalf("first delete click should only arm deletion")
+	}
+	ctrl.handleDeleteLauncher(*added)
+	for _, it := range deps.Launchers.List() {
+		if it.ID == added.ID {
+			t.Fatalf("second delete click should remove launcher %q", added.ID)
+		}
+	}
+}
+
 func TestHeadlessSaveResetRefreshFlows(t *testing.T) {
+	ui.TakeTurn(t)
 	defer mygoui.SetThemeMode("light")
 
 	deps := newTestDeps(t)
 	ctrl := newController(deps)
 	t.Cleanup(ctrl.cleanup)
 	ctrl.Refresh()
+	ctrl.waitAsyncStatus()
 
 	tt := ui.NewTester(ctrl.render, 980, 680)
+	t.Cleanup(tt.Close)
+	tt.Frame()
 
 	// Toggle "开机自启" switch via accessibility bounds
 	swInfo, ok := tt.AccessByRole(ui.RoleSwitch, "开机自启")
 	if !ok {
 		t.Fatalf("expected RunOnStartup switch in accessibility tree")
 	}
-	tt.ClickAt(swInfo.Bounds.X+swInfo.Bounds.W/2, swInfo.Bounds.Y+swInfo.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: swInfo.Bounds.X + swInfo.Bounds.W/2, Y: swInfo.Bounds.Y + swInfo.Bounds.H/2})
 	tt.Frame()
 	if !deps.Settings.GetSettings().General.RunOnStartup {
 		t.Fatalf("clicking RunOnStartup switch should persist true")

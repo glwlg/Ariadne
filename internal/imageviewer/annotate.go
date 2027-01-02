@@ -2,11 +2,17 @@ package imageviewer
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"math"
+	"os"
+	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
@@ -21,6 +27,7 @@ const (
 	ToolCircle
 	ToolArrow
 	ToolMosaic
+	ToolBlur
 )
 
 // Label returns the user-facing Chinese label for the tool.
@@ -34,6 +41,8 @@ func (t AnnotationTool) Label() string {
 		return "箭头"
 	case ToolMosaic:
 		return "马赛克"
+	case ToolBlur:
+		return "模糊"
 	default:
 		return "浏览"
 	}
@@ -85,12 +94,13 @@ func (a Annotation) NormalizedRect() (float32, float32, float32, float32) {
 	return x0, y0, x1, y1
 }
 
-// AnnotationStack holds an ordered list of annotations with Undo and Clear support.
+// AnnotationStack holds an ordered list of annotations with Undo, Redo, and Clear support.
 type AnnotationStack struct {
 	Items []Annotation
+	redo  []Annotation
 }
 
-// Add appends a valid annotation to the stack.
+// Add appends a valid annotation to the stack and clears any redo history.
 func (s *AnnotationStack) Add(a Annotation) {
 	if a.Tool == ToolNone || a.IsDegenerate() {
 		return
@@ -105,20 +115,45 @@ func (s *AnnotationStack) Add(a Annotation) {
 		a.Color = PaletteColors[0]
 	}
 	s.Items = append(s.Items, a)
+	s.redo = s.redo[:0]
 }
 
-// Undo removes the most recent annotation, reporting whether one was removed.
+// Undo removes the most recent annotation and pushes it onto the redo stack.
 func (s *AnnotationStack) Undo() bool {
 	if len(s.Items) == 0 {
 		return false
 	}
+	last := s.Items[len(s.Items)-1]
 	s.Items = s.Items[:len(s.Items)-1]
+	s.redo = append(s.redo, last)
 	return true
 }
 
-// Clear removes all annotations.
+// Redo re-applies the most recently undone annotation.
+func (s *AnnotationStack) Redo() bool {
+	if len(s.redo) == 0 {
+		return false
+	}
+	last := s.redo[len(s.redo)-1]
+	s.redo = s.redo[:len(s.redo)-1]
+	s.Items = append(s.Items, last)
+	return true
+}
+
+// CanRedo reports whether there is at least one undone annotation available to redo.
+func (s *AnnotationStack) CanRedo() bool {
+	return len(s.redo) > 0
+}
+
+// RedoLen returns the number of annotations on the redo stack.
+func (s *AnnotationStack) RedoLen() int {
+	return len(s.redo)
+}
+
+// Clear removes all annotations and resets redo history.
 func (s *AnnotationStack) Clear() {
 	s.Items = s.Items[:0]
+	s.redo = s.redo[:0]
 }
 
 // Len returns the number of annotations.
@@ -154,6 +189,8 @@ func RenderAnnotated(base image.Image, anns []Annotation) *image.RGBA {
 		switch a.Tool {
 		case ToolMosaic:
 			applyMosaic(dst, a)
+		case ToolBlur:
+			applyBlur(dst, a)
 		case ToolRect:
 			drawRoundedRectOutline(dst, a, sw, col)
 		case ToolCircle:
@@ -274,6 +311,70 @@ func applyMosaic(dst *image.RGBA, a Annotation) {
 					row[o+2] = bl
 					row[o+3] = al
 				}
+			}
+		}
+	}
+}
+
+// applyBlur applies a smooth 2-pass separable box blur (Gaussian approximation) over the annotated region.
+func applyBlur(dst *image.RGBA, a Annotation) {
+	b := dst.Bounds()
+	fx0, fy0, fx1, fy1 := a.NormalizedRect()
+	x0 := clampInt(int(math.Floor(float64(fx0))), b.Min.X, b.Max.X)
+	y0 := clampInt(int(math.Floor(float64(fy0))), b.Min.Y, b.Max.Y)
+	x1 := clampInt(int(math.Ceil(float64(fx1))), b.Min.X, b.Max.X)
+	y1 := clampInt(int(math.Ceil(float64(fy1))), b.Min.Y, b.Max.Y)
+	w, h := x1-x0, y1-y0
+	if w <= 1 || h <= 1 {
+		return
+	}
+	radius := max(4, a.MosaicBlock/2)
+	if radius > 24 {
+		radius = 24
+	}
+	tmp := make([]uint8, w*h*4)
+	for pass := 0; pass < 2; pass++ {
+		// Horizontal pass: dst -> tmp
+		for y := 0; y < h; y++ {
+			row := dst.Pix[(y0+y)*dst.Stride:]
+			for x := 0; x < w; x++ {
+				lx0 := max(0, x-radius)
+				lx1 := min(w-1, x+radius)
+				var sr, sg, sb, sa uint64
+				cnt := uint64(lx1 - lx0 + 1)
+				for sx := lx0; sx <= lx1; sx++ {
+					o := (x0 + sx) * 4
+					sr += uint64(row[o])
+					sg += uint64(row[o+1])
+					sb += uint64(row[o+2])
+					sa += uint64(row[o+3])
+				}
+				to := (y*w + x) * 4
+				tmp[to] = uint8((sr + cnt/2) / cnt)
+				tmp[to+1] = uint8((sg + cnt/2) / cnt)
+				tmp[to+2] = uint8((sb + cnt/2) / cnt)
+				tmp[to+3] = uint8((sa + cnt/2) / cnt)
+			}
+		}
+		// Vertical pass: tmp -> dst
+		for x := 0; x < w; x++ {
+			for y := 0; y < h; y++ {
+				ly0 := max(0, y-radius)
+				ly1 := min(h-1, y+radius)
+				var sr, sg, sb, sa uint64
+				cnt := uint64(ly1 - ly0 + 1)
+				for sy := ly0; sy <= ly1; sy++ {
+					to := (sy*w + x) * 4
+					sr += uint64(tmp[to])
+					sg += uint64(tmp[to+1])
+					sb += uint64(tmp[to+2])
+					sa += uint64(tmp[to+3])
+				}
+				do := (y0+y)*dst.Stride + (x0+x)*4
+				dst.Pix[do] = uint8((sr + cnt/2) / cnt)
+				dst.Pix[do+1] = uint8((sg + cnt/2) / cnt)
+				dst.Pix[do+2] = uint8((sb + cnt/2) / cnt)
+				dst.Pix[do+3] = uint8((sa + cnt/2) / cnt)
 			}
 		}
 	}
@@ -536,6 +637,180 @@ func EncodePNG(img image.Image) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// EncodeJPEG composites img onto an opaque white background and encodes it as JPEG bytes.
+func EncodeJPEG(img image.Image, quality int) ([]byte, error) {
+	if img == nil {
+		return nil, errors.New("imageviewer: nil image")
+	}
+	if quality <= 0 || quality > 100 {
+		quality = 92
+	}
+	rgba := ToRGBA(img)
+	b := rgba.Bounds()
+	for i := 0; i < len(rgba.Pix); i += 4 {
+		a := uint16(rgba.Pix[i+3])
+		if a < 255 {
+			inv := 255 - a
+			rgba.Pix[i] = uint8(min(255, int(rgba.Pix[i])+int(inv)))
+			rgba.Pix[i+1] = uint8(min(255, int(rgba.Pix[i+1])+int(inv)))
+			rgba.Pix[i+2] = uint8(min(255, int(rgba.Pix[i+2])+int(inv)))
+			rgba.Pix[i+3] = 255
+		}
+	}
+	_ = b
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, rgba, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// ImageMeta holds file and EXIF metadata displayed in the viewer's info popover.
+type ImageMeta struct {
+	Path        string
+	Format      string
+	Width       int
+	Height      int
+	FileSize    int64
+	ModTime     time.Time
+	Megapixels  string
+	AspectRatio string
+	Orientation string
+	CameraMake  string
+	CameraModel string
+	DateTime    string
+	Software    string
+	FrameCount  int
+}
+
+// ExtractImageMeta gathers filesystem stats and lightweight JPEG EXIF tags without external deps.
+func ExtractImageMeta(path string, dec *DecodedImage) ImageMeta {
+	meta := ImageMeta{Path: path}
+	if dec != nil {
+		meta.Format = dec.Format
+		meta.Width = dec.Width
+		meta.Height = dec.Height
+		meta.FileSize = dec.FileSize
+		meta.FrameCount = dec.FrameCount()
+	}
+	if meta.Width > 0 && meta.Height > 0 {
+		mp := float64(meta.Width*meta.Height) / 1e6
+		if mp >= 0.1 {
+			meta.Megapixels = fmt.Sprintf("%.2f MP", mp)
+		} else {
+			meta.Megapixels = fmt.Sprintf("%d px", meta.Width*meta.Height)
+		}
+		g := gcdInt(meta.Width, meta.Height)
+		if g > 0 {
+			meta.AspectRatio = fmt.Sprintf("%d:%d", meta.Width/g, meta.Height/g)
+		}
+	}
+	if path != "" {
+		if info, err := os.Stat(path); err == nil {
+			meta.FileSize = info.Size()
+			meta.ModTime = info.ModTime()
+		}
+		if f, err := os.Open(path); err == nil {
+			head := make([]byte, 64*1024)
+			n, _ := f.Read(head)
+			_ = f.Close()
+			if n > 16 {
+				parseJPEGExifSummary(head[:n], &meta)
+			}
+		}
+	}
+	return meta
+}
+
+func gcdInt(a, b int) int {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+func parseJPEGExifSummary(jpg []byte, meta *ImageMeta) {
+	if len(jpg) < 4 || jpg[0] != 0xff || jpg[1] != 0xd8 {
+		return
+	}
+	for i := 2; i+4 <= len(jpg); {
+		if jpg[i] != 0xff {
+			return
+		}
+		marker := jpg[i+1]
+		size := int(binary.BigEndian.Uint16(jpg[i+2 : i+4]))
+		if marker == 0xda || size < 2 || i+2+size > len(jpg) {
+			return
+		}
+		seg := jpg[i+4 : i+2+size]
+		if marker == 0xe1 && len(seg) > 14 && string(seg[:6]) == "Exif\x00\x00" {
+			t := seg[6:]
+			var bo binary.ByteOrder
+			switch string(t[:2]) {
+			case "II":
+				bo = binary.LittleEndian
+			case "MM":
+				bo = binary.BigEndian
+			default:
+				return
+			}
+			ifd := int(bo.Uint32(t[4:8]))
+			if ifd < 8 || ifd+2 > len(t) {
+				return
+			}
+			readASCII := func(cnt uint32, valOff int) string {
+				if cnt == 0 || cnt > 256 {
+					return ""
+				}
+				start := valOff
+				if cnt > 4 {
+					if valOff+4 > len(t) {
+						return ""
+					}
+					start = int(bo.Uint32(t[valOff : valOff+4]))
+				}
+				if start < 0 || start+int(cnt) > len(t) {
+					return ""
+				}
+				return strings.TrimSpace(strings.TrimRight(string(t[start:start+int(cnt)]), "\x00"))
+			}
+			n := int(bo.Uint16(t[ifd : ifd+2]))
+			for e := ifd + 2; e+12 <= len(t) && n > 0; e, n = e+12, n-1 {
+				tag := bo.Uint16(t[e : e+2])
+				typ := bo.Uint16(t[e+2 : e+4])
+				cnt := bo.Uint32(t[e+4 : e+8])
+				switch tag {
+				case 0x010F: // Make
+					if typ == 2 {
+						meta.CameraMake = readASCII(cnt, e+8)
+					}
+				case 0x0110: // Model
+					if typ == 2 {
+						meta.CameraModel = readASCII(cnt, e+8)
+					}
+				case 0x0131: // Software
+					if typ == 2 {
+						meta.Software = readASCII(cnt, e+8)
+					}
+				case 0x0132: // DateTime
+					if typ == 2 {
+						meta.DateTime = readASCII(cnt, e+8)
+					}
+				case 0x0112: // Orientation
+					if typ == 3 {
+						o := int(bo.Uint16(t[e+8 : e+10]))
+						if o >= 1 && o <= 8 {
+							meta.Orientation = fmt.Sprintf("%d", o)
+						}
+					}
+				}
+			}
+			return
+		}
+		i += 2 + size
+	}
 }
 
 // clipboardWriteFn allows unit tests to intercept clipboard writes cleanly.

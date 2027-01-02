@@ -206,3 +206,117 @@ func TestBundledRuntimeSmoke(t *testing.T) {
 		t.Fatalf("real receiver did not stop: %+v", result)
 	}
 }
+
+func TestReceiverConfigEscapesQuotesAndNewlines(t *testing.T) {
+	cfg := formatReceiverConfig("Studio \"Main\"\\Lab\nInjected\r\nLine")
+	if strings.Count(cfg, "\n") != 1 {
+		t.Fatalf("receiver.conf must be a single line, got %q", cfg)
+	}
+	want := "n \"Studio \\\"Main\\\"\\\\Lab Injected Line\"\n"
+	if cfg != want {
+		t.Fatalf("unexpected receiver.conf escaping: got %q want %q", cfg, want)
+	}
+}
+
+func TestCustomReceiverNamePersistsAndTriggersStatusHandler(t *testing.T) {
+	s := testService(t, "listen")
+	updates := make(chan Status, 8)
+	unsub := s.RegisterStatusHandler(func(st Status) {
+		select {
+		case updates <- st:
+		default:
+		}
+	})
+	defer unsub()
+
+	if res := s.SetReceiverName("   "); res.OK {
+		t.Fatal("empty receiver name must be rejected")
+	}
+	if res := s.SetReceiverName("Desk \"Pro\"\nAirPlay"); !res.OK {
+		t.Fatalf("failed to set custom receiver name: %+v", res)
+	}
+	if got := s.Status().ReceiverName; got != `Desk "Pro" AirPlay` {
+		t.Fatalf("unexpected sanitized receiver name: %q", got)
+	}
+	reloaded := newService(s.runtimeDir, s.dataDir)
+	if got := reloaded.Status().ReceiverName; got != `Desk "Pro" AirPlay` {
+		t.Fatalf("custom receiver name was not persisted: %q", got)
+	}
+
+	if res := s.Start(); !res.OK {
+		t.Fatalf("start failed: %+v", res)
+	}
+	confBytes, err := os.ReadFile(filepath.Join(s.dataDir, "receiver.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(confBytes) != "n \"Desk \\\"Pro\\\" AirPlay\"\n" {
+		t.Fatalf("receiver.conf did not escape custom name: %q", string(confBytes))
+	}
+
+	select {
+	case st := <-updates:
+		if st.ReceiverName == "" {
+			t.Fatalf("expected valid status push update, got %+v", st)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected RegisterStatusHandler to receive push updates")
+	}
+}
+
+func TestCappedLogWriterBoundsFileSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "uxplay.log")
+	w, err := newCappedLogWriter(path, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		if _, err := fmt.Fprintf(w, "line-%04d: airplay video frame debug payload\n", i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() > 2048 {
+		t.Fatalf("log file exceeded cap: got %d bytes, max 2048", info.Size())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "line-0199:") {
+		t.Fatalf("rotated log lost newest lines: %q", string(raw))
+	}
+}
+
+func TestUnsupportedPlatformMessaging(t *testing.T) {
+	s := newService(t.TempDir(), t.TempDir())
+	s.unsupportedPlatform = true
+
+	st := s.Status()
+	if st.Ready || st.ControlReady || !st.UnsupportedPlatform {
+		t.Fatalf("expected unsupported platform status, got %+v", st)
+	}
+	if st.StateLabel() != "当前仅支持 Windows" {
+		t.Fatalf("unexpected state label: %q", st.StateLabel())
+	}
+	for _, res := range []struct {
+		name string
+		msg  string
+		ok   bool
+	}{
+		{"Start", s.Start().Message, s.Start().OK},
+		{"OpenControl", s.OpenControl().Message, s.OpenControl().OK},
+		{"status", s.Execute("status").Message, s.Execute("status").OK},
+		{"firewall", s.Execute("firewall").Message, s.Execute("firewall").OK},
+	} {
+		if res.ok || !strings.Contains(res.msg, unsupportedPlatformMsg) {
+			t.Fatalf("%s should report unsupported platform clearly, got ok=%v msg=%q", res.name, res.ok, res.msg)
+		}
+	}
+}

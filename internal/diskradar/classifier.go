@@ -79,6 +79,7 @@ func IsProtectedPath(path string) (bool, string) {
 		return true, "系统根目录"
 	}
 
+	hasDriveLetter := len(norm) >= 2 && isASCIIAlpha(norm[0]) && norm[1] == ':'
 	onSysDrive := isSystemDrive(norm)
 
 	// Volume-wide reserved OS directories (protected on every drive)
@@ -87,7 +88,19 @@ func IsProtectedPath(path string) (bool, string) {
 		return true, "系统保留目录"
 	}
 
-	// OS installation directories & user profile root: ONLY protected on the system drive (C:\)
+	// macOS / Linux system root directories (non-drive-letter POSIX roots)
+	if !hasDriveLetter {
+		switch segments[0] {
+		case "system", "library", "usr", "etc", "applications", "bin", "sbin", "boot", "dev", "proc", "sys":
+			return true, "系统目录"
+		case "home":
+			if len(segments) <= 2 {
+				return true, "用户主目录"
+			}
+		}
+	}
+
+	// OS installation directories & user profile root: ONLY protected on the system drive (C:\ or /)
 	if onSysDrive {
 		switch segments[0] {
 		case "windows":
@@ -131,23 +144,48 @@ func IsProtectedPath(path string) (bool, string) {
 		}
 	}
 
-	// Protect VCS, SSH, GPG, and config directories/files
-	for _, seg := range segments {
+	// Protect VCS, SSH, GPG, and user/project config directories/files.
+	// Skip locking `config`/`configs` inside build/dependency/cache output trees (e.g.
+	// build/config, dist/config, target/debug/.../config, node_modules/.../config)
+	// to avoid false-positive locking of cleanable build artifacts.
+	for i, seg := range segments {
 		switch seg {
 		case ".git", ".ssh", ".gnupg":
 			return true, "版本控制或安全密钥目录"
 		case ".config", "config", "configs":
-			return true, "配置目录"
+			if !hasBuildOrCacheAncestor(segments[:i]) {
+				return true, "配置目录"
+			}
 		case "config.json":
-			return true, "配置文件"
+			if !hasBuildOrCacheAncestor(segments[:i]) {
+				return true, "配置文件"
+			}
 		default:
-			if strings.HasSuffix(seg, ".config") {
+			if strings.HasSuffix(seg, ".config") && !hasBuildOrCacheAncestor(segments[:i]) {
 				return true, "配置文件"
 			}
 		}
 	}
 
 	return false, ""
+}
+
+func hasBuildOrCacheAncestor(ancestors []string) bool {
+	for _, seg := range ancestors {
+		switch seg {
+		case "node_modules", "target", "build", "dist", "out",
+			".next", ".nuxt", "obj", "__pycache__",
+			".pytest_cache", ".mypy_cache", ".ruff_cache",
+			".gradle", "cache", "caches", "go-build",
+			"npm-cache", "pnpm-store", ".pnpm-store", "vendor":
+			return true
+		default:
+			if strings.HasPrefix(seg, "cmake-build-") || strings.HasPrefix(seg, "build-") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func containsSubseq(haystack, needle []string) bool {

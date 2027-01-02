@@ -13,6 +13,7 @@ import (
 
 const (
 	seeMaskNoCloseProcess = 0x00000040
+	swHide                = 0
 	swShowNormal          = 1
 	waitTimeout           = 0x00000102
 )
@@ -40,7 +41,17 @@ type shellExecuteInfo struct {
 	hProcess     windows.Handle
 }
 
+// RunasWait launches file elevated via UAC with a visible window and waits for completion.
 func RunasWait(file string, args []string) error {
+	return runasWaitWithShow(file, args, shellExecuteShowCommand())
+}
+
+// RunasWaitHidden launches a silent elevated helper via UAC using SW_HIDE and waits for completion.
+func RunasWaitHidden(file string, args []string) error {
+	return runasWaitWithShow(file, args, shellExecuteHiddenShowCommand())
+}
+
+func runasWaitWithShow(file string, args []string, nShow int32) error {
 	file = strings.TrimSpace(file)
 	if file == "" {
 		return fmt.Errorf("缺少程序路径")
@@ -63,7 +74,7 @@ func RunasWait(file string, args []string) error {
 		lpVerb:       verbPtr,
 		lpFile:       filePtr,
 		lpParameters: paramsPtr,
-		nShow:        shellExecuteShowCommand(),
+		nShow:        nShow,
 	}
 	ret, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&info)))
 	if ret == 0 {
@@ -102,6 +113,10 @@ func shellExecuteMask() uint32 {
 
 func shellExecuteShowCommand() int32 {
 	return swShowNormal
+}
+
+func shellExecuteHiddenShowCommand() int32 {
+	return swHide
 }
 
 func commandLine(args []string) string {

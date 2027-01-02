@@ -1,24 +1,28 @@
 package apitestingui
 
 import (
+	"context"
 	"fmt"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"fancun/internal/apitesting"
 	"fancun/internal/mygoui"
+	"fancun/internal/mygoui/lucide"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/code"
-	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/layout"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/nav"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
+	"github.com/egoist/mygo/ui/editor"
+	"github.com/egoist/mygo/ui/syntax"
+)
+
+const (
+	sidebarTabCollections = iota
+	sidebarTabHistory
 )
 
 const (
@@ -28,13 +32,17 @@ const (
 	editorTabAuth
 	editorTabAssertions
 	editorTabEnv
+	editorTabSettings
 	editorTabGitIO
 )
 
 const (
 	respTabBody = iota
 	respTabHeaders
+	respTabTiming
+	respTabSent
 	respTabAssertions
+	respTabSSE
 	respTabRunner
 )
 
@@ -44,124 +52,174 @@ type Deps struct {
 	CopyText func(string) bool
 }
 
-type kvRow struct {
-	ID      string
-	Enabled bool
-	Key     string
-	Value   string
-	Type    string
-	Secret  bool
-}
-
-type runnerRow struct {
-	RequestID  string
-	Method     string
-	Name       string
-	OK         bool
-	StatusCode int
-	StatusText string
-	DurationMs int64
-	Passed     int
-	Failed     int
-	Error      string
-}
-
 type workbench struct {
 	deps   Deps
 	toasts mygoui.ToastQueue
 
 	mu                sync.Mutex
+	noUIMu            sync.Mutex
 	win               *mygo.Window
+	ctx               *ui.Context
 	closed            bool
 	status            apitesting.Status
 	draft             *apitesting.Collection
 	activeCollection  string
 	activeRequest     string
 	activeEnv         string
-	activeEditorTab   int
-	activeRespTab     int
 	dirty             bool
 	runningReq        bool
-	runningStartedAt  time.Time
 	activeRunID       string
-	pollStop          chan struct{}
 	runningCollection bool
+	batchCancel       context.CancelFunc
 	gitBusy           bool
 	ioBusy            bool
 	responses         map[string]apitesting.RunResult
+	sseHistory        map[string][]sseEventItem
 	runnerResult      *apitesting.CollectionRunResult
 	gitStatus         *apitesting.GitStatus
-	editorRev         uint64
-	respRev           uint64
 
-	// UI-thread buffers synchronized from model revisions inside render().
-	syncedEditorRev uint64
-	syncedRespRev   uint64
+	// Native file/folder dialog hooks (overridable in tests)
+	pickOpenFile func(opts mygo.OpenDialogOptions) ([]string, error)
+	pickSaveFile func(opts mygo.SaveDialogOptions) (string, error)
 
-	uiCollectionID    string
-	uiEnvID           string
-	uiFilterQuery     string
-	uiEditorTab       int
-	uiRespTab         int
-	uiMethod          string
-	uiURL             string
-	uiReqName         string
-	uiReqFolder       string
-	uiParamsText      string
-	uiHeadersText     string
-	uiParamRows       []kvRow
-	uiHeaderRows      []kvRow
-	uiParamsBulk      bool
-	uiHeadersBulk     bool
-	uiBodyMode        string
-	uiBodyText        string
-	uiGraphQLVarsText string
-	uiAuthType        string
-	uiAuthToken       string
-	uiAuthUser        string
-	uiAuthPass        string
-	uiAuthKey         string
-	uiAuthVal         string
-	uiAuthIn          string
-	uiAssertionsText  string
-	uiVarExtractsText string
+	// Layout & Navigation Signals
+	sidebarWidthSig   *ui.Signal[float32]
+	editorSplitPctSig *ui.Signal[float32]
+	sidebarTabSig     *ui.Signal[int]
+	editorTabSig      *ui.Signal[int]
+	respTabSig        *ui.Signal[int]
 
-	uiEnvName     string
-	uiEnvVarsText string
-	uiColVarsText string
-	uiEnvVarRows  []kvRow
-	uiColVarRows  []kvRow
-	uiEnvVarsBulk bool
-	uiColVarsBulk bool
+	// Collection / Tree / History Signals
+	collectionsSig       *ui.Signal[[]apitesting.Collection]
+	activeCollectionSig  *ui.Signal[string]
+	colSelectIDSig       *ui.Signal[string]
+	activeRequestSig     *ui.Signal[string]
+	activeEnvSig         *ui.Signal[string]
+	draftRequestsSig     *ui.Signal[[]apitesting.Request]
+	draftEnvsSig         *ui.Signal[[]apitesting.Environment]
+	dirtySig             *ui.Signal[bool]
+	filterQuerySig       *ui.Signal[string]
+	treeExpandedSet      *ui.Set[string]
+	treeSelectedKeySig   *ui.Signal[string]
+	historySig           *ui.Signal[[]apitesting.HistoryEntry]
+	historyFilterSig     *ui.Signal[string]
+	selectedHistoryIDSig *ui.Signal[string]
 
-	uiGitRepoPath  string
-	uiGitRemote    string
-	uiGitCommitMsg string
-	uiImportPath   string
-	uiExportPath   string
+	// Active Request Editor Signals
+	methodSig                 *ui.Signal[string]
+	urlSig                    *ui.Signal[string]
+	reqNameSig                *ui.Signal[string]
+	reqFolderSig              *ui.Signal[string]
+	bodyModeSig               *ui.Signal[string]
+	paramsRowsSig             *ui.Signal[[]*paramRowState]
+	paramsBulkSig             *ui.Signal[bool]
+	paramsTextSig             *ui.Signal[string]
+	headersRowsSig            *ui.Signal[[]*kvRowState]
+	headersBulkSig            *ui.Signal[bool]
+	headersTextSig            *ui.Signal[string]
+	formFieldsRowsSig         *ui.Signal[[]*formFieldRowState]
+	authTypeSig               *ui.Signal[string]
+	authTokenSig              *ui.Signal[string]
+	authUserSig               *ui.Signal[string]
+	authPassSig               *ui.Signal[string]
+	authKeySig                *ui.Signal[string]
+	authValSig                *ui.Signal[string]
+	authInSig                 *ui.Signal[string]
+	assertionsRowsSig         *ui.Signal[[]*assertionRowState]
+	assertionsBulkSig         *ui.Signal[bool]
+	assertionsTextSig         *ui.Signal[string]
+	extractsRowsSig           *ui.Signal[[]*extractRowState]
+	extractsBulkSig           *ui.Signal[bool]
+	extractsTextSig           *ui.Signal[string]
+	settingsTimeoutSig        *ui.Signal[string]
+	settingsFollowRedirectSig *ui.Signal[bool]
+	settingsInsecureSig       *ui.Signal[bool]
+	notesSig                  *ui.Signal[string]
+	assertSplitPctSig         *ui.Signal[float32]
 
-	uiRespBody         string
-	uiRespPrettyBody   string
-	uiRespIsJSON       bool
-	uiRespHeaders      string
-	uiRespHighlight    bool
-	uiShowEnvQuickPop  bool
-	uiSSEEvents        []sseEventItem
-	uiSSERawMode       bool
-	uiSSEChronological bool
-	uiSSEHidePing      bool
-	uiSSEExpanded      map[int]bool
+	// Environment & Variables Signals
+	envNameSig      *ui.Signal[string]
+	envVarRowsSig   *ui.Signal[[]*varRowState]
+	envVarsBulkSig  *ui.Signal[bool]
+	envVarsTextSig  *ui.Signal[string]
+	colVarRowsSig   *ui.Signal[[]*varRowState]
+	colVarsBulkSig  *ui.Signal[bool]
+	colVarsTextSig  *ui.Signal[string]
+	varsSplitPctSig *ui.Signal[float32]
+
+	// Collection Settings Modal Signals
+	colSettingsOpenSig *ui.Signal[bool]
+	colSettingsNameSig *ui.Signal[string]
+	colAuthTypeSig     *ui.Signal[string]
+	colAuthTokenSig    *ui.Signal[string]
+	colAuthUserSig     *ui.Signal[string]
+	colAuthPassSig     *ui.Signal[string]
+	colAuthKeySig      *ui.Signal[string]
+	colAuthValSig      *ui.Signal[string]
+	colAuthInSig       *ui.Signal[string]
+	colHeadersRowsSig  *ui.Signal[[]*kvRowState]
+
+	// Unsaved Warning & cURL Import Modals
+	unsavedDialogOpenSig   *ui.Signal[bool]
+	pendingCollectionIDSig *ui.Signal[string]
+	curlDialogOpenSig      *ui.Signal[bool]
+	curlInputSig           *ui.Signal[string]
+	curlErrorSig           *ui.Signal[string]
+
+	// Git & IO Signals
+	gitRepoPathSig *ui.Signal[string]
+	gitRemoteSig   *ui.Signal[string]
+	gitCommitMsgSig *ui.Signal[string]
+	gitStatusSig   *ui.Signal[*apitesting.GitStatus]
+	gitBusySig     *ui.Signal[bool]
+	importPathSig  *ui.Signal[string]
+	exportPathSig  *ui.Signal[string]
+	ioBusySig      *ui.Signal[bool]
+
+	// Execution / Response / SSE Signals
+	runningReqSig          *ui.Signal[bool]
+	runningCollectionSig   *ui.Signal[bool]
+	activeRespSig          *ui.Signal[*apitesting.RunResult]
+	respImageSig           *ui.Signal[ui.ImageSource]
+	respSVGPreviewSig      *ui.Signal[bool]
+	runnerResultSig        *ui.Signal[*apitesting.CollectionRunResult]
+	selectedRunnerReqIDSig *ui.Signal[string]
+	sseEventsSig           *ui.Signal[[]sseEventItem]
+	sseRawModeSig          *ui.Signal[bool]
+	sseChronologicalSig    *ui.Signal[bool]
+	sseHidePingSig         *ui.Signal[bool]
+	sseExpandedSet         *ui.Set[int]
+
+	// Native mygo 1.0 code editors
+	reqBodyBuf     *editor.Buffer
+	reqBodyState   *editor.State
+	reqBodyOffEdit func()
+	reqBodySyncing bool
+
+	gqlVarsBuf     *editor.Buffer
+	gqlVarsState   *editor.State
+	gqlVarsOffEdit func()
+	gqlVarsSyncing bool
+
+	respBodyBuf   *editor.Buffer
+	respBodyState *editor.State
+
+	sseRawBuf   *editor.Buffer
+	sseRawState *editor.State
 }
 
-// NewView constructs the MyGo + Lobe MyGo API Testing workbench view and lifecycle hooks.
+// NewView constructs the retained mygo 1.0 API Testing workbench view and lifecycle hooks.
 func NewView(deps Deps) (content mygo.Content, bindWindow func(*mygo.Window), refresh func(), cleanup func()) {
 	wb := newWorkbench(deps)
 	content = ui.View(wb.render)
 
 	bindWindow = func(win *mygo.Window) {
 		wb.mu.Lock()
-		wb.win = win
+		if !wb.closed {
+			wb.win = win
+		}
 		wb.mu.Unlock()
+		mygoui.Invalidate(win)
 	}
 
 	refresh = func() {
@@ -172,7 +230,9 @@ func NewView(deps Deps) (content mygo.Content, bindWindow func(*mygo.Window), re
 		if closed || dirty {
 			return
 		}
-		wb.loadInitialState()
+		wb.postUI(func() {
+			wb.loadInitialStateUI()
+		})
 	}
 
 	cleanup = func() {
@@ -183,18 +243,214 @@ func NewView(deps Deps) (content mygo.Content, bindWindow func(*mygo.Window), re
 }
 
 func newWorkbench(deps Deps) *workbench {
-	w := &workbench{
-		deps:            deps,
-		activeEditorTab: editorTabParams,
-		activeRespTab:   respTabBody,
-		responses:       make(map[string]apitesting.RunResult),
-		uiMethod:        "GET",
-		uiBodyMode:      "none",
-		uiAuthType:      "none",
-		uiAuthIn:        "header",
-		uiRespHighlight: true,
+	reqBodyBuf := editor.NewBuffer("")
+	reqBodyState := &editor.State{
+		Buffer:          reqBodyBuf,
+		Font:            editor.Font{Family: mygoui.MonoFont, Size: 12.5},
+		LineHeight:      1.5,
+		LineNumbers:     editor.LineNumbersOn,
+		GutterDigits:    3,
+		SoftWrap:        true,
+		KeepFoldMarkers: true,
+		BracketColors:   true,
+		NoScrollPastEnd: true,
+		Placeholder:     "输入请求体内容...",
+		Label:           "请求体编辑器",
 	}
-	w.loadInitialState()
+
+	gqlVarsBuf := editor.NewBuffer("")
+	gqlVarsBuf.SetLanguage(syntax.LanguageNamed("json"))
+	gqlVarsState := &editor.State{
+		Buffer:          gqlVarsBuf,
+		Font:            editor.Font{Family: mygoui.MonoFont, Size: 12},
+		LineHeight:      1.45,
+		LineNumbers:     editor.LineNumbersOn,
+		GutterDigits:    2,
+		SoftWrap:        true,
+		BracketColors:   true,
+		NoScrollPastEnd: true,
+		Placeholder:     "{\n  \"id\": \"1\"\n}",
+		Label:           "GraphQL 变量编辑器",
+	}
+
+	respBodyBuf := editor.NewBuffer("")
+	respBodyState := &editor.State{
+		Buffer:          respBodyBuf,
+		Font:            editor.Font{Family: mygoui.MonoFont, Size: 12.5},
+		LineHeight:      1.5,
+		LineNumbers:     editor.LineNumbersOn,
+		GutterDigits:    3,
+		ReadOnly:        true,
+		SoftWrap:        true,
+		KeepFoldMarkers: true,
+		BracketColors:   true,
+		NoScrollPastEnd: true,
+		Placeholder:     "发送请求后将在此显示响应正文...",
+		Label:           "响应正文",
+	}
+
+	sseRawBuf := editor.NewBuffer("")
+	sseRawState := &editor.State{
+		Buffer:          sseRawBuf,
+		Font:            editor.Font{Family: mygoui.MonoFont, Size: 12},
+		LineHeight:      1.45,
+		LineNumbers:     editor.LineNumbersOn,
+		GutterDigits:    3,
+		ReadOnly:        true,
+		SoftWrap:        true,
+		NoScrollPastEnd: true,
+		Placeholder:     "等待 SSE 原始数据流...",
+		Label:           "SSE 原始流",
+	}
+
+	w := &workbench{
+		deps:         deps,
+		responses:    make(map[string]apitesting.RunResult),
+		sseHistory:   make(map[string][]sseEventItem),
+		pickOpenFile: mygo.Dialog.Open,
+		pickSaveFile: mygo.Dialog.Save,
+
+		sidebarWidthSig:   ui.NewSignal[float32](268),
+		editorSplitPctSig: ui.NewSignal[float32](48),
+		sidebarTabSig:     ui.NewSignal(sidebarTabCollections),
+		editorTabSig:      ui.NewSignal(editorTabParams),
+		respTabSig:        ui.NewSignal(respTabBody),
+
+		collectionsSig:       ui.NewSignalFunc([]apitesting.Collection(nil), nil),
+		activeCollectionSig:  ui.NewSignal(""),
+		colSelectIDSig:       ui.NewSignal(""),
+		activeRequestSig:     ui.NewSignal(""),
+		activeEnvSig:         ui.NewSignal(""),
+		draftRequestsSig:     ui.NewSignalFunc([]apitesting.Request(nil), nil),
+		draftEnvsSig:         ui.NewSignalFunc([]apitesting.Environment(nil), nil),
+		dirtySig:             ui.NewSignal(false),
+		filterQuerySig:       ui.NewSignal(""),
+		treeExpandedSet:      ui.NewSet[string](),
+		treeSelectedKeySig:   ui.NewSignal(""),
+		historySig:           ui.NewSignalFunc([]apitesting.HistoryEntry(nil), nil),
+		historyFilterSig:     ui.NewSignal(""),
+		selectedHistoryIDSig: ui.NewSignal(""),
+
+		methodSig:                 ui.NewSignal("GET"),
+		urlSig:                    ui.NewSignal(""),
+		reqNameSig:                ui.NewSignal(""),
+		reqFolderSig:              ui.NewSignal(""),
+		bodyModeSig:               ui.NewSignal("none"),
+		paramsRowsSig:             ui.NewSignalFunc([]*paramRowState(nil), nil),
+		paramsBulkSig:             ui.NewSignal(false),
+		paramsTextSig:             ui.NewSignal(""),
+		headersRowsSig:            ui.NewSignalFunc([]*kvRowState(nil), nil),
+		headersBulkSig:            ui.NewSignal(false),
+		headersTextSig:            ui.NewSignal(""),
+		formFieldsRowsSig:         ui.NewSignalFunc([]*formFieldRowState(nil), nil),
+		authTypeSig:               ui.NewSignal("none"),
+		authTokenSig:              ui.NewSignal(""),
+		authUserSig:               ui.NewSignal(""),
+		authPassSig:               ui.NewSignal(""),
+		authKeySig:                ui.NewSignal(""),
+		authValSig:                ui.NewSignal(""),
+		authInSig:                 ui.NewSignal("header"),
+		assertionsRowsSig:         ui.NewSignalFunc([]*assertionRowState(nil), nil),
+		assertionsBulkSig:         ui.NewSignal(false),
+		assertionsTextSig:         ui.NewSignal(""),
+		extractsRowsSig:           ui.NewSignalFunc([]*extractRowState(nil), nil),
+		extractsBulkSig:           ui.NewSignal(false),
+		extractsTextSig:           ui.NewSignal(""),
+		settingsTimeoutSig:        ui.NewSignal("30"),
+		settingsFollowRedirectSig: ui.NewSignal(true),
+		settingsInsecureSig:       ui.NewSignal(false),
+		notesSig:                  ui.NewSignal(""),
+		assertSplitPctSig:         ui.NewSignal[float32](56),
+
+		envNameSig:      ui.NewSignal(""),
+		envVarRowsSig:   ui.NewSignalFunc([]*varRowState(nil), nil),
+		envVarsBulkSig:  ui.NewSignal(false),
+		envVarsTextSig:  ui.NewSignal(""),
+		colVarRowsSig:   ui.NewSignalFunc([]*varRowState(nil), nil),
+		colVarsBulkSig:  ui.NewSignal(false),
+		colVarsTextSig:  ui.NewSignal(""),
+		varsSplitPctSig: ui.NewSignal[float32](52),
+
+		colSettingsOpenSig: ui.NewSignal(false),
+		colSettingsNameSig: ui.NewSignal(""),
+		colAuthTypeSig:     ui.NewSignal("none"),
+		colAuthTokenSig:    ui.NewSignal(""),
+		colAuthUserSig:     ui.NewSignal(""),
+		colAuthPassSig:     ui.NewSignal(""),
+		colAuthKeySig:      ui.NewSignal(""),
+		colAuthValSig:      ui.NewSignal(""),
+		colAuthInSig:       ui.NewSignal("header"),
+		colHeadersRowsSig:  ui.NewSignalFunc([]*kvRowState(nil), nil),
+
+		unsavedDialogOpenSig:   ui.NewSignal(false),
+		pendingCollectionIDSig: ui.NewSignal(""),
+		curlDialogOpenSig:      ui.NewSignal(false),
+		curlInputSig:           ui.NewSignal(""),
+		curlErrorSig:           ui.NewSignal(""),
+
+		gitRepoPathSig:  ui.NewSignal(""),
+		gitRemoteSig:    ui.NewSignal(""),
+		gitCommitMsgSig: ui.NewSignal(""),
+		gitStatusSig:    ui.NewSignalFunc[*apitesting.GitStatus](nil, nil),
+		gitBusySig:      ui.NewSignal(false),
+		importPathSig:   ui.NewSignal(""),
+		exportPathSig:   ui.NewSignal(""),
+		ioBusySig:       ui.NewSignal(false),
+
+		runningReqSig:          ui.NewSignal(false),
+		runningCollectionSig:   ui.NewSignal(false),
+		activeRespSig:          ui.NewSignalFunc[*apitesting.RunResult](nil, nil),
+		respImageSig:           ui.NewSignalFunc[ui.ImageSource](nil, nil),
+		respSVGPreviewSig:      ui.NewSignal(false),
+		runnerResultSig:        ui.NewSignalFunc[*apitesting.CollectionRunResult](nil, nil),
+		selectedRunnerReqIDSig: ui.NewSignal(""),
+		sseEventsSig:           ui.NewSignalFunc([]sseEventItem(nil), nil),
+		sseRawModeSig:          ui.NewSignal(false),
+		sseChronologicalSig:    ui.NewSignal(false),
+		sseHidePingSig:         ui.NewSignal(false),
+		sseExpandedSet:         ui.NewSet[int](),
+
+		reqBodyBuf:    reqBodyBuf,
+		reqBodyState:  reqBodyState,
+		gqlVarsBuf:    gqlVarsBuf,
+		gqlVarsState:  gqlVarsState,
+		respBodyBuf:   respBodyBuf,
+		respBodyState: respBodyState,
+		sseRawBuf:     sseRawBuf,
+		sseRawState:   sseRawState,
+	}
+
+	w.reqBodyOffEdit = reqBodyBuf.OnEdit(func(_, next editor.Snapshot, _ []editor.Change) {
+		w.mu.Lock()
+		syncing := w.reqBodySyncing
+		w.mu.Unlock()
+		if syncing {
+			return
+		}
+		text := next.String()
+		w.postUI(func() {
+			w.mutateActiveRequestUI(func(req *apitesting.Request) {
+				req.Body = text
+			}, false)
+		})
+	})
+
+	w.gqlVarsOffEdit = gqlVarsBuf.OnEdit(func(_, next editor.Snapshot, _ []editor.Change) {
+		w.mu.Lock()
+		syncing := w.gqlVarsSyncing
+		w.mu.Unlock()
+		if syncing {
+			return
+		}
+		text := next.String()
+		w.postUI(func() {
+			w.mutateActiveRequestUI(func(req *apitesting.Request) {
+				req.GraphQLVariables = text
+			}, false)
+		})
+	})
+
+	w.loadInitialStateUI()
 	return w
 }
 
@@ -205,17 +461,30 @@ func (w *workbench) dispose() {
 		return
 	}
 	w.closed = true
-	if w.pollStop != nil {
-		close(w.pollStop)
-		w.pollStop = nil
-	}
 	runID := w.activeRunID
 	w.activeRunID = ""
 	w.runningReq = false
+	batchCancel := w.batchCancel
+	w.batchCancel = nil
+	w.runningCollection = false
 	w.win = nil
+	w.ctx = nil
 	api := w.deps.API
+	offReq := w.reqBodyOffEdit
+	w.reqBodyOffEdit = nil
+	offGQL := w.gqlVarsOffEdit
+	w.gqlVarsOffEdit = nil
 	w.mu.Unlock()
 
+	if offReq != nil {
+		offReq()
+	}
+	if offGQL != nil {
+		offGQL()
+	}
+	if batchCancel != nil {
+		batchCancel()
+	}
 	if runID != "" && api != nil {
 		go api.StopRun(runID)
 	}
@@ -230,40 +499,53 @@ func (w *workbench) window() *mygo.Window {
 	return w.win
 }
 
-func (w *workbench) invalidate() {
-	mygoui.Invalidate(w.window())
+func (w *workbench) postUI(fn func()) {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	ctx := w.ctx
+	w.mu.Unlock()
+	if ctx != nil {
+		ctx.Post(fn)
+		return
+	}
+	w.noUIMu.Lock()
+	fn()
+	w.noUIMu.Unlock()
 }
 
-func (w *workbench) notifyInfo(msg string) {
-	w.toasts.Info(w.window(), msg)
-}
+func (w *workbench) notifyInfo(msg string)    { w.toasts.Info(w.window(), msg) }
+func (w *workbench) notifySuccess(msg string) { w.toasts.Success(w.window(), msg) }
+func (w *workbench) notifyWarning(msg string) { w.toasts.Warning(w.window(), msg) }
+func (w *workbench) notifyError(msg string)   { w.toasts.Error(w.window(), msg) }
 
-func (w *workbench) notifySuccess(msg string) {
-	w.toasts.Success(w.window(), msg)
-}
+// --- State Loading & Signal Synchronization ---
 
-func (w *workbench) notifyError(msg string) {
-	w.toasts.Error(w.window(), msg)
-}
-
-// --- State Loading & Synchronization ---
-
-func (w *workbench) loadInitialState() {
+func (w *workbench) loadInitialStateUI() {
 	if w.deps.API == nil {
 		w.notifyError("API 测试服务未初始化")
 		return
 	}
 	st := w.deps.API.Status()
-	w.applyServiceStatus(st, st.ActiveCollectionID, "", "")
+	w.applyServiceStatusUI(st, st.ActiveCollectionID, "", "")
+	w.reloadHistoryUI()
 	if st.LastLoadError != "" {
 		w.notifyError("加载警告：" + st.LastLoadError)
 	}
 }
 
-func (w *workbench) applyServiceStatus(st apitesting.Status, preferColID, preferReqID, preferEnvID string) {
-	w.mu.Lock()
-	w.status = st
+func (w *workbench) reloadHistoryUI() {
+	if w.deps.API == nil {
+		w.historySig.Set(nil)
+		return
+	}
+	items := w.deps.API.ListHistory(100)
+	w.historySig.Set(items)
+}
 
+func (w *workbench) applyServiceStatusUI(st apitesting.Status, preferColID, preferReqID, preferEnvID string) {
 	var target *apitesting.Collection
 	for i := range st.Collections {
 		if preferColID != "" && st.Collections[i].ID == preferColID {
@@ -286,30 +568,316 @@ func (w *workbench) applyServiceStatus(st apitesting.Status, preferColID, prefer
 		target = &copied
 	}
 
-	w.draft = target
-	w.dirty = false
-
+	var activeColID, activeReqID, activeEnvID string
 	if target != nil {
-		w.activeCollection = target.ID
-		w.activeRequest = resolveRequestID(target, preferReqID)
-		target.ActiveRequestID = w.activeRequest
-		w.activeEnv = resolveEnvironmentID(target, preferEnvID)
-		target.ActiveEnvironmentID = w.activeEnv
-	} else {
-		w.activeCollection = ""
-		w.activeRequest = ""
-		w.activeEnv = ""
+		activeColID = target.ID
+		activeReqID = resolveRequestID(target, preferReqID)
+		target.ActiveRequestID = activeReqID
+		activeEnvID = resolveEnvironmentID(target, preferEnvID)
+		target.ActiveEnvironmentID = activeEnvID
 	}
+
+	w.mu.Lock()
+	w.status = st
+	w.draft = target
+	w.activeCollection = activeColID
+	w.activeRequest = activeReqID
+	w.activeEnv = activeEnvID
+	w.dirty = false
 	w.gitStatus = nil
 	hasGit := target != nil && strings.TrimSpace(target.Git.Path) != ""
-	w.editorRev++
-	w.respRev++
 	w.mu.Unlock()
 
-	w.invalidate()
+	w.collectionsSig.Set(append([]apitesting.Collection(nil), st.Collections...))
+	w.activeCollectionSig.Set(activeColID)
+	w.colSelectIDSig.Set(activeColID)
+	w.activeRequestSig.Set(activeReqID)
+	w.treeSelectedKeySig.Set(activeReqID)
+	w.activeEnvSig.Set(activeEnvID)
+	w.dirtySig.Set(false)
+	w.gitStatusSig.Set(nil)
+
+	w.syncDraftSignalsUI(target, activeReqID, activeEnvID)
+	w.syncActiveResponseForRequestUI(activeReqID)
+
 	if hasGit {
 		w.refreshGitStatus()
 	}
+}
+
+func (w *workbench) syncDraftSignalsUI(col *apitesting.Collection, activeReqID, activeEnvID string) {
+	if col == nil {
+		w.draftRequestsSig.Set(nil)
+		w.draftEnvsSig.Set(nil)
+		w.gitRepoPathSig.Set("")
+		w.gitRemoteSig.Set("")
+		w.colVarRowsSig.Set(nil)
+		w.colVarsTextSig.Set("")
+		w.envNameSig.Set("")
+		w.envVarRowsSig.Set(nil)
+		w.envVarsTextSig.Set("")
+		w.loadCollectionSettingsSignalsUI(nil)
+		w.loadRequestIntoSignalsUI(nil)
+		return
+	}
+
+	reqsCopy := make([]apitesting.Request, len(col.Requests))
+	for i, r := range col.Requests {
+		reqsCopy[i] = cloneRequest(r)
+	}
+	w.draftRequestsSig.Set(reqsCopy)
+	_, folderKeys := buildRequestTree(reqsCopy, "")
+	for _, fk := range folderKeys {
+		w.treeExpandedSet.Add(fk)
+	}
+
+	envsCopy := make([]apitesting.Environment, len(col.Environments))
+	copy(envsCopy, col.Environments)
+	w.draftEnvsSig.Set(envsCopy)
+
+	w.gitRepoPathSig.Set(col.Git.Path)
+	w.gitRemoteSig.Set(col.Git.Remote)
+	w.colVarRowsSig.Set(variablesToRowStates(col.Variables))
+	w.colVarsTextSig.Set(FormatVariablesText(col.Variables))
+	w.loadCollectionSettingsSignalsUI(col)
+	w.syncEnvSignalsUI(col, activeEnvID)
+
+	var activeReq *apitesting.Request
+	for i := range col.Requests {
+		if col.Requests[i].ID == activeReqID {
+			r := cloneRequest(col.Requests[i])
+			activeReq = &r
+			break
+		}
+	}
+	w.loadRequestIntoSignalsUI(activeReq)
+}
+
+func (w *workbench) syncEnvSignalsUI(col *apitesting.Collection, envID string) {
+	if col == nil {
+		w.envNameSig.Set("")
+		w.envVarRowsSig.Set(nil)
+		w.envVarsTextSig.Set("")
+		return
+	}
+	for i := range col.Environments {
+		if col.Environments[i].ID == envID {
+			w.envNameSig.Set(col.Environments[i].Name)
+			w.envVarRowsSig.Set(variablesToRowStates(col.Environments[i].Variables))
+			w.envVarsTextSig.Set(FormatVariablesText(col.Environments[i].Variables))
+			return
+		}
+	}
+	w.envNameSig.Set("")
+	w.envVarRowsSig.Set(nil)
+	w.envVarsTextSig.Set("")
+}
+
+func (w *workbench) loadCollectionSettingsSignalsUI(col *apitesting.Collection) {
+	if col == nil {
+		w.colSettingsNameSig.Set("")
+		w.colAuthTypeSig.Set("none")
+		w.colAuthTokenSig.Set("")
+		w.colAuthUserSig.Set("")
+		w.colAuthPassSig.Set("")
+		w.colAuthKeySig.Set("")
+		w.colAuthValSig.Set("")
+		w.colAuthInSig.Set("header")
+		w.colHeadersRowsSig.Set(nil)
+		return
+	}
+	w.colSettingsNameSig.Set(col.Name)
+	if col.Auth != nil {
+		at := normalizeAuthType(col.Auth.Type)
+		if at == "inherit" {
+			at = "none"
+		}
+		w.colAuthTypeSig.Set(at)
+		w.colAuthTokenSig.Set(col.Auth.Token)
+		w.colAuthUserSig.Set(col.Auth.Username)
+		w.colAuthPassSig.Set(col.Auth.Password)
+		w.colAuthKeySig.Set(col.Auth.Key)
+		w.colAuthValSig.Set(col.Auth.Value)
+		w.colAuthInSig.Set(normalizeAPIKeyIn(col.Auth.In))
+	} else {
+		w.colAuthTypeSig.Set("none")
+		w.colAuthTokenSig.Set("")
+		w.colAuthUserSig.Set("")
+		w.colAuthPassSig.Set("")
+		w.colAuthKeySig.Set("")
+		w.colAuthValSig.Set("")
+		w.colAuthInSig.Set("header")
+	}
+	w.colHeadersRowsSig.Set(headersToRowStates(col.Headers))
+}
+
+func (w *workbench) loadRequestIntoSignalsUI(req *apitesting.Request) {
+	if req == nil {
+		w.methodSig.Set("GET")
+		w.urlSig.Set("")
+		w.reqNameSig.Set("")
+		w.reqFolderSig.Set("")
+		w.bodyModeSig.Set("none")
+		w.paramsRowsSig.Set(nil)
+		w.paramsTextSig.Set("")
+		w.headersRowsSig.Set(nil)
+		w.headersTextSig.Set("")
+		w.formFieldsRowsSig.Set(nil)
+		w.authTypeSig.Set("none")
+		w.authTokenSig.Set("")
+		w.authUserSig.Set("")
+		w.authPassSig.Set("")
+		w.authKeySig.Set("")
+		w.authValSig.Set("")
+		w.authInSig.Set("header")
+		w.assertionsRowsSig.Set(nil)
+		w.assertionsTextSig.Set("")
+		w.extractsRowsSig.Set(nil)
+		w.extractsTextSig.Set("")
+		w.settingsTimeoutSig.Set("30")
+		w.settingsFollowRedirectSig.Set(true)
+		w.settingsInsecureSig.Set(false)
+		w.notesSig.Set("")
+		w.resetReqEditorsUI("", "", "none")
+		return
+	}
+
+	mode := normalizeBodyMode(req.BodyType)
+	w.methodSig.Set(normalizeMethod(req.Method))
+	w.urlSig.Set(req.URL)
+	w.reqNameSig.Set(req.Name)
+	w.reqFolderSig.Set(req.Folder)
+	w.bodyModeSig.Set(mode)
+	w.paramsRowsSig.Set(paramsToRowStates(req.Params))
+	w.paramsTextSig.Set(FormatParamsText(req.Params))
+	w.headersRowsSig.Set(headersToRowStates(req.Headers))
+	w.headersTextSig.Set(FormatHeadersText(req.Headers))
+	w.formFieldsRowsSig.Set(formFieldsToRowStates(req.FormFields))
+
+	if req.Auth != nil {
+		w.authTypeSig.Set(normalizeAuthType(req.Auth.Type))
+		w.authTokenSig.Set(req.Auth.Token)
+		w.authUserSig.Set(req.Auth.Username)
+		w.authPassSig.Set(req.Auth.Password)
+		w.authKeySig.Set(req.Auth.Key)
+		w.authValSig.Set(req.Auth.Value)
+		w.authInSig.Set(normalizeAPIKeyIn(req.Auth.In))
+	} else {
+		w.authTypeSig.Set("none")
+		w.authTokenSig.Set("")
+		w.authUserSig.Set("")
+		w.authPassSig.Set("")
+		w.authKeySig.Set("")
+		w.authValSig.Set("")
+		w.authInSig.Set("header")
+	}
+
+	w.assertionsRowsSig.Set(assertionsToRowStates(req.Assertions))
+	w.assertionsTextSig.Set(FormatAssertionsText(req.Assertions))
+	w.extractsRowsSig.Set(extractsToRowStates(req.Vars))
+	w.extractsTextSig.Set(FormatVarExtractsText(req.Vars))
+
+	timeoutSec := 30
+	follow := true
+	insecure := false
+	if req.Settings != nil {
+		if req.Settings.TimeoutSeconds > 0 {
+			timeoutSec = req.Settings.TimeoutSeconds
+		}
+		if req.Settings.FollowRedirects != nil {
+			follow = *req.Settings.FollowRedirects
+		}
+		insecure = req.Settings.InsecureSkipVerify
+	}
+	w.settingsTimeoutSig.Set(strconv.Itoa(timeoutSec))
+	w.settingsFollowRedirectSig.Set(follow)
+	w.settingsInsecureSig.Set(insecure)
+	w.notesSig.Set(req.Notes)
+
+	w.resetReqEditorsUI(req.Body, req.GraphQLVariables, mode)
+}
+
+func (w *workbench) resetReqEditorsUI(body, gqlVars, mode string) {
+	w.mu.Lock()
+	w.reqBodySyncing = true
+	w.gqlVarsSyncing = true
+	w.mu.Unlock()
+
+	w.reqBodyBuf.SetLanguage(syntaxLanguageForBodyMode(mode))
+	w.reqBodyBuf.Reset(body)
+	w.reqBodyState.Refresh()
+
+	w.gqlVarsBuf.Reset(gqlVars)
+	w.gqlVarsState.Refresh()
+
+	w.mu.Lock()
+	w.reqBodySyncing = false
+	w.gqlVarsSyncing = false
+	w.mu.Unlock()
+}
+
+func (w *workbench) syncActiveResponseForRequestUI(reqID string) {
+	w.mu.Lock()
+	var resCopy *apitesting.RunResult
+	var sseItems []sseEventItem
+	if reqID != "" {
+		if r, ok := w.responses[reqID]; ok {
+			rc := r
+			resCopy = &rc
+		}
+		if evs, ok := w.sseHistory[reqID]; ok {
+			sseItems = append([]sseEventItem(nil), evs...)
+		}
+	}
+	w.mu.Unlock()
+	w.applyResponseViewUI(resCopy, sseItems)
+}
+
+func (w *workbench) applyResponseViewUI(res *apitesting.RunResult, sseItems []sseEventItem) {
+	w.activeRespSig.Set(res)
+	w.sseExpandedSet.Clear()
+
+	if res == nil {
+		w.respImageSig.Set(nil)
+		w.respSVGPreviewSig.Set(false)
+		w.respBodyBuf.SetLanguage(nil)
+		w.respBodyBuf.Reset("")
+		w.respBodyState.Refresh()
+		w.sseEventsSig.Set(nil)
+		w.sseRawBuf.Reset("")
+		w.sseRawState.Refresh()
+		return
+	}
+
+	if img, ok := decodeResponseImage(res); ok {
+		w.respImageSig.Set(img)
+	} else {
+		w.respImageSig.Set(nil)
+	}
+	w.respSVGPreviewSig.Set(isSVGResponse(res))
+
+	if res.Streaming {
+		if len(sseItems) == 0 && strings.TrimSpace(res.Body) != "" {
+			sseItems = ParseSSEEvents(res.Body)
+		}
+		w.sseEventsSig.Set(sseItems)
+		w.sseRawBuf.Reset(res.Body)
+		w.sseRawState.Refresh()
+	} else {
+		w.sseEventsSig.Set(nil)
+		w.sseRawBuf.Reset("")
+		w.sseRawState.Refresh()
+	}
+
+	displayBody := res.Body
+	if !res.Streaming && mygoui.LooksLikeJSON(res.Body) && len(res.Body) <= 512*1024 {
+		if pretty, ok := mygoui.FormatJSONLossless(res.Body); ok {
+			displayBody = pretty
+		}
+	}
+	w.respBodyBuf.SetLanguage(syntaxLanguageForResponse(res))
+	w.respBodyBuf.Reset(displayBody)
+	w.respBodyState.Refresh()
 }
 
 func resolveRequestID(col *apitesting.Collection, preferred string) string {
@@ -346,204 +914,43 @@ func resolveEnvironmentID(col *apitesting.Collection, preferred string) string {
 	return col.Environments[0].ID
 }
 
-// syncUIBuffers pulls model state into UI-thread editing buffers when editorRev/respRev advance.
-func (w *workbench) syncUIBuffers() {
-	w.mu.Lock()
-	edRev := w.editorRev
-	rsRev := w.respRev
-	needEditor := edRev != w.syncedEditorRev
-	needResp := rsRev != w.syncedRespRev
-
-	if !needEditor && !needResp {
-		w.mu.Unlock()
-		return
-	}
-
-	var colCopy *apitesting.Collection
-	if needEditor && w.draft != nil {
-		c := cloneCollection(*w.draft)
-		colCopy = &c
-	}
-	activeColID := w.activeCollection
-	activeReqID := w.activeRequest
-	activeEnvID := w.activeEnv
-	activeEdTab := w.activeEditorTab
-	activeRsTab := w.activeRespTab
-
-	var respCopy *apitesting.RunResult
-	if needResp && activeReqID != "" {
-		if r, ok := w.responses[activeReqID]; ok {
-			rc := r
-			respCopy = &rc
-		}
-	}
-	w.mu.Unlock()
-
-	if needEditor {
-		w.syncedEditorRev = edRev
-		w.uiCollectionID = activeColID
-		w.uiEnvID = activeEnvID
-		w.uiEditorTab = activeEdTab
-
-		if colCopy != nil {
-			w.uiGitRepoPath = colCopy.Git.Path
-			w.uiGitRemote = colCopy.Git.Remote
-			w.uiColVarsText = FormatVariablesText(colCopy.Variables)
-			w.uiColVarRows = variablesToKVRows(colCopy.Variables)
-
-			var activeEnv *apitesting.Environment
-			for i := range colCopy.Environments {
-				if colCopy.Environments[i].ID == activeEnvID {
-					e := colCopy.Environments[i]
-					activeEnv = &e
-					break
-				}
-			}
-			if activeEnv != nil {
-				w.uiEnvName = activeEnv.Name
-				w.uiEnvVarsText = FormatVariablesText(activeEnv.Variables)
-				w.uiEnvVarRows = variablesToKVRows(activeEnv.Variables)
-			} else {
-				w.uiEnvName = ""
-				w.uiEnvVarsText = ""
-				w.uiEnvVarRows = nil
-			}
-
-			var activeReq *apitesting.Request
-			for i := range colCopy.Requests {
-				if colCopy.Requests[i].ID == activeReqID {
-					r := colCopy.Requests[i]
-					activeReq = &r
-					break
-				}
-			}
-			w.loadRequestIntoBuffers(activeReq)
-		} else {
-			w.uiGitRepoPath = ""
-			w.uiGitRemote = ""
-			w.uiColVarsText = ""
-			w.uiColVarRows = nil
-			w.uiEnvName = ""
-			w.uiEnvVarsText = ""
-			w.uiEnvVarRows = nil
-			w.loadRequestIntoBuffers(nil)
-		}
-	}
-
-	if needResp {
-		w.syncedRespRev = rsRev
-		w.uiRespTab = activeRsTab
-		if respCopy != nil {
-			w.uiRespBody = respCopy.Body
-			w.uiRespHeaders = FormatResponseHeaders(respCopy.Headers)
-			if respCopy.Streaming {
-				w.syncSSEEventsFromBody(respCopy.Body)
-				w.uiRespPrettyBody = ""
-				w.uiRespIsJSON = false
-			} else {
-				w.uiSSEEvents = nil
-				w.uiRespIsJSON = mygoui.LooksLikeJSON(respCopy.Body)
-				if w.uiRespIsJSON && len(respCopy.Body) <= 256*1024 {
-					if pretty, ok := mygoui.FormatJSONLossless(respCopy.Body); ok {
-						w.uiRespPrettyBody = pretty
-					} else {
-						w.uiRespPrettyBody = respCopy.Body
-					}
-				} else {
-					w.uiRespPrettyBody = respCopy.Body
-				}
-			}
-		} else {
-			w.uiRespBody = ""
-			w.uiRespPrettyBody = ""
-			w.uiRespIsJSON = false
-			w.uiRespHeaders = ""
-			w.uiSSEEvents = nil
-			w.uiSSEExpanded = nil
-		}
-	}
-}
-
-func (w *workbench) loadRequestIntoBuffers(req *apitesting.Request) {
-	if req == nil {
-		w.uiMethod = "GET"
-		w.uiURL = ""
-		w.uiReqName = ""
-		w.uiReqFolder = ""
-		w.uiParamsText = ""
-		w.uiHeadersText = ""
-		w.uiParamRows = nil
-		w.uiHeaderRows = nil
-		w.uiBodyMode = "none"
-		w.uiBodyText = ""
-		w.uiGraphQLVarsText = ""
-		w.uiAuthType = "none"
-		w.uiAuthToken = ""
-		w.uiAuthUser = ""
-		w.uiAuthPass = ""
-		w.uiAuthKey = ""
-		w.uiAuthVal = ""
-		w.uiAuthIn = "header"
-		w.uiAssertionsText = ""
-		w.uiVarExtractsText = ""
-		return
-	}
-	w.uiMethod = normalizeMethod(req.Method)
-	w.uiURL = req.URL
-	w.uiReqName = req.Name
-	w.uiReqFolder = req.Folder
-	w.uiParamsText = FormatParamsText(req.Params)
-	w.uiHeadersText = FormatHeadersText(req.Headers)
-	w.uiParamRows = paramsToKVRows(req.Params)
-	w.uiHeaderRows = headersToKVRows(req.Headers)
-	w.uiBodyMode = normalizeBodyMode(req.BodyType)
-	w.uiBodyText = req.Body
-	w.uiGraphQLVarsText = req.GraphQLVariables
-	if req.Auth != nil {
-		w.uiAuthType = normalizeAuthType(req.Auth.Type)
-		w.uiAuthToken = req.Auth.Token
-		w.uiAuthUser = req.Auth.Username
-		w.uiAuthPass = req.Auth.Password
-		w.uiAuthKey = req.Auth.Key
-		w.uiAuthVal = req.Auth.Value
-		w.uiAuthIn = normalizeAPIKeyIn(req.Auth.In)
-	} else {
-		w.uiAuthType = "none"
-		w.uiAuthToken = ""
-		w.uiAuthUser = ""
-		w.uiAuthPass = ""
-		w.uiAuthKey = ""
-		w.uiAuthVal = ""
-		w.uiAuthIn = "header"
-	}
-	w.uiAssertionsText = FormatAssertionsText(req.Assertions)
-	w.uiVarExtractsText = FormatVarExtractsText(req.Vars)
-}
-
 // --- Model Mutations ---
 
-func (w *workbench) mutateActiveRequest(fn func(*apitesting.Request), bumpRev bool) {
+func (w *workbench) mutateActiveRequestUI(fn func(*apitesting.Request), refreshTree bool) {
 	w.mu.Lock()
 	if w.draft == nil || w.activeRequest == "" {
 		w.mu.Unlock()
 		return
 	}
+	var updatedReqs []apitesting.Request
 	for i := range w.draft.Requests {
 		if w.draft.Requests[i].ID == w.activeRequest {
 			fn(&w.draft.Requests[i])
 			w.draft.Requests[i].UpdatedAt = time.Now().Unix()
 			w.dirty = true
-			if bumpRev {
-				w.editorRev++
+			if refreshTree {
+				updatedReqs = make([]apitesting.Request, len(w.draft.Requests))
+				for j, r := range w.draft.Requests {
+					updatedReqs[j] = cloneRequest(r)
+				}
 			}
 			break
 		}
 	}
 	w.mu.Unlock()
+
+	w.dirtySig.Set(true)
+	if refreshTree && updatedReqs != nil {
+		w.draftRequestsSig.Set(updatedReqs)
+		_, folderKeys := buildRequestTree(updatedReqs, "")
+		for _, fk := range folderKeys {
+			w.treeExpandedSet.Add(fk)
+		}
+	}
 }
 
-func (w *workbench) setActiveAuth(fn func(*apitesting.AuthConfig)) {
-	w.mutateActiveRequest(func(req *apitesting.Request) {
+func (w *workbench) setActiveAuthUI(fn func(*apitesting.AuthConfig)) {
+	w.mutateActiveRequestUI(func(req *apitesting.Request) {
 		if req.Auth == nil {
 			req.Auth = &apitesting.AuthConfig{Type: "none", In: "header"}
 		}
@@ -553,8 +960,281 @@ func (w *workbench) setActiveAuth(fn func(*apitesting.AuthConfig)) {
 	}, false)
 }
 
-func (w *workbench) setActiveEnvName(name string) {
+func (w *workbench) commitSettingsUI() {
+	timeoutSec := 30
+	if n, err := strconv.Atoi(strings.TrimSpace(w.settingsTimeoutSig.Peek())); err == nil && n > 0 {
+		if n > 120 {
+			n = 120
+		}
+		timeoutSec = n
+	}
+	follow := w.settingsFollowRedirectSig.Peek()
+	insecure := w.settingsInsecureSig.Peek()
+	notes := w.notesSig.Peek()
+	w.mutateActiveRequestUI(func(req *apitesting.Request) {
+		f := follow
+		req.Settings = &apitesting.RequestSettings{
+			TimeoutSeconds:     timeoutSec,
+			FollowRedirects:    &f,
+			InsecureSkipVerify: insecure,
+		}
+		req.Notes = notes
+	}, false)
+}
+
+func (w *workbench) commitParamRowsUI() {
+	params := rowStatesToParams(w.paramsRowsSig.Peek())
+	w.paramsTextSig.Set(FormatParamsText(params))
+	w.mutateActiveRequestUI(func(req *apitesting.Request) {
+		req.Params = params
+	}, false)
+}
+
+func (w *workbench) addParamRowUI() {
+	rows := append([]*paramRowState(nil), w.paramsRowsSig.Peek()...)
+	rows = append(rows, &paramRowState{
+		ID:      newLocalID("prm"),
+		Enabled: ui.NewSignal(true),
+		Type:    ui.NewSignal("query"),
+		Key:     ui.NewSignal(""),
+		Value:   ui.NewSignal(""),
+	})
+	w.paramsRowsSig.Set(rows)
+	w.commitParamRowsUI()
+}
+
+func (w *workbench) removeParamRowUI(id string) {
+	cur := w.paramsRowsSig.Peek()
+	next := make([]*paramRowState, 0, len(cur))
+	for _, r := range cur {
+		if r.ID != id {
+			next = append(next, r)
+		}
+	}
+	w.paramsRowsSig.Set(next)
+	w.commitParamRowsUI()
+}
+
+func (w *workbench) commitHeaderRowsUI() {
+	headers := rowStatesToHeaders(w.headersRowsSig.Peek())
+	w.headersTextSig.Set(FormatHeadersText(headers))
+	w.mutateActiveRequestUI(func(req *apitesting.Request) {
+		req.Headers = headers
+	}, false)
+}
+
+func (w *workbench) addHeaderRowUI() {
+	rows := append([]*kvRowState(nil), w.headersRowsSig.Peek()...)
+	rows = append(rows, &kvRowState{
+		ID:      newLocalID("hdr"),
+		Enabled: ui.NewSignal(true),
+		Key:     ui.NewSignal(""),
+		Value:   ui.NewSignal(""),
+	})
+	w.headersRowsSig.Set(rows)
+	w.commitHeaderRowsUI()
+}
+
+func (w *workbench) removeHeaderRowUI(id string) {
+	cur := w.headersRowsSig.Peek()
+	next := make([]*kvRowState, 0, len(cur))
+	for _, r := range cur {
+		if r.ID != id {
+			next = append(next, r)
+		}
+	}
+	w.headersRowsSig.Set(next)
+	w.commitHeaderRowsUI()
+}
+
+func (w *workbench) commitFormFieldsUI() {
+	fields := rowStatesToFormFields(w.formFieldsRowsSig.Peek())
+	w.mutateActiveRequestUI(func(req *apitesting.Request) {
+		req.FormFields = fields
+	}, false)
+}
+
+func (w *workbench) addFormFieldRowUI(fieldType string) {
+	if fieldType != "file" {
+		fieldType = "text"
+	}
+	rows := append([]*formFieldRowState(nil), w.formFieldsRowsSig.Peek()...)
+	rows = append(rows, &formFieldRowState{
+		ID:      newLocalID("fld"),
+		Enabled: ui.NewSignal(true),
+		Name:    ui.NewSignal(""),
+		Type:    ui.NewSignal(fieldType),
+		Value:   ui.NewSignal(""),
+	})
+	w.formFieldsRowsSig.Set(rows)
+	w.commitFormFieldsUI()
+}
+
+func (w *workbench) removeFormFieldRowUI(id string) {
+	cur := w.formFieldsRowsSig.Peek()
+	next := make([]*formFieldRowState, 0, len(cur))
+	for _, r := range cur {
+		if r.ID != id {
+			next = append(next, r)
+		}
+	}
+	w.formFieldsRowsSig.Set(next)
+	w.commitFormFieldsUI()
+}
+
+func (w *workbench) commitAssertionsUI() {
+	asserts := rowStatesToAssertions(w.assertionsRowsSig.Peek())
+	w.assertionsTextSig.Set(FormatAssertionsText(asserts))
+	w.mutateActiveRequestUI(func(req *apitesting.Request) {
+		req.Assertions = asserts
+	}, false)
+}
+
+func (w *workbench) addAssertionRowUI(kind, target, op, expected string) {
+	rows := append([]*assertionRowState(nil), w.assertionsRowsSig.Peek()...)
+	rows = append(rows, &assertionRowState{
+		ID:       newLocalID("ast"),
+		Enabled:  ui.NewSignal(true),
+		Kind:     ui.NewSignal(firstNonEmpty(kind, "status")),
+		Target:   ui.NewSignal(target),
+		Operator: ui.NewSignal(firstNonEmpty(op, "equals")),
+		Expected: ui.NewSignal(expected),
+	})
+	w.assertionsRowsSig.Set(rows)
+	w.commitAssertionsUI()
+}
+
+func (w *workbench) removeAssertionRowUI(id string) {
+	cur := w.assertionsRowsSig.Peek()
+	next := make([]*assertionRowState, 0, len(cur))
+	for _, r := range cur {
+		if r.ID != id {
+			next = append(next, r)
+		}
+	}
+	w.assertionsRowsSig.Set(next)
+	w.commitAssertionsUI()
+}
+
+func (w *workbench) commitExtractsUI() {
+	extracts := rowStatesToExtracts(w.extractsRowsSig.Peek())
+	w.extractsTextSig.Set(FormatVarExtractsText(extracts))
+	w.mutateActiveRequestUI(func(req *apitesting.Request) {
+		req.Vars = extracts
+	}, false)
+}
+
+func (w *workbench) addExtractRowUI() {
+	rows := append([]*extractRowState(nil), w.extractsRowsSig.Peek()...)
+	rows = append(rows, &extractRowState{
+		ID:      newLocalID("ext"),
+		Enabled: ui.NewSignal(true),
+		Name:    ui.NewSignal(""),
+		Source:  ui.NewSignal("json"),
+		Target:  ui.NewSignal("$.data.token"),
+		Scope:   ui.NewSignal("environment"),
+	})
+	w.extractsRowsSig.Set(rows)
+	w.commitExtractsUI()
+}
+
+func (w *workbench) removeExtractRowUI(id string) {
+	cur := w.extractsRowsSig.Peek()
+	next := make([]*extractRowState, 0, len(cur))
+	for _, r := range cur {
+		if r.ID != id {
+			next = append(next, r)
+		}
+	}
+	w.extractsRowsSig.Set(next)
+	w.commitExtractsUI()
+}
+
+func (w *workbench) commitEnvVarRowsUI() {
+	vars := rowStatesToVariables(w.envVarRowsSig.Peek())
+	w.envVarsTextSig.Set(FormatVariablesText(vars))
 	w.mu.Lock()
+	if w.draft != nil {
+		for i := range w.draft.Environments {
+			if w.draft.Environments[i].ID == w.activeEnv {
+				w.draft.Environments[i].Variables = vars
+				w.draft.Environments[i].UpdatedAt = time.Now().Unix()
+				w.dirty = true
+				break
+			}
+		}
+	}
+	w.mu.Unlock()
+	w.dirtySig.Set(true)
+}
+
+func (w *workbench) addEnvVarRowUI() {
+	rows := append([]*varRowState(nil), w.envVarRowsSig.Peek()...)
+	rows = append(rows, &varRowState{
+		ID:      newLocalID("var"),
+		Enabled: ui.NewSignal(true),
+		Key:     ui.NewSignal(""),
+		Value:   ui.NewSignal(""),
+		Secret:  ui.NewSignal(false),
+		Reveal:  ui.NewSignal(false),
+	})
+	w.envVarRowsSig.Set(rows)
+	w.commitEnvVarRowsUI()
+}
+
+func (w *workbench) removeEnvVarRowUI(id string) {
+	cur := w.envVarRowsSig.Peek()
+	next := make([]*varRowState, 0, len(cur))
+	for _, r := range cur {
+		if r.ID != id {
+			next = append(next, r)
+		}
+	}
+	w.envVarRowsSig.Set(next)
+	w.commitEnvVarRowsUI()
+}
+
+func (w *workbench) commitColVarRowsUI() {
+	vars := rowStatesToVariables(w.colVarRowsSig.Peek())
+	w.colVarsTextSig.Set(FormatVariablesText(vars))
+	w.mu.Lock()
+	if w.draft != nil {
+		w.draft.Variables = vars
+		w.dirty = true
+	}
+	w.mu.Unlock()
+	w.dirtySig.Set(true)
+}
+
+func (w *workbench) addColVarRowUI() {
+	rows := append([]*varRowState(nil), w.colVarRowsSig.Peek()...)
+	rows = append(rows, &varRowState{
+		ID:      newLocalID("var"),
+		Enabled: ui.NewSignal(true),
+		Key:     ui.NewSignal(""),
+		Value:   ui.NewSignal(""),
+		Secret:  ui.NewSignal(false),
+		Reveal:  ui.NewSignal(false),
+	})
+	w.colVarRowsSig.Set(rows)
+	w.commitColVarRowsUI()
+}
+
+func (w *workbench) removeColVarRowUI(id string) {
+	cur := w.colVarRowsSig.Peek()
+	next := make([]*varRowState, 0, len(cur))
+	for _, r := range cur {
+		if r.ID != id {
+			next = append(next, r)
+		}
+	}
+	w.colVarRowsSig.Set(next)
+	w.commitColVarRowsUI()
+}
+
+func (w *workbench) setActiveEnvNameUI(name string) {
+	w.mu.Lock()
+	var envsCopy []apitesting.Environment
 	if w.draft != nil {
 		for i := range w.draft.Environments {
 			if w.draft.Environments[i].ID == w.activeEnv {
@@ -564,16 +1244,23 @@ func (w *workbench) setActiveEnvName(name string) {
 				break
 			}
 		}
+		envsCopy = append([]apitesting.Environment(nil), w.draft.Environments...)
 	}
 	w.mu.Unlock()
+	w.dirtySig.Set(true)
+	if envsCopy != nil {
+		w.draftEnvsSig.Set(envsCopy)
+	}
 }
 
-func (w *workbench) setActiveEnvVars(text string) {
+func (w *workbench) setActiveEnvVarsTextUI(text string) {
 	w.mu.Lock()
+	var parsed []apitesting.Variable
 	if w.draft != nil {
 		for i := range w.draft.Environments {
 			if w.draft.Environments[i].ID == w.activeEnv {
-				w.draft.Environments[i].Variables = ParseVariablesText(text, w.draft.Environments[i].Variables)
+				parsed = ParseVariablesText(text, w.draft.Environments[i].Variables)
+				w.draft.Environments[i].Variables = parsed
 				w.draft.Environments[i].UpdatedAt = time.Now().Unix()
 				w.dirty = true
 				break
@@ -581,101 +1268,187 @@ func (w *workbench) setActiveEnvVars(text string) {
 		}
 	}
 	w.mu.Unlock()
+	w.envVarsTextSig.Set(text)
+	w.envVarRowsSig.Set(variablesToRowStates(parsed))
+	w.dirtySig.Set(true)
 }
 
-func (w *workbench) setCollectionVars(text string) {
+func (w *workbench) setCollectionVarsTextUI(text string) {
 	w.mu.Lock()
+	var parsed []apitesting.Variable
 	if w.draft != nil {
-		w.draft.Variables = ParseVariablesText(text, w.draft.Variables)
+		parsed = ParseVariablesText(text, w.draft.Variables)
+		w.draft.Variables = parsed
 		w.dirty = true
 	}
 	w.mu.Unlock()
+	w.colVarsTextSig.Set(text)
+	w.colVarRowsSig.Set(variablesToRowStates(parsed))
+	w.dirtySig.Set(true)
 }
 
-func (w *workbench) selectCollection(id string) {
+func (w *workbench) commitCollectionSettingsUI() {
+	name := strings.TrimSpace(w.colSettingsNameSig.Peek())
+	authType := normalizeAuthType(w.colAuthTypeSig.Peek())
+	if authType == "inherit" {
+		authType = "none"
+	}
+	authCfg := &apitesting.AuthConfig{
+		Type:     authType,
+		Token:    w.colAuthTokenSig.Peek(),
+		Username: w.colAuthUserSig.Peek(),
+		Password: w.colAuthPassSig.Peek(),
+		Key:      w.colAuthKeySig.Peek(),
+		Value:    w.colAuthValSig.Peek(),
+		In:       normalizeAPIKeyIn(w.colAuthInSig.Peek()),
+	}
+	headers := rowStatesToHeaders(w.colHeadersRowsSig.Peek())
+
 	w.mu.Lock()
-	if w.activeCollection == id && w.draft != nil {
-		w.mu.Unlock()
+	if w.draft != nil {
+		if name != "" {
+			w.draft.Name = name
+		}
+		w.draft.Auth = authCfg
+		w.draft.Headers = headers
+		w.dirty = true
+	}
+	w.mu.Unlock()
+	w.dirtySig.Set(true)
+}
+
+func (w *workbench) addCollectionHeaderRowUI() {
+	rows := append([]*kvRowState(nil), w.colHeadersRowsSig.Peek()...)
+	rows = append(rows, &kvRowState{
+		ID:      newLocalID("chdr"),
+		Enabled: ui.NewSignal(true),
+		Key:     ui.NewSignal(""),
+		Value:   ui.NewSignal(""),
+	})
+	w.colHeadersRowsSig.Set(rows)
+	w.commitCollectionSettingsUI()
+}
+
+func (w *workbench) removeCollectionHeaderRowUI(id string) {
+	cur := w.colHeadersRowsSig.Peek()
+	next := make([]*kvRowState, 0, len(cur))
+	for _, r := range cur {
+		if r.ID != id {
+			next = append(next, r)
+		}
+	}
+	w.colHeadersRowsSig.Set(next)
+	w.commitCollectionSettingsUI()
+}
+
+// --- Collection Switching with Unsaved Warning ---
+
+func (w *workbench) requestSwitchCollectionUI(targetID string) {
+	targetID = strings.TrimSpace(targetID)
+	curID := w.activeCollectionSig.Peek()
+	if targetID == "" || targetID == curID {
 		return
 	}
-	api := w.deps.API
-	w.mu.Unlock()
+	if w.dirtySig.Peek() {
+		w.colSelectIDSig.Set(curID)
+		w.pendingCollectionIDSig.Set(targetID)
+		w.unsavedDialogOpenSig.Set(true)
+		return
+	}
+	w.performSwitchCollectionUI(targetID)
+}
 
-	if api != nil {
-		st := api.SetActiveCollection(id)
-		w.applyServiceStatus(st, id, "", "")
+func (w *workbench) performSwitchCollectionUI(id string) {
+	if w.deps.API == nil {
+		return
+	}
+	st := w.deps.API.SetActiveCollection(id)
+	w.applyServiceStatusUI(st, id, "", "")
+}
+
+func (w *workbench) saveAndSwitchCollectionUI() {
+	targetID := w.pendingCollectionIDSig.Peek()
+	w.unsavedDialogOpenSig.Set(false)
+	w.pendingCollectionIDSig.Set("")
+	if !w.saveCollection() {
+		return
+	}
+	if targetID != "" {
+		w.performSwitchCollectionUI(targetID)
 	}
 }
 
-func (w *workbench) selectRequest(id string) {
+func (w *workbench) discardAndSwitchCollectionUI() {
+	targetID := w.pendingCollectionIDSig.Peek()
+	w.unsavedDialogOpenSig.Set(false)
+	w.pendingCollectionIDSig.Set("")
+	if targetID != "" {
+		w.performSwitchCollectionUI(targetID)
+	}
+}
+
+func (w *workbench) cancelPendingCollectionSwitchUI() {
+	w.unsavedDialogOpenSig.Set(false)
+	w.pendingCollectionIDSig.Set("")
+	w.colSelectIDSig.Set(w.activeCollectionSig.Peek())
+}
+
+// --- Selection & CRUD ---
+
+func (w *workbench) selectRequestUI(id string) {
 	w.mu.Lock()
 	if w.draft == nil || w.activeRequest == id {
 		w.mu.Unlock()
 		return
 	}
-	exists := false
-	for _, r := range w.draft.Requests {
-		if r.ID == id {
-			exists = true
+	var target *apitesting.Request
+	for i := range w.draft.Requests {
+		if w.draft.Requests[i].ID == id {
+			r := cloneRequest(w.draft.Requests[i])
+			target = &r
 			break
 		}
 	}
-	if !exists {
+	if target == nil {
 		w.mu.Unlock()
 		return
 	}
 	w.activeRequest = id
 	w.draft.ActiveRequestID = id
-	w.editorRev++
-	w.respRev++
 	w.mu.Unlock()
-	w.invalidate()
+
+	w.activeRequestSig.Set(id)
+	w.treeSelectedKeySig.Set(id)
+	w.loadRequestIntoSignalsUI(target)
+	w.syncActiveResponseForRequestUI(id)
 }
 
-func (w *workbench) selectEnvironment(id string) {
+func (w *workbench) selectEnvironmentUI(id string) {
 	w.mu.Lock()
 	if w.draft == nil || w.activeEnv == id {
 		w.mu.Unlock()
 		return
 	}
-	found := false
+	var colCopy *apitesting.Collection
 	for i := range w.draft.Environments {
 		if w.draft.Environments[i].ID == id {
 			w.activeEnv = id
 			w.draft.ActiveEnvironmentID = id
 			w.dirty = true
-			w.editorRev++
-			found = true
+			c := cloneCollection(*w.draft)
+			colCopy = &c
 			break
 		}
 	}
 	w.mu.Unlock()
-	if found {
-		w.invalidate()
+	if colCopy != nil {
+		w.activeEnvSig.Set(id)
+		w.dirtySig.Set(true)
+		w.syncEnvSignalsUI(colCopy, id)
 	}
 }
 
-func (w *workbench) setEditorTab(tab int) {
-	w.mu.Lock()
-	w.activeEditorTab = tab
-	w.editorRev++
-	w.mu.Unlock()
-	w.uiEditorTab = tab
-	w.invalidate()
-}
-
-func (w *workbench) setResponseTab(tab int) {
-	w.mu.Lock()
-	w.activeRespTab = tab
-	w.respRev++
-	w.mu.Unlock()
-	w.uiRespTab = tab
-	w.invalidate()
-}
-
-// --- Collection / Request / Environment CRUD ---
-
-func (w *workbench) createCollection() {
+func (w *workbench) createCollectionUI() {
 	if w.deps.API == nil {
 		w.notifyError("API 测试服务未初始化")
 		return
@@ -685,11 +1458,11 @@ func (w *workbench) createCollection() {
 		w.notifyError("创建集合失败：" + st.LastSaveError)
 		return
 	}
-	w.applyServiceStatus(st, st.ActiveCollectionID, "", "")
+	w.applyServiceStatusUI(st, st.ActiveCollectionID, "", "")
 	w.notifySuccess("已创建新集合")
 }
 
-func (w *workbench) deleteCollection() {
+func (w *workbench) deleteCollectionUI() {
 	if w.deps.API == nil {
 		w.notifyError("API 测试服务未初始化")
 		return
@@ -707,11 +1480,11 @@ func (w *workbench) deleteCollection() {
 		w.notifyError("删除集合失败：" + st.LastSaveError)
 		return
 	}
-	w.applyServiceStatus(st, st.ActiveCollectionID, "", "")
+	w.applyServiceStatusUI(st, st.ActiveCollectionID, "", "")
 	w.notifySuccess("已删除集合")
 }
 
-func (w *workbench) addRequest() {
+func (w *workbench) addRequestUI() {
 	w.mu.Lock()
 	if w.draft == nil {
 		w.mu.Unlock()
@@ -734,15 +1507,66 @@ func (w *workbench) addRequest() {
 	w.draft.Requests = append(w.draft.Requests, newReq)
 	w.activeRequest = newReq.ID
 	w.draft.ActiveRequestID = newReq.ID
-	w.activeEditorTab = editorTabParams
 	w.dirty = true
-	w.editorRev++
-	w.respRev++
+	reqsCopy := make([]apitesting.Request, len(w.draft.Requests))
+	for i, r := range w.draft.Requests {
+		reqsCopy[i] = cloneRequest(r)
+	}
 	w.mu.Unlock()
-	w.invalidate()
+
+	w.dirtySig.Set(true)
+	w.draftRequestsSig.Set(reqsCopy)
+	w.activeRequestSig.Set(newReq.ID)
+	w.treeSelectedKeySig.Set(newReq.ID)
+	w.editorTabSig.Set(editorTabParams)
+	w.loadRequestIntoSignalsUI(&newReq)
+	w.syncActiveResponseForRequestUI(newReq.ID)
 }
 
-func (w *workbench) duplicateRequest(targetID string) {
+func (w *workbench) importParsedRequestUI(parsed apitesting.Request, asNew bool) {
+	w.mu.Lock()
+	if w.draft == nil {
+		w.mu.Unlock()
+		return
+	}
+	var activeReq apitesting.Request
+	if asNew || w.activeRequest == "" {
+		parsed.ID = newLocalID("req")
+		parsed.UpdatedAt = time.Now().Unix()
+		w.draft.Requests = append(w.draft.Requests, parsed)
+		w.activeRequest = parsed.ID
+		w.draft.ActiveRequestID = parsed.ID
+		activeReq = cloneRequest(parsed)
+	} else {
+		for i := range w.draft.Requests {
+			if w.draft.Requests[i].ID == w.activeRequest {
+				parsed.ID = w.draft.Requests[i].ID
+				if parsed.Folder == "" {
+					parsed.Folder = w.draft.Requests[i].Folder
+				}
+				parsed.UpdatedAt = time.Now().Unix()
+				w.draft.Requests[i] = parsed
+				activeReq = cloneRequest(parsed)
+				break
+			}
+		}
+	}
+	w.dirty = true
+	reqsCopy := make([]apitesting.Request, len(w.draft.Requests))
+	for i, r := range w.draft.Requests {
+		reqsCopy[i] = cloneRequest(r)
+	}
+	w.mu.Unlock()
+
+	w.dirtySig.Set(true)
+	w.draftRequestsSig.Set(reqsCopy)
+	w.activeRequestSig.Set(activeReq.ID)
+	w.treeSelectedKeySig.Set(activeReq.ID)
+	w.loadRequestIntoSignalsUI(&activeReq)
+	w.notifySuccess("已导入 cURL 请求：" + activeReq.Name)
+}
+
+func (w *workbench) duplicateRequestUI(targetID string) {
 	w.mu.Lock()
 	if w.draft == nil {
 		w.mu.Unlock()
@@ -767,7 +1591,6 @@ func (w *workbench) duplicateRequest(targetID string) {
 	copied.Name = firstNonEmpty(copied.Name, "请求") + " 副本"
 	copied.UpdatedAt = time.Now().Unix()
 
-	// Insert right after source request.
 	next := make([]apitesting.Request, 0, len(w.draft.Requests)+1)
 	next = append(next, w.draft.Requests[:idx+1]...)
 	next = append(next, copied)
@@ -776,15 +1599,22 @@ func (w *workbench) duplicateRequest(targetID string) {
 	w.activeRequest = copied.ID
 	w.draft.ActiveRequestID = copied.ID
 	w.dirty = true
-	w.editorRev++
-	w.respRev++
+	reqsCopy := make([]apitesting.Request, len(w.draft.Requests))
+	for i, r := range w.draft.Requests {
+		reqsCopy[i] = cloneRequest(r)
+	}
 	w.mu.Unlock()
 
+	w.dirtySig.Set(true)
+	w.draftRequestsSig.Set(reqsCopy)
+	w.activeRequestSig.Set(copied.ID)
+	w.treeSelectedKeySig.Set(copied.ID)
+	w.loadRequestIntoSignalsUI(&copied)
+	w.syncActiveResponseForRequestUI(copied.ID)
 	w.notifySuccess("已复制请求：" + copied.Name)
-	w.invalidate()
 }
 
-func (w *workbench) deleteRequestByID(targetID string) {
+func (w *workbench) deleteRequestByIDUI(targetID string) {
 	w.mu.Lock()
 	if w.draft == nil {
 		w.mu.Unlock()
@@ -792,10 +1622,6 @@ func (w *workbench) deleteRequestByID(targetID string) {
 	}
 	if targetID == "" {
 		targetID = w.activeRequest
-	}
-	if targetID == "" {
-		w.mu.Unlock()
-		return
 	}
 	if len(w.draft.Requests) <= 1 {
 		w.mu.Unlock()
@@ -825,16 +1651,30 @@ func (w *workbench) deleteRequestByID(targetID string) {
 		w.draft.ActiveRequestID = w.activeRequest
 	}
 	delete(w.responses, targetID)
+	delete(w.sseHistory, targetID)
 	w.dirty = true
-	w.editorRev++
-	w.respRev++
+	activeID := w.activeRequest
+	var activeReq *apitesting.Request
+	reqsCopy := make([]apitesting.Request, len(w.draft.Requests))
+	for i, r := range w.draft.Requests {
+		reqsCopy[i] = cloneRequest(r)
+		if r.ID == activeID {
+			cp := cloneRequest(r)
+			activeReq = &cp
+		}
+	}
 	w.mu.Unlock()
 
+	w.dirtySig.Set(true)
+	w.draftRequestsSig.Set(reqsCopy)
+	w.activeRequestSig.Set(activeID)
+	w.treeSelectedKeySig.Set(activeID)
+	w.loadRequestIntoSignalsUI(activeReq)
+	w.syncActiveResponseForRequestUI(activeID)
 	w.notifyInfo("已删除请求（点击「保存」以持久化）")
-	w.invalidate()
 }
 
-func (w *workbench) addEnvironment() {
+func (w *workbench) addEnvironmentUI() {
 	w.mu.Lock()
 	if w.draft == nil {
 		w.mu.Unlock()
@@ -850,14 +1690,17 @@ func (w *workbench) addEnvironment() {
 	w.activeEnv = env.ID
 	w.draft.ActiveEnvironmentID = env.ID
 	w.dirty = true
-	w.editorRev++
+	colCopy := cloneCollection(*w.draft)
 	w.mu.Unlock()
 
+	w.dirtySig.Set(true)
+	w.draftEnvsSig.Set(append([]apitesting.Environment(nil), colCopy.Environments...))
+	w.activeEnvSig.Set(env.ID)
+	w.syncEnvSignalsUI(&colCopy, env.ID)
 	w.notifyInfo("已新建环境，编辑后点击「保存变量」生效")
-	w.invalidate()
 }
 
-func (w *workbench) deleteEnvironment() {
+func (w *workbench) deleteEnvironmentUI() {
 	w.mu.Lock()
 	if w.draft == nil || len(w.draft.Environments) <= 1 {
 		w.mu.Unlock()
@@ -875,11 +1718,14 @@ func (w *workbench) deleteEnvironment() {
 	w.activeEnv = nextEnvs[0].ID
 	w.draft.ActiveEnvironmentID = w.activeEnv
 	w.dirty = true
-	w.editorRev++
+	colCopy := cloneCollection(*w.draft)
 	w.mu.Unlock()
 
+	w.dirtySig.Set(true)
+	w.draftEnvsSig.Set(append([]apitesting.Environment(nil), colCopy.Environments...))
+	w.activeEnvSig.Set(colCopy.ActiveEnvironmentID)
+	w.syncEnvSignalsUI(&colCopy, colCopy.ActiveEnvironmentID)
 	w.notifyInfo("已删除环境（点击「保存变量」以持久化）")
-	w.invalidate()
 }
 
 func (w *workbench) saveCollection() bool {
@@ -903,18 +1749,86 @@ func (w *workbench) saveCollection() bool {
 		w.notifyError("保存失败：" + st.LastSaveError)
 		return false
 	}
-	w.applyServiceStatus(st, colID, reqID, envID)
+	w.applyServiceStatusUI(st, colID, reqID, envID)
 	w.notifySuccess("已保存集合")
 	return true
 }
 
-func (w *workbench) saveEnvironments() {
+// saveVariablesPreservingDraft saves collection/environment variables without discarding
+// unsaved edits in the current request draft (persisting the full active draft cleanly).
+func (w *workbench) saveEnvironmentsUI() {
 	if w.saveCollection() {
 		w.notifySuccess("环境变量已保存")
 	}
 }
 
-// --- Execution (always off UI thread) ---
+// mergeExtractedVariablesIntoDraftUI updates extracted variables directly inside the active
+// in-memory draft and variable signals so unsaved edits in the current request are NEVER lost!
+func (w *workbench) mergeExtractedVariablesIntoDraftUI(colID, envID string, extracted []apitesting.ExtractedVariable) {
+	if len(extracted) == 0 {
+		return
+	}
+	valid := make([]apitesting.ExtractedVariable, 0, len(extracted))
+	for _, item := range extracted {
+		if item.OK && strings.TrimSpace(item.Name) != "" {
+			valid = append(valid, item)
+		}
+	}
+	if len(valid) == 0 {
+		return
+	}
+
+	upsertVar := func(vars []apitesting.Variable, name, val string) []apitesting.Variable {
+		for i := range vars {
+			if strings.TrimSpace(vars[i].Name) == name {
+				vars[i].Value = val
+				vars[i].Enabled = true
+				return vars
+			}
+		}
+		return append(vars, apitesting.Variable{
+			ID:      newLocalID("var"),
+			Name:    name,
+			Value:   val,
+			Enabled: true,
+		})
+	}
+
+	w.mu.Lock()
+	if w.draft == nil || w.draft.ID != colID {
+		w.mu.Unlock()
+		return
+	}
+	targetEnvID := envID
+	if targetEnvID == "" {
+		targetEnvID = w.activeEnv
+	}
+	envIdx := -1
+	for i := range w.draft.Environments {
+		if w.draft.Environments[i].ID == targetEnvID {
+			envIdx = i
+			break
+		}
+	}
+	for _, item := range valid {
+		if item.Scope == "collection" || envIdx < 0 {
+			w.draft.Variables = upsertVar(w.draft.Variables, item.Name, item.Value)
+		} else {
+			w.draft.Environments[envIdx].Variables = upsertVar(w.draft.Environments[envIdx].Variables, item.Name, item.Value)
+			w.draft.Environments[envIdx].UpdatedAt = time.Now().Unix()
+		}
+	}
+	colCopy := cloneCollection(*w.draft)
+	curEnvID := w.activeEnv
+	w.mu.Unlock()
+
+	w.colVarRowsSig.Set(variablesToRowStates(colCopy.Variables))
+	w.colVarsTextSig.Set(FormatVariablesText(colCopy.Variables))
+	w.draftEnvsSig.Set(append([]apitesting.Environment(nil), colCopy.Environments...))
+	w.syncEnvSignalsUI(&colCopy, curEnvID)
+}
+
+// --- Execution (Incremental SSE Push, Zero Polling) ---
 
 func (w *workbench) effectiveVariablesLocked() map[string]string {
 	vars := make(map[string]string)
@@ -968,94 +1882,93 @@ func (w *workbench) sendRequest() {
 		return
 	}
 	runID := newLocalID("run")
-	pollStop := make(chan struct{})
 	w.runningReq = true
-	w.runningStartedAt = time.Now()
 	w.activeRunID = runID
-	w.pollStop = pollStop
 	delete(w.responses, req.ID)
-	w.activeRespTab = respTabBody
-	w.respRev++
-	runReq := apitesting.RunRequest{
-		CollectionID:      w.draft.ID,
-		EnvironmentID:     w.activeEnv,
-		Request:           req,
-		TimeoutSeconds:    30,
-		RunID:             runID,
-		Variables:         w.effectiveVariablesLocked(),
-		CollectionAuth:    w.draft.Auth,
-		CollectionHeaders: w.draft.Headers,
+	delete(w.sseHistory, req.ID)
+
+	timeoutSec := 30
+	if req.Settings != nil && req.Settings.TimeoutSeconds > 0 {
+		timeoutSec = req.Settings.TimeoutSeconds
 	}
 	reqID := req.ID
 	colID := w.draft.ID
 	envID := w.activeEnv
 	api := w.deps.API
+
+	runReq := apitesting.RunRequest{
+		CollectionID:      colID,
+		EnvironmentID:     envID,
+		Request:           req,
+		TimeoutSeconds:    timeoutSec,
+		RunID:             runID,
+		Variables:         w.effectiveVariablesLocked(),
+		CollectionAuth:    w.draft.Auth,
+		CollectionHeaders: append([]apitesting.Header(nil), w.draft.Headers...),
+	}
 	w.mu.Unlock()
 
-	w.invalidate()
+	w.postUI(func() {
+		w.runningReqSig.Set(true)
+		w.respTabSig.Set(respTabBody)
+		w.applyResponseViewUI(nil, nil)
+	})
 
-	pollDone := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(60 * time.Millisecond)
-		defer ticker.Stop()
-		lastUpdatedAt := int64(-1)
-		lastBodyLen := -1
-		lastStatus := -1
-		lastHeartbeat := time.Now()
-		for {
-			select {
-			case <-pollDone:
-				return
-			case <-pollStop:
-				return
-			case <-ticker.C:
-				snap := api.RunSnapshot(runID)
-				if !snap.OK || !snap.Running {
-					continue
-				}
-				hasContent := snap.Result.StatusCode > 0 || snap.Result.BodySize > 0 || snap.Result.Streaming
-				if !hasContent {
-					if time.Since(lastHeartbeat) >= 250*time.Millisecond {
-						lastHeartbeat = time.Now()
-						w.invalidate()
-					}
-					continue
-				}
-				if snap.UpdatedAt == lastUpdatedAt && len(snap.Result.Body) == lastBodyLen && snap.Result.StatusCode == lastStatus {
-					if time.Since(lastHeartbeat) >= 250*time.Millisecond {
-						lastHeartbeat = time.Now()
-						w.invalidate()
-					}
-					continue
-				}
-				lastHeartbeat = time.Now()
-				w.mu.Lock()
-				closed := w.closed
-				sameRun := w.activeRunID == runID
-				sameActive := w.activeRequest == reqID
-				if !closed && sameRun {
-					w.responses[reqID] = snap.Result
-					if sameActive {
-						w.respRev++
-					}
-				}
-				w.mu.Unlock()
-				if closed || !sameRun {
-					return
-				}
-				lastUpdatedAt = snap.UpdatedAt
-				lastBodyLen = len(snap.Result.Body)
-				lastStatus = snap.Result.StatusCode
-				if sameActive {
-					w.invalidate()
-				}
-			}
+	// Incremental push callbacks (zero polling, zero O(N^2) string conversions!)
+	runReq.OnResponseHeaders = func(hdrRes apitesting.RunResult) {
+		w.mu.Lock()
+		if w.closed || w.activeRunID != runID {
+			w.mu.Unlock()
+			return
 		}
-	}()
+		w.responses[reqID] = hdrRes
+		sameActive := w.activeRequest == reqID
+		w.mu.Unlock()
+
+		if sameActive {
+			cp := hdrRes
+			w.postUI(func() {
+				w.activeRespSig.Set(&cp)
+				if cp.Streaming {
+					w.respTabSig.Set(respTabSSE)
+				}
+			})
+		}
+	}
+
+	runReq.OnSSEEvent = func(ev apitesting.SSEEvent) {
+		item := sseEventItem{
+			Seq:        ev.Seq,
+			Event:      ev.Event,
+			ID:         ev.ID,
+			Data:       ev.Data,
+			Bytes:      ev.Bytes,
+			ReceivedAt: ev.ReceivedAt,
+		}
+		w.mu.Lock()
+		if w.closed || w.activeRunID != runID {
+			w.mu.Unlock()
+			return
+		}
+		w.sseHistory[reqID] = append(w.sseHistory[reqID], item)
+		sameActive := w.activeRequest == reqID
+		w.mu.Unlock()
+
+		if sameActive {
+			rawChunk := formatSSEEventRawLine(ev)
+			w.postUI(func() {
+				cur := w.sseEventsSig.Peek()
+				next := make([]sseEventItem, len(cur)+1)
+				copy(next, cur)
+				next[len(cur)] = item
+				w.sseEventsSig.Set(next)
+				w.sseRawBuf.EditRemote(editor.Edit{Start: w.sseRawBuf.Len(), End: w.sseRawBuf.Len(), Text: rawChunk})
+			})
+		}
+	}
 
 	go func() {
 		res := api.Run(runReq)
-		close(pollDone)
 
 		w.mu.Lock()
 		if w.closed {
@@ -1065,28 +1978,50 @@ func (w *workbench) sendRequest() {
 		if w.activeRunID == runID {
 			w.runningReq = false
 			w.activeRunID = ""
-			w.pollStop = nil
 		}
 		w.responses[reqID] = res
 		sameActive := w.activeRequest == reqID
-		if sameActive {
-			w.respRev++
-		}
-		extracted := len(res.ExtractedVariables) > 0
-		isDirty := w.dirty
+		sseItems := append([]sseEventItem(nil), w.sseHistory[reqID]...)
 		w.mu.Unlock()
 
-		if extracted && !isDirty {
-			st := api.Status()
-			w.applyServiceStatus(st, colID, reqID, envID)
-		}
-		if !res.OK && res.Error != "" {
-			w.notifyError(firstNonEmpty(res.Message, "请求失败") + "：" + res.Error)
-		} else {
-			w.notifySuccess(firstNonEmpty(res.Message, "请求完成"))
-		}
-		w.invalidate()
+		cp := res
+		w.postUI(func() {
+			w.runningReqSig.Set(false)
+			if len(cp.ExtractedVariables) > 0 {
+				w.mergeExtractedVariablesIntoDraftUI(colID, envID, cp.ExtractedVariables)
+			}
+			if sameActive {
+				w.applyResponseViewUI(&cp, sseItems)
+			}
+			w.reloadHistoryUI()
+			if !cp.OK && cp.Error != "" {
+				w.notifyError(firstNonEmpty(cp.Message, "请求失败") + "：" + cp.Error)
+			} else {
+				w.notifySuccess(firstNonEmpty(cp.Message, "请求完成"))
+			}
+		})
 	}()
+}
+
+func formatSSEEventRawLine(ev apitesting.SSEEvent) string {
+	var sb strings.Builder
+	if ev.Event != "" && ev.Event != "message" {
+		sb.WriteString("event: ")
+		sb.WriteString(ev.Event)
+		sb.WriteByte('\n')
+	}
+	if ev.ID != "" {
+		sb.WriteString("id: ")
+		sb.WriteString(ev.ID)
+		sb.WriteByte('\n')
+	}
+	for _, line := range strings.Split(ev.Data, "\n") {
+		sb.WriteString("data: ")
+		sb.WriteString(line)
+		sb.WriteByte('\n')
+	}
+	sb.WriteByte('\n')
+	return sb.String()
 }
 
 func (w *workbench) stopRequest() {
@@ -1131,10 +2066,10 @@ func (w *workbench) runCollectionBatch() {
 		w.mu.Unlock()
 		return
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	w.runningCollection = true
+	w.batchCancel = cancel
 	w.runnerResult = nil
-	w.activeRespTab = respTabRunner
-	w.respRev++
 	colReq := apitesting.CollectionRunRequest{
 		CollectionID:   w.draft.ID,
 		EnvironmentID:  w.activeEnv,
@@ -1145,35 +2080,210 @@ func (w *workbench) runCollectionBatch() {
 	api := w.deps.API
 	w.mu.Unlock()
 
-	w.invalidate()
+	w.postUI(func() {
+		w.runningCollectionSig.Set(true)
+		w.runnerResultSig.Set(nil)
+		w.respTabSig.Set(respTabRunner)
+	})
 
 	go func() {
-		res := api.RunCollection(colReq)
+		defer cancel()
+		res := api.RunCollectionContext(ctx, colReq, func(progress apitesting.CollectionRunResult) {
+			cp := progress
+			w.mu.Lock()
+			if !w.closed {
+				w.runnerResult = &cp
+			}
+			w.mu.Unlock()
+			w.postUI(func() {
+				w.runnerResultSig.Set(&cp)
+			})
+		})
 		w.applyRunnerResult(res)
 	}()
 }
 
+func (w *workbench) cancelCollectionBatch() {
+	w.mu.Lock()
+	cancel := w.batchCancel
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		w.notifyInfo("正在取消批量运行...")
+	}
+}
+
 func (w *workbench) applyRunnerResult(res apitesting.CollectionRunResult) {
+	cp := res
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
 		return
 	}
 	w.runningCollection = false
-	copied := res
-	w.runnerResult = &copied
-	w.respRev++
+	w.batchCancel = nil
+	w.runnerResult = &cp
 	w.mu.Unlock()
 
-	if res.OK {
-		w.notifySuccess(firstNonEmpty(res.Message, "批量运行完成"))
-	} else {
-		w.notifyError(firstNonEmpty(res.Message, "批量运行完成（存在失败项）"))
-	}
-	w.invalidate()
+	w.postUI(func() {
+		w.runningCollectionSig.Set(false)
+		w.runnerResultSig.Set(&cp)
+		w.reloadHistoryUI()
+		if cp.OK {
+			w.notifySuccess(firstNonEmpty(cp.Message, "批量运行完成"))
+		} else {
+			w.notifyError(firstNonEmpty(cp.Message, "批量运行完成（存在失败或已取消）"))
+		}
+	})
 }
 
-// --- Git & Import / Export (always off UI thread) ---
+// --- History Actions ---
+
+func (w *workbench) inspectHistoryEntryUI(entry apitesting.HistoryEntry) {
+	resCopy := entry.Result
+	w.applyResponseViewUI(&resCopy, nil)
+	w.respTabSig.Set(respTabBody)
+}
+
+func (w *workbench) restoreHistoryRequestUI(entry apitesting.HistoryEntry) {
+	w.importParsedRequestUI(cloneRequest(entry.Request), true)
+	w.inspectHistoryEntryUI(entry)
+	w.sidebarTabSig.Set(sidebarTabCollections)
+}
+
+func (w *workbench) deleteHistoryEntryUI(id string) {
+	if w.deps.API == nil {
+		return
+	}
+	if err := w.deps.API.DeleteHistory(id); err != nil {
+		w.notifyError("删除历史记录失败：" + err.Error())
+		return
+	}
+	w.reloadHistoryUI()
+}
+
+func (w *workbench) clearHistoryUI() {
+	if w.deps.API == nil {
+		return
+	}
+	if err := w.deps.API.ClearHistory(); err != nil {
+		w.notifyError("清空历史失败：" + err.Error())
+		return
+	}
+	w.reloadHistoryUI()
+	w.notifyInfo("已清空请求历史")
+}
+
+// --- Git & Import / Export with Native File/Folder Pickers ---
+
+func (w *workbench) pickGitRepoDir() {
+	win := w.window()
+	cur := strings.TrimSpace(w.gitRepoPathSig.Peek())
+	go func() {
+		paths, err := w.pickOpenFile(mygo.OpenDialogOptions{
+			Parent:      win,
+			Title:       "选择 Git 仓库目录",
+			DefaultPath: cur,
+			Directory:   true,
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		p := paths[0]
+		w.postUI(func() {
+			w.gitRepoPathSig.Set(p)
+		})
+	}()
+}
+
+func (w *workbench) pickImportFile(directory bool) {
+	win := w.window()
+	cur := strings.TrimSpace(w.importPathSig.Peek())
+	title := "选择待导入文件 (JSON / Postman / Bruno .bru)"
+	var filters []mygo.FileFilter
+	if directory {
+		title = "选择 Bruno .bru 集合目录"
+	} else {
+		filters = []mygo.FileFilter{
+			{Name: "API 集合文件", Extensions: []string{"json", "bru"}},
+		}
+	}
+	go func() {
+		paths, err := w.pickOpenFile(mygo.OpenDialogOptions{
+			Parent:      win,
+			Title:       title,
+			DefaultPath: cur,
+			Directory:   directory,
+			Filters:     filters,
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		p := paths[0]
+		w.postUI(func() {
+			w.importPathSig.Set(p)
+		})
+	}()
+}
+
+func (w *workbench) pickExportFile() {
+	win := w.window()
+	cur := strings.TrimSpace(w.exportPathSig.Peek())
+	if cur == "" {
+		cur = "collection.json"
+	}
+	go func() {
+		target, err := w.pickSaveFile(mygo.SaveDialogOptions{
+			Parent:      win,
+			Title:       "导出集合为 JSON",
+			DefaultPath: cur,
+			Filters: []mygo.FileFilter{
+				{Name: "JSON 文件", Extensions: []string{"json"}},
+			},
+		})
+		if err != nil || strings.TrimSpace(target) == "" {
+			return
+		}
+		w.postUI(func() {
+			w.exportPathSig.Set(target)
+		})
+	}()
+}
+
+func (w *workbench) saveResponseToFile() {
+	res := w.activeRespSig.Peek()
+	if res == nil || w.deps.API == nil {
+		w.notifyError("当前没有可保存的响应内容")
+		return
+	}
+	cp := *res
+	win := w.window()
+	api := w.deps.API
+	defaultName := defaultResponseFilename(&cp)
+	go func() {
+		target, err := w.pickSaveFile(mygo.SaveDialogOptions{
+			Parent:      win,
+			Title:       "保存响应内容",
+			DefaultPath: defaultName,
+		})
+		if err != nil || strings.TrimSpace(target) == "" {
+			return
+		}
+		var saveRes apitesting.ExportResult
+		if cp.BodyBase64 != "" {
+			saveRes = api.SaveResponseBinary(target, cp.BodyBase64)
+		} else {
+			saveRes = api.SaveResponseBody(target, cp.Body)
+		}
+		w.postUI(func() {
+			if saveRes.OK {
+				w.notifySuccess("响应已保存：" + filepath.Base(saveRes.Path))
+			} else {
+				w.notifyError(firstNonEmpty(saveRes.Error, saveRes.Message, "保存响应失败"))
+			}
+		})
+	}()
+}
 
 func (w *workbench) configureGit(repoPath, remote string) {
 	if w.deps.API == nil {
@@ -1191,11 +2301,12 @@ func (w *workbench) configureGit(repoPath, remote string) {
 	api := w.deps.API
 	w.mu.Unlock()
 
-	w.invalidate()
+	w.gitBusySig.Set(true)
 
 	go func() {
 		res := api.ConfigureGit(colID, strings.TrimSpace(repoPath), strings.TrimSpace(remote))
 		st := api.Status()
+		cp := res
 
 		w.mu.Lock()
 		if w.closed {
@@ -1203,16 +2314,19 @@ func (w *workbench) configureGit(repoPath, remote string) {
 			return
 		}
 		w.gitBusy = false
-		w.gitStatus = &res
+		w.gitStatus = &cp
 		w.mu.Unlock()
 
-		if res.OK {
-			w.applyServiceStatus(st, colID, reqID, envID)
-			w.notifySuccess(firstNonEmpty(res.Message, "Git 配置完成"))
-		} else {
-			w.notifyError(firstNonEmpty(res.Error, res.Message, "Git 配置失败"))
-		}
-		w.invalidate()
+		w.postUI(func() {
+			w.gitBusySig.Set(false)
+			w.gitStatusSig.Set(&cp)
+			if cp.OK {
+				w.applyServiceStatusUI(st, colID, reqID, envID)
+				w.notifySuccess(firstNonEmpty(cp.Message, "Git 配置完成"))
+			} else {
+				w.notifyError(firstNonEmpty(cp.Error, cp.Message, "Git 配置失败"))
+			}
+		})
 	}()
 }
 
@@ -1230,20 +2344,24 @@ func (w *workbench) refreshGitStatus() {
 	api := w.deps.API
 	w.mu.Unlock()
 
-	w.invalidate()
+	w.postUI(func() { w.gitBusySig.Set(true) })
 
 	go func() {
 		res := api.GitStatus(colID)
+		cp := res
 		w.mu.Lock()
 		if w.closed {
 			w.mu.Unlock()
 			return
 		}
 		w.gitBusy = false
-		w.gitStatus = &res
+		w.gitStatus = &cp
 		w.mu.Unlock()
 
-		w.invalidate()
+		w.postUI(func() {
+			w.gitBusySig.Set(false)
+			w.gitStatusSig.Set(&cp)
+		})
 	}()
 }
 
@@ -1263,7 +2381,7 @@ func (w *workbench) gitPull() {
 	api := w.deps.API
 	w.mu.Unlock()
 
-	w.invalidate()
+	w.gitBusySig.Set(true)
 
 	go func() {
 		res := api.GitPull(colID)
@@ -1272,24 +2390,28 @@ func (w *workbench) gitPull() {
 			loaded := api.Status()
 			st = &loaded
 		}
+		cp := res
 		w.mu.Lock()
 		if w.closed {
 			w.mu.Unlock()
 			return
 		}
 		w.gitBusy = false
-		w.gitStatus = &res
+		w.gitStatus = &cp
 		w.mu.Unlock()
 
-		if st != nil {
-			w.applyServiceStatus(*st, colID, reqID, envID)
-		}
-		if res.OK {
-			w.notifySuccess(firstNonEmpty(res.Message, "Git 拉取完成"))
-		} else {
-			w.notifyError(firstNonEmpty(res.Error, res.Message, "Git 拉取失败"))
-		}
-		w.invalidate()
+		w.postUI(func() {
+			w.gitBusySig.Set(false)
+			w.gitStatusSig.Set(&cp)
+			if st != nil {
+				w.applyServiceStatusUI(*st, colID, reqID, envID)
+			}
+			if cp.OK {
+				w.notifySuccess(firstNonEmpty(cp.Message, "Git 拉取完成"))
+			} else {
+				w.notifyError(firstNonEmpty(cp.Error, cp.Message, "Git 拉取失败"))
+			}
+		})
 	}()
 }
 
@@ -1321,25 +2443,29 @@ func (w *workbench) gitCommitPush(commitMsg string) {
 	api := w.deps.API
 	w.mu.Unlock()
 
-	w.invalidate()
+	w.gitBusySig.Set(true)
 
 	go func() {
 		res := api.GitCommitPush(colID, strings.TrimSpace(commitMsg))
+		cp := res
 		w.mu.Lock()
 		if w.closed {
 			w.mu.Unlock()
 			return
 		}
 		w.gitBusy = false
-		w.gitStatus = &res
+		w.gitStatus = &cp
 		w.mu.Unlock()
 
-		if res.OK {
-			w.notifySuccess(firstNonEmpty(res.Message, "Git 提交推送完成"))
-		} else {
-			w.notifyError(firstNonEmpty(res.Error, res.Message, "Git 提交推送失败"))
-		}
-		w.invalidate()
+		w.postUI(func() {
+			w.gitBusySig.Set(false)
+			w.gitStatusSig.Set(&cp)
+			if cp.OK {
+				w.notifySuccess(firstNonEmpty(cp.Message, "Git 提交推送完成"))
+			} else {
+				w.notifyError(firstNonEmpty(cp.Error, cp.Message, "Git 提交推送失败"))
+			}
+		})
 	}()
 }
 
@@ -1349,7 +2475,7 @@ func (w *workbench) importRequests(path string) {
 	}
 	path = strings.TrimSpace(path)
 	if path == "" {
-		w.notifyError("请输入要导入的文件或目录路径")
+		w.notifyError("请选择或输入待导入的文件/目录路径")
 		return
 	}
 	w.mu.Lock()
@@ -1363,7 +2489,7 @@ func (w *workbench) importRequests(path string) {
 	api := w.deps.API
 	w.mu.Unlock()
 
-	w.invalidate()
+	w.ioBusySig.Set(true)
 
 	go func() {
 		res := api.ImportRequests(path, colID)
@@ -1375,13 +2501,15 @@ func (w *workbench) importRequests(path string) {
 		w.ioBusy = false
 		w.mu.Unlock()
 
-		if res.OK {
-			w.applyServiceStatus(res.Status, res.Status.ActiveCollectionID, "", envID)
-			w.notifySuccess(firstNonEmpty(res.Message, "导入完成"))
-		} else {
-			w.notifyError(firstNonEmpty(res.Error, res.Message, "导入失败"))
-		}
-		w.invalidate()
+		w.postUI(func() {
+			w.ioBusySig.Set(false)
+			if res.OK {
+				w.applyServiceStatusUI(res.Status, res.Status.ActiveCollectionID, "", envID)
+				w.notifySuccess(firstNonEmpty(res.Message, "导入完成"))
+			} else {
+				w.notifyError(firstNonEmpty(res.Error, res.Message, "导入失败"))
+			}
+		})
 	}()
 }
 
@@ -1391,7 +2519,7 @@ func (w *workbench) exportCollection(path string) {
 	}
 	path = strings.TrimSpace(path)
 	if path == "" {
-		w.notifyError("请输入导出目标文件路径")
+		w.notifyError("请选择或输入导出目标文件路径")
 		return
 	}
 	w.mu.Lock()
@@ -1418,7 +2546,7 @@ func (w *workbench) exportCollection(path string) {
 	api := w.deps.API
 	w.mu.Unlock()
 
-	w.invalidate()
+	w.ioBusySig.Set(true)
 
 	go func() {
 		res := api.ExportCollection(colID, path)
@@ -1430,35 +2558,25 @@ func (w *workbench) exportCollection(path string) {
 		w.ioBusy = false
 		w.mu.Unlock()
 
-		msg := firstNonEmpty(res.Message, res.Error, "导出完成")
-		if res.OK && res.Path != "" {
-			msg = fmt.Sprintf("%s：%s", msg, res.Path)
-		}
-		if res.OK {
-			w.notifySuccess(msg)
-		} else {
-			w.notifyError(msg)
-		}
-		w.invalidate()
+		w.postUI(func() {
+			w.ioBusySig.Set(false)
+			msg := firstNonEmpty(res.Message, res.Error, "导出完成")
+			if res.OK && res.Path != "" {
+				msg = fmt.Sprintf("%s：%s", msg, res.Path)
+			}
+			if res.OK {
+				w.notifySuccess(msg)
+			} else {
+				w.notifyError(msg)
+			}
+		})
 	}()
 }
 
-// --- Formatting & Clipboard Actions ---
+// --- Undoable Formatting & Clipboard Actions ---
 
-func (w *workbench) formatRequestJSON() {
-	w.mu.Lock()
-	var raw, mode string
-	if w.draft != nil {
-		for _, r := range w.draft.Requests {
-			if r.ID == w.activeRequest {
-				raw = r.Body
-				mode = normalizeBodyMode(r.BodyType)
-				break
-			}
-		}
-	}
-	w.mu.Unlock()
-
+func (w *workbench) formatRequestJSONUI() {
+	raw := w.reqBodyBuf.String()
 	if strings.TrimSpace(raw) == "" {
 		w.notifyInfo("请求体为空")
 		return
@@ -1468,23 +2586,37 @@ func (w *workbench) formatRequestJSON() {
 		w.notifyError("JSON 格式无效：" + err.Error())
 		return
 	}
-	w.mutateActiveRequest(func(req *apitesting.Request) {
-		req.Body = formatted
-		if mode == "none" {
+	// Undoable edit via Buffer.Edit (supports Ctrl+Z)
+	w.reqBodyBuf.Edit(editor.Edit{Start: 0, End: w.reqBodyBuf.Len(), Text: formatted})
+	if w.bodyModeSig.Peek() == "none" {
+		w.bodyModeSig.Set("json")
+		w.reqBodyBuf.SetLanguage(syntaxLanguageForBodyMode("json"))
+		w.mutateActiveRequestUI(func(req *apitesting.Request) {
 			req.BodyType = "json"
-		}
-	}, true)
+			req.Body = formatted
+		}, false)
+	}
 	w.notifySuccess("请求体 JSON 已格式化")
-	w.invalidate()
 }
 
-func (w *workbench) formatResponseJSON() {
-	w.mu.Lock()
-	reqID := w.activeRequest
-	res, ok := w.responses[reqID]
-	w.mu.Unlock()
+func (w *workbench) minifyRequestJSONUI() {
+	raw := w.reqBodyBuf.String()
+	if strings.TrimSpace(raw) == "" {
+		w.notifyInfo("请求体为空")
+		return
+	}
+	minified, err := MinifyJSON(raw)
+	if err != nil {
+		w.notifyError("JSON 格式无效：" + err.Error())
+		return
+	}
+	w.reqBodyBuf.Edit(editor.Edit{Start: 0, End: w.reqBodyBuf.Len(), Text: minified})
+	w.notifySuccess("请求体 JSON 已压缩")
+}
 
-	if !ok || strings.TrimSpace(res.Body) == "" {
+func (w *workbench) formatResponseJSONUI() {
+	res := w.activeRespSig.Peek()
+	if res == nil || strings.TrimSpace(res.Body) == "" {
 		w.notifyInfo("当前响应体为空")
 		return
 	}
@@ -1493,26 +2625,28 @@ func (w *workbench) formatResponseJSON() {
 		w.notifyError("响应内容不是有效的 JSON")
 		return
 	}
-	w.mu.Lock()
-	if cur, exists := w.responses[reqID]; exists {
-		cur.Body = formatted
-		w.responses[reqID] = cur
-		w.respRev++
-	}
-	w.mu.Unlock()
+	w.respBodyBuf.Edit(editor.Edit{Start: 0, End: w.respBodyBuf.Len(), Text: formatted})
 	w.notifySuccess("响应 JSON 已格式化")
-	w.invalidate()
+}
+
+func (w *workbench) minifyResponseJSONUI() {
+	res := w.activeRespSig.Peek()
+	if res == nil || strings.TrimSpace(res.Body) == "" {
+		w.notifyInfo("当前响应体为空")
+		return
+	}
+	minified, err := MinifyJSON(res.Body)
+	if err != nil {
+		w.notifyError("响应内容不是有效的 JSON")
+		return
+	}
+	w.respBodyBuf.Edit(editor.Edit{Start: 0, End: w.respBodyBuf.Len(), Text: minified})
+	w.notifySuccess("响应 JSON 已压缩")
 }
 
 func (w *workbench) copyResponseBody() {
-	w.mu.Lock()
-	var body string
-	if res, ok := w.responses[w.activeRequest]; ok {
-		body = res.Body
-	}
-	w.mu.Unlock()
-
-	if body == "" {
+	res := w.activeRespSig.Peek()
+	if res == nil || res.Body == "" {
 		w.notifyError("没有可复制的响应内容")
 		return
 	}
@@ -1520,7 +2654,7 @@ func (w *workbench) copyResponseBody() {
 		w.notifyError("剪贴板能力未配置")
 		return
 	}
-	if w.deps.CopyText(body) {
+	if w.deps.CopyText(res.Body) {
 		w.notifySuccess("响应体已复制到剪贴板")
 	} else {
 		w.notifyError("复制响应体失败")
@@ -1563,1645 +2697,1256 @@ func (w *workbench) copyCurlCommand() {
 	}
 }
 
-func (w *workbench) clearResponse() {
+func (w *workbench) clearResponseUI() {
 	w.mu.Lock()
 	if w.activeRequest != "" {
 		delete(w.responses, w.activeRequest)
-		w.respRev++
+		delete(w.sseHistory, w.activeRequest)
 	}
 	w.mu.Unlock()
-	w.invalidate()
+	w.applyResponseViewUI(nil, nil)
 }
 
-func (w *workbench) appendAssertionPreset(line string) {
+// --- Retained mygo 1.0 View Tree (Runs ONCE) ---
+
+func (w *workbench) render() {
+	mygoui.ApplyPreset(mygoui.PresetAPITesting)
+	w.toasts.Bind()
+
+	c := ui.Current()
 	w.mu.Lock()
-	if w.draft != nil {
-		for i := range w.draft.Requests {
-			if w.draft.Requests[i].ID == w.activeRequest {
-				cur := FormatAssertionsText(w.draft.Requests[i].Assertions)
-				if strings.TrimSpace(cur) != "" {
-					cur += "\n"
-				}
-				cur += line
-				w.draft.Requests[i].Assertions = ParseAssertionsText(cur, w.draft.Requests[i].Assertions)
-				w.draft.Requests[i].UpdatedAt = time.Now().Unix()
-				w.dirty = true
-				w.editorRev++
-				break
-			}
-		}
-	}
+	w.ctx = c
 	w.mu.Unlock()
-	w.invalidate()
-}
-
-// --- View Snapshot ---
-
-type viewSnapshot struct {
-	collections       []apitesting.Collection
-	draft             *apitesting.Collection
-	activeCollection  string
-	activeRequest     string
-	activeEnv         string
-	dirty             bool
-	runningReq        bool
-	runningStartedAt  time.Time
-	runningCollection bool
-	gitBusy           bool
-	ioBusy            bool
-	response          *apitesting.RunResult
-	runnerResult      *apitesting.CollectionRunResult
-	gitStatus         *apitesting.GitStatus
-}
-
-func (w *workbench) snapshot() viewSnapshot {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	snap := viewSnapshot{
-		collections:       append([]apitesting.Collection(nil), w.status.Collections...),
-		activeCollection:  w.activeCollection,
-		activeRequest:     w.activeRequest,
-		activeEnv:         w.activeEnv,
-		dirty:             w.dirty,
-		runningReq:        w.runningReq,
-		runningStartedAt:  w.runningStartedAt,
-		runningCollection: w.runningCollection,
-		gitBusy:           w.gitBusy,
-		ioBusy:            w.ioBusy,
-	}
-	if w.draft != nil {
-		c := cloneCollection(*w.draft)
-		snap.draft = &c
-	}
-	if w.activeRequest != "" {
-		if r, ok := w.responses[w.activeRequest]; ok {
-			rc := r
-			snap.response = &rc
+	ui.OnCleanup(func() {
+		w.mu.Lock()
+		if w.ctx == c {
+			w.ctx = nil
 		}
-	}
-	if w.runnerResult != nil {
-		rr := *w.runnerResult
-		rr.Items = append([]apitesting.CollectionRunItem(nil), w.runnerResult.Items...)
-		snap.runnerResult = &rr
-	}
-	if w.gitStatus != nil {
-		gs := *w.gitStatus
-		gs.Files = append([]string(nil), w.gitStatus.Files...)
-		snap.gitStatus = &gs
-	}
-	return snap
-}
+		w.mu.Unlock()
+	})
 
-// --- MyGo + Lobe MyGo Immediate-Mode Render Tree ---
-
-func (w *workbench) render(c *ui.Context) {
-	mygoui.ApplyPreset(c, mygoui.PresetAPITesting)
-	tk := mygoui.Tokens(c)
-	w.syncUIBuffers()
-
-	if c.Shortcut(ui.Cmd, ui.KeyS) {
+	ui.Shortcut(ui.Cmd, ui.KeyS, func() {
 		w.saveCollection()
-	}
-	if c.Shortcut(ui.Cmd, ui.KeyEnter) {
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyEnter, func() {
 		w.sendRequest()
-	}
+	})
 
-	snap := w.snapshot()
+	ui.Box().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(s.Palette.Background),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		ui.Split(w.sidebarWidthSig, w.renderSidebar, w.renderMainPane).
+			Limits(ui.SplitLimits{FirstMin: 220, FirstMax: 420, SecondMin: 560}).
+			Reset(268).
+			Style(s.Width(s.Fill), s.Height(s.Fill))
+	})
 
-	ui.Row(c).Fill().AlignItems(ui.Stretch).Background(tk.BgLayout).Clip().Children(func() {
-		w.renderSidebar(c, tk, snap)
-		mygoui.DividerV(c)
-		w.renderMainPane(c, tk, snap)
-		w.toasts.FlushAndRender(c)
+	w.renderDialogs()
+}
+
+func (w *workbench) renderSidebar() {
+	reqCountMemo := ui.NewMemo(func() string {
+		return fmt.Sprintf("%d", len(w.draftRequestsSig.Get()))
+	})
+
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.MinWidth(0),
+		s.Background(s.Palette.Surface),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		// Sidebar Header
+		ui.Row().Style(
+			s.Padding(10, 12, 8, 12),
+			s.Gap(8),
+			s.Align(s.Center),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.Icon(lucide.Send()).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+			ui.Text("API 测试").Style(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(0), s.NoWrap(true))
+			ui.Text(reqCountMemo).Style(
+				s.Padding(2, 6),
+				s.Radius(5),
+				s.Background(s.Palette.Background),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.Border),
+				s.Font(mygoui.MonoFont),
+				s.FontSize(11),
+				s.TextColor(s.Palette.TextMuted),
+				s.NoShrink(true),
+			)
+		})
+
+		// Sidebar Tabs: Collections vs History
+		ui.Box().Style(s.Padding(0, 10, 8, 10), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+			ui.Tabs(w.sidebarTabSig, "集合请求", "历史记录").FillEqually().Style(s.Width(s.Fill))
+		})
+
+		mygoui.DividerH()
+
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip)).Children(func() {
+			ui.DynamicOn(w.sidebarTabSig.Get, func(tab int) {
+				if tab == sidebarTabHistory {
+					w.renderHistorySidebar()
+					return
+				}
+				w.renderCollectionsSidebar()
+			})
+		})
 	})
 }
 
-func (w *workbench) renderSidebar(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
-	reqCount := 0
-	if snap.draft != nil {
-		reqCount = len(snap.draft.Requests)
-	}
-
-	colOpts := make([]field.SelectOption, 0, len(snap.collections))
-	for _, col := range snap.collections {
-		colOpts = append(colOpts, field.SelectOption{
-			Value: col.ID,
-			Label: firstNonEmpty(col.Name, "未命名集合"),
-		})
-	}
-
-	envOpts := make([]field.SelectOption, 0)
-	if snap.draft != nil {
-		for _, env := range snap.draft.Environments {
-			envOpts = append(envOpts, field.SelectOption{
-				Value: env.ID,
-				Label: firstNonEmpty(env.Name, "未命名环境"),
-			})
+func (w *workbench) renderCollectionsSidebar() {
+	colIDsMemo := ui.NewMemoFunc(func() []string {
+		cols := w.collectionsSig.Get()
+		ids := make([]string, 0, len(cols))
+		for _, c := range cols {
+			ids = append(ids, c.ID)
 		}
+		return ids
+	}, nil)
+	colNameByID := func(id string) string {
+		for _, c := range w.collectionsSig.Get() {
+			if c.ID == id {
+				return firstNonEmpty(c.Name, "未命名集合")
+			}
+		}
+		return "选择集合"
 	}
 
-	ui.Column(c).
-		Width(256).
-		Shrink(0).
-		AlignSelf(ui.Stretch).
-		Background(tk.BgContainerSecondary).
-		Clip().
-		Children(func() {
-			// Header
-			ui.Row(c).Padding(12, 12, 8, 12).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Icon(c, lucide.Send()).FontSize(15).TextColor(tk.Primary).Shrink(0)
-				ui.Text(c, "API 测试").FontSize(14).FontWeight(700).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
-				display.Tag(c, fmt.Sprintf("%d", reqCount), display.TagProps{Size: theme.Small})
-			})
-
-			// Collection selector & actions
-			ui.Column(c).Padding(0, 12, 10, 12).Gap(6).Shrink(0).Children(func() {
-				prevCol := w.uiCollectionID
-				field.Select(c, &w.uiCollectionID, field.SelectProps{
-					Options:     colOpts,
-					Placeholder: "选择集合",
-					Size:        theme.Small,
-				}).AlignSelf(ui.Stretch)
-				if w.uiCollectionID != prevCol && strings.TrimSpace(w.uiCollectionID) != "" {
-					w.selectCollection(w.uiCollectionID)
-				}
-
-				ui.Row(c).Gap(6).Shrink(0).Children(func() {
-					if action.Button(c, "+ 集合", action.ButtonProps{
-						Variant: action.Default,
-						Size:    theme.Small,
-					}).Grow(1).Basis(0).MinWidth(0).Clicked() {
-						w.createCollection()
-					}
-					if action.Button(c, "删除", action.ButtonProps{
-						Variant: action.Text,
-						Size:    theme.Small,
-					}).Disabled(len(snap.collections) <= 1).Shrink(0).Clicked() {
-						w.deleteCollection()
-					}
-				})
-
-				batchLabel := "批量运行"
-				if snap.runningCollection {
-					batchLabel = "运行中..."
-				}
-				if action.Button(c, batchLabel, action.ButtonProps{
-					Variant: action.Filled,
-					Size:    theme.Small,
-				}).AlignSelf(ui.Stretch).Disabled(snap.draft == nil || reqCount == 0 || snap.runningCollection).Clicked() {
-					w.runCollectionBatch()
-				}
-
-				// Environment selector + quick edit toggle
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-					ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-						prevEnv := w.uiEnvID
-						field.Select(c, &w.uiEnvID, field.SelectProps{
-							Options:     envOpts,
-							Placeholder: "选择环境",
-							Size:        theme.Small,
-							Disabled:    len(envOpts) == 0,
-						}).AlignSelf(ui.Stretch)
-						if w.uiEnvID != prevEnv && strings.TrimSpace(w.uiEnvID) != "" {
-							w.selectEnvironment(w.uiEnvID)
-						}
-					})
-					envBtnVar := action.Default
-					if w.uiShowEnvQuickPop || w.uiEditorTab == editorTabEnv {
-						envBtnVar = action.Filled
-					}
-					if action.Button(c, "环境", action.ButtonProps{
-						Variant: envBtnVar,
-						Size:    theme.Small,
-					}).Shrink(0).Clicked() {
-						w.uiShowEnvQuickPop = !w.uiShowEnvQuickPop
-					}
-				})
-
-				// Quick Environment Editor Panel
-				if w.uiShowEnvQuickPop && snap.draft != nil {
-					ui.Column(c).
-						Padding(8).
-						Gap(6).
-						Radius(tk.BorderRadius).
-						Background(tk.FillQuaternary).
-						Border(1, tk.BorderSecondary).
-						Shrink(0).
-						Children(func() {
-							ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, "快速编辑环境").FontSize(12).FontWeight(600).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
-								if action.Button(c, "保存", action.ButtonProps{Variant: action.Primary, Size: theme.Small}).Shrink(0).Clicked() {
-									w.saveEnvironments()
-								}
-								if action.Button(c, "完整", action.ButtonProps{Variant: action.Text, Size: theme.Small}).Shrink(0).Clicked() {
-									w.uiShowEnvQuickPop = false
-									w.setEditorTab(editorTabEnv)
-								}
-							})
-							prevQuickVars := w.uiEnvVarsText
-							field.TextArea(c, &w.uiEnvVarsText, field.TextAreaProps{
-								Placeholder: "KEY=VALUE",
-								MinRows:     3,
-								MaxRows:     5,
-							}).Font(mygoui.MonoFont).FontSize(12).Label("快速环境变量")
-							if w.uiEnvVarsText != prevQuickVars {
-								w.setActiveEnvVars(w.uiEnvVarsText)
-							}
-						})
-				}
-			})
-
-			mygoui.DividerH(c)
-
-			// Filter & + Request row
-			ui.Row(c).Padding(8, 12, 6, 12).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-					field.Input(c, &w.uiFilterQuery, field.InputProps{
-						Placeholder: "筛选请求...",
-						Prefix:      lucide.Search(),
-						Size:        theme.Small,
-					}).Label("筛选请求")
-				})
-				if action.Button(c, "+ 请求", action.ButtonProps{
-					Variant: action.Primary,
-					Size:    theme.Small,
-				}).Shrink(0).Clicked() {
-					w.addRequest()
-				}
-			})
-
-			// Request list
-			var reqs []apitesting.Request
-			if snap.draft != nil {
-				reqs = snap.draft.Requests
+	envIDsMemo := ui.NewMemoFunc(func() []string {
+		envs := w.draftEnvsSig.Get()
+		ids := make([]string, 0, len(envs))
+		for _, e := range envs {
+			ids = append(ids, e.ID)
+		}
+		return ids
+	}, nil)
+	envNameByID := func(id string) string {
+		for _, e := range w.draftEnvsSig.Get() {
+			if e.ID == id {
+				return firstNonEmpty(e.Name, "未命名环境")
 			}
-			filtered := FilterRequests(reqs, w.uiFilterQuery)
+		}
+		return "选择环境"
+	}
 
-			layout.ScrollArea(c, layout.ScrollAreaProps{Direction: layout.Vertical}, func() {
-				ui.Column(c).Padding(4, 8, 8, 8).Gap(3).AlignSelf(ui.Stretch).Children(func() {
-					if len(filtered) == 0 {
-						display.Empty(c, display.EmptyProps{
-							Icon:        lucide.Search(),
-							Title:       "暂无匹配请求",
-							Description: "尝试调整筛选条件或新建请求",
+	canDeleteColMemo := ui.NewMemo(func() bool { return len(w.collectionsSig.Get()) <= 1 })
+	canBatchMemo := ui.NewMemo(func() bool {
+		return len(w.draftRequestsSig.Get()) == 0 || w.runningCollectionSig.Get()
+	})
+	treeRootsMemo := ui.NewMemoFunc(func() []reqTreeNode {
+		roots, _ := buildRequestTree(w.draftRequestsSig.Get(), w.filterQuerySig.Get())
+		return roots
+	}, nil)
+	hasTreeNodesMemo := ui.NewMemo(func() bool { return len(treeRootsMemo.Get()) > 0 })
+	canDeleteReqMemo := ui.NewMemo(func() bool { return len(w.draftRequestsSig.Get()) > 1 })
+
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		// Collection & Environment Controls
+		ui.Column().Style(s.Padding(8, 10), s.Gap(6), s.NoShrink(true)).Children(func() {
+			ui.SelectNamed(w.colSelectIDSig, colIDsMemo, colNameByID).
+				Label("选择集合").
+				OnChange(func() {
+					w.requestSwitchCollectionUI(w.colSelectIDSig.Peek())
+				}).
+				Style(s.Width(s.Fill))
+
+			ui.Row().Style(s.Gap(4), s.AlignSelf(s.Stretch)).Children(func() {
+				mygoui.Button("+ 集合", mygoui.ButtonProps{
+					Variant: mygoui.BtnDefault,
+					Size:    mygoui.SizeSmall,
+					OnClick: w.createCollectionUI,
+				})
+				mygoui.Button("集合配置", mygoui.ButtonProps{
+					Variant: mygoui.BtnFilled,
+					Size:    mygoui.SizeSmall,
+					Icon:    lucide.Settings(),
+					OnClick: func() {
+						w.colSettingsOpenSig.Set(true)
+					},
+				})
+				smallReactiveButton(ui.NewMemo(func() string { return "删除" }), canDeleteColMemo, w.deleteCollectionUI)
+			})
+
+			// Environment selector + Batch runner / cancel
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+				ui.SelectNamed(w.activeEnvSig, envIDsMemo, envNameByID).
+					Label("选择环境").
+					OnChange(func() {
+						w.selectEnvironmentUI(w.activeEnvSig.Peek())
+					}).
+					Style(s.Grow(1), s.MinWidth(0))
+				mygoui.ActionIcon(lucide.SlidersHorizontal(), mygoui.ActionIconProps{
+					Size:  mygoui.SizeSmall,
+					Title: "管理环境变量",
+					OnClick: func() {
+						w.editorTabSig.Set(editorTabEnv)
+					},
+				})
+			})
+
+			ui.Show(w.runningCollectionSig, func() {
+				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+					mygoui.Spinner(14, s.Palette.Accent)
+					ui.Text("批量运行中...").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MinWidth(0))
+					mygoui.Button("取消", mygoui.ButtonProps{
+						Variant: mygoui.BtnDanger,
+						Size:    mygoui.SizeSmall,
+						OnClick: w.cancelCollectionBatch,
+					})
+				})
+			}, func() {
+				smallReactiveButton(ui.NewMemo(func() string { return "批量运行集合" }), canBatchMemo, w.runCollectionBatch).
+					Style(s.Width(s.Fill))
+			})
+		})
+
+		mygoui.DividerH()
+
+		// Filter + Add Request row
+		ui.Row().Style(s.Padding(8, 10, 6, 10), s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			ui.TextInput(w.filterQuerySig).
+				Placeholder("筛选请求...").
+				Label("筛选请求").
+				Style(s.Grow(1), s.MinWidth(0), s.FontSize(12))
+			mygoui.Button("+ 请求", mygoui.ButtonProps{
+				Variant: mygoui.BtnPrimary,
+				Size:    mygoui.SizeSmall,
+				OnClick: w.addRequestUI,
+			})
+		})
+
+		// Folder-Grouped Request Tree (ui.Tree)
+		ui.Show(hasTreeNodesMemo, func() {
+			ui.Tree(
+				treeRootsMemo,
+				func(n reqTreeNode) string { return n.Key },
+				func(n reqTreeNode) []reqTreeNode {
+					if n.IsFolder {
+						return n.Children
+					}
+					return nil
+				},
+				func(n reqTreeNode, r ui.TreeRow) {
+					if n.IsFolder {
+						ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Width(s.Fill), s.MinWidth(0)).Children(func() {
+							ui.Icon(lucide.Folder()).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+							ui.Text(n.Label).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.Ellipsis("…"))
+							ui.Text(fmt.Sprintf("%d", n.Count)).Style(s.Font(mygoui.MonoFont), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 						})
 						return
 					}
-					for _, req := range filtered {
-						w.renderRequestListItem(c.Key(req.ID), tk, req, req.ID == snap.activeRequest, len(reqs) > 1)
+					reqID := n.ReqID
+					ui.Row().Style(s.Gap(5), s.Align(s.Center), s.Width(s.Fill), s.MinWidth(0)).Children(func() {
+						mygoui.Tag(n.Method, methodTagColor(n.Method))
+						ui.Text(n.Label).Style(s.FontSize(12.5), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.Ellipsis("…"))
+						mygoui.ActionIcon(lucide.CopyPlus(), mygoui.ActionIconProps{
+							Size:  mygoui.SizeSmall,
+							Title: "复制请求",
+							OnClick: func() {
+								w.duplicateRequestUI(reqID)
+							},
+						})
+						ui.Show(canDeleteReqMemo, func() {
+							mygoui.ActionIcon(lucide.Trash2(), mygoui.ActionIconProps{
+								Size:   mygoui.SizeSmall,
+								Danger: true,
+								Title:  "删除请求",
+								OnClick: func() {
+									w.deleteRequestByIDUI(reqID)
+								},
+							})
+						})
+					})
+				},
+			).
+				Expanded(w.treeExpandedSet).
+				Select(w.treeSelectedKeySig).
+				Indent(14).
+				RowHeight(32).
+				Label("请求目录树").
+				OnChange(func() {
+					key := w.treeSelectedKeySig.Peek()
+					if key == "" {
+						return
 					}
-				})
-			}).Grow(1).MinHeight(0).AlignSelf(ui.Stretch)
-
-			mygoui.DividerH(c)
-
-			// Bottom utility shortcuts
-			ui.Row(c).Padding(8).Gap(4).Background(tk.BgLayout).Shrink(0).Children(func() {
-				envVar := action.Text
-				if w.uiEditorTab == editorTabEnv {
-					envVar = action.Filled
-				}
-				if action.Button(c, "环境变量", action.ButtonProps{Variant: envVar, Size: theme.Small}).Grow(1).Basis(0).MinWidth(0).Clicked() {
-					if w.uiEditorTab == editorTabEnv {
-						w.setEditorTab(editorTabParams)
-					} else {
-						w.setEditorTab(editorTabEnv)
+					if strings.HasPrefix(key, "folder:") {
+						w.treeExpandedSet.Toggle(key)
+						return
 					}
-				}
-				syncVar := action.Text
-				if w.uiEditorTab == editorTabGitIO {
-					syncVar = action.Filled
-				}
-				if action.Button(c, "Git / 导入导出", action.ButtonProps{Variant: syncVar, Size: theme.Small}).Grow(1).Basis(0).MinWidth(0).Clicked() {
-					if w.uiEditorTab == editorTabGitIO {
-						w.setEditorTab(editorTabParams)
-					} else {
-						w.setEditorTab(editorTabGitIO)
-					}
-				}
-			})
-		})
-}
-
-func (w *workbench) renderRequestListItem(c *ui.Context, tk *theme.Tokens, req apitesting.Request, active bool, canDelete bool) {
-	row := ui.Row(c).
-		Padding(6, 8).
-		Gap(6).
-		AlignItems(ui.Center).
-		Radius(tk.BorderRadius).
-		AlignSelf(ui.Stretch).
-		Cursor(ui.CursorPointer)
-
-	switch {
-	case active:
-		row.Background(tk.PrimaryBg).Border(1, tk.PrimaryBorder)
-	case row.Hovered():
-		row.Background(tk.FillTertiary).Border(1, ui.Transparent)
-	default:
-		row.Background(ui.Transparent).Border(1, ui.Transparent)
-	}
-
-	showActions := active || row.Hovered()
-	method := normalizeMethod(req.Method)
-	title := mygoui.SingleLineText(firstNonEmpty(req.Name, req.URL, "未命名请求"))
-	folder := mygoui.SingleLineText(req.Folder)
-
-	var dupClicked, delClicked bool
-	row.Children(func() {
-		if active {
-			mygoui.AccentPill(c, tk.Primary, 18)
-		} else {
-			ui.Box(c).Width(3).Height(18).Shrink(0)
-		}
-		display.Tag(c, method, display.TagProps{
-			Color: methodTagColor(method),
-			Size:  theme.Small,
-		}).Shrink(0)
-
-		ui.Column(c).Gap(1).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			ui.Text(c, title).FontSize(13).FontWeight(500).TextColor(tk.Text).SingleLine()
-			if folder != "" {
-				ui.Text(c, folder).FontSize(11).TextColor(tk.TextTertiary).SingleLine()
-			}
-		})
-
-		if showActions {
-			if action.ActionIcon(c, lucide.CopyPlus(), action.ActionIconProps{
-				Size:  theme.Small,
-				Title: "复制请求",
-			}).Shrink(0).Clicked() {
-				dupClicked = true
-			}
-			if canDelete {
-				if action.ActionIcon(c, lucide.Trash2(), action.ActionIconProps{
-					Size:   theme.Small,
-					Danger: true,
-					Title:  "删除请求",
-				}).Shrink(0).Clicked() {
-					delClicked = true
-				}
-			}
-		}
-	})
-
-	switch {
-	case dupClicked:
-		w.duplicateRequest(req.ID)
-	case delClicked:
-		w.deleteRequestByID(req.ID)
-	case row.Clicked():
-		w.selectRequest(req.ID)
-	}
-}
-
-func (w *workbench) renderMainPane(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
-	ui.Column(c).Grow(1).Basis(0).MinWidth(0).AlignSelf(ui.Stretch).Clip().Children(func() {
-		w.renderTopRequestBar(c, tk, snap)
-		mygoui.ShimmerBar(c, "api-busy", snap.runningReq || snap.runningCollection, tk.Primary)
-		ui.Row(c).Grow(1).MinHeight(0).AlignItems(ui.Stretch).AlignSelf(ui.Stretch).Clip().Children(func() {
-			w.renderRequestEditor(c, tk, snap)
-			mygoui.DividerV(c)
-			w.renderResponsePane(c, tk, snap)
+					w.selectRequestUI(key)
+				}).
+				Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+		}, func() {
+			mygoui.EmptyState(lucide.Search(), "暂无匹配请求", "尝试调整筛选条件或新建请求", nil)
 		})
 	})
 }
 
-func (w *workbench) renderTopRequestBar(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
-	hasReq := snap.draft != nil && snap.activeRequest != ""
-	saveLabel := "保存"
-	if snap.dirty {
-		saveLabel = "保存 *"
-	}
+func (w *workbench) renderHistorySidebar() {
+	filteredHistoryMemo := ui.NewMemoFunc(func() []apitesting.HistoryEntry {
+		all := w.historySig.Get()
+		q := strings.ToLower(strings.TrimSpace(w.historyFilterSig.Get()))
+		if q == "" {
+			return all
+		}
+		out := make([]apitesting.HistoryEntry, 0, len(all))
+		for _, item := range all {
+			if strings.Contains(strings.ToLower(item.URL), q) ||
+				strings.Contains(strings.ToLower(item.Method), q) ||
+				strings.Contains(strings.ToLower(item.RequestName), q) ||
+				strings.Contains(strconv.Itoa(item.StatusCode), q) {
+				out = append(out, item)
+			}
+		}
+		return out
+	}, nil)
+	hasHistoryMemo := ui.NewMemo(func() bool { return len(filteredHistoryMemo.Get()) > 0 })
 
-	ui.Row(c).
-		Padding(10, 14).
-		Gap(8).
-		AlignItems(ui.Center).
-		Background(tk.BgContainer).
-		AlignSelf(ui.Stretch).
-		Shrink(0).
-		Children(func() {
-			// Method Select
-			ui.Box(c).Width(104).Shrink(0).Children(func() {
-				prevMethod := w.uiMethod
-				field.Select(c, &w.uiMethod, field.SelectProps{
-					Options:  httpMethodOptions(),
-					Disabled: !hasReq,
-				}).AlignSelf(ui.Stretch)
-				if w.uiMethod != prevMethod {
-					val := normalizeMethod(w.uiMethod)
-					w.uiMethod = val
-					w.mutateActiveRequest(func(req *apitesting.Request) {
-						req.Method = val
-					}, false)
-				}
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Row().Style(s.Padding(8, 10), s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			ui.TextInput(w.historyFilterSig).
+				Placeholder("搜索历史 URL/状态码...").
+				Label("搜索历史").
+				Style(s.Grow(1), s.MinWidth(0), s.FontSize(12))
+			mygoui.ActionIcon(lucide.RefreshCw(), mygoui.ActionIconProps{
+				Size:    mygoui.SizeSmall,
+				Title:   "刷新历史",
+				OnClick: w.reloadHistoryUI,
 			})
+			mygoui.ActionIcon(lucide.Trash2(), mygoui.ActionIconProps{
+				Size:    mygoui.SizeSmall,
+				Danger:  true,
+				Title:   "清空历史",
+				OnClick: w.clearHistoryUI,
+			})
+		})
 
-			// URL Input
-			ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-				prevURL := w.uiURL
-				urlEl := field.Input(c, &w.uiURL, field.InputProps{
-					Placeholder: "输入请求地址，例如 {{baseUrl}}/get",
-				}).Font(mygoui.MonoFont).Disabled(!hasReq).Label("请求地址")
-				if w.uiURL != prevURL {
-					val := w.uiURL
-					w.mutateActiveRequest(func(req *apitesting.Request) {
-						req.URL = val
-					}, false)
+		mygoui.DividerH()
+
+		ui.Show(hasHistoryMemo, func() {
+			cols := []ui.TableColumn{
+				{ID: "method", Title: "方法", Width: 60, Fixed: true},
+				{ID: "url", Title: "请求 / 状态", MinWidth: 110},
+				{ID: "act", Title: "", Width: 56, Fixed: true, Align: s.End},
+			}
+			ui.Table(filteredHistoryMemo, func(h apitesting.HistoryEntry) string { return h.ID }, cols, func(h apitesting.HistoryEntry, col int) {
+				entry := h
+				switch col {
+				case 0:
+					m := normalizeMethod(entry.Method)
+					mygoui.Tag(m, methodTagColor(m))
+				case 1:
+					statusStr := fmt.Sprintf("%d · %d ms", entry.StatusCode, entry.DurationMs)
+					if entry.StatusCode == 0 {
+						statusStr = "失败"
+					}
+					ui.Column().Style(s.Gap(1), s.MinWidth(0), s.Grow(1)).Children(func() {
+						ui.Text(mygoui.SingleLineText(firstNonEmpty(entry.RequestName, entry.URL))).Style(
+							s.FontSize(12),
+							s.FontWeight(s.Medium),
+							s.TextColor(s.Palette.Text),
+							s.NoWrap(true),
+							s.Ellipsis("…"),
+						)
+						ui.Text(fmt.Sprintf("%s · %s", statusStr, mygoui.FormatTimestamp(entry.CreatedAt))).Style(
+							s.Font(mygoui.MonoFont),
+							s.FontSize(10.5),
+							s.TextColor(s.Palette.TextMuted),
+							s.NoWrap(true),
+							s.Ellipsis("…"),
+						)
+					})
+				case 2:
+					ui.Row().Style(s.Gap(2), s.Align(s.Center)).Children(func() {
+						mygoui.ActionIcon(lucide.RotateCcw(), mygoui.ActionIconProps{
+							Size:  mygoui.SizeSmall,
+							Title: "恢复为新请求",
+							OnClick: func() {
+								w.restoreHistoryRequestUI(entry)
+							},
+						})
+						mygoui.ActionIcon(lucide.Trash2(), mygoui.ActionIconProps{
+							Size:   mygoui.SizeSmall,
+							Danger: true,
+							Title:  "删除该条历史",
+							OnClick: func() {
+								w.deleteHistoryEntryUI(entry.ID)
+							},
+						})
+					})
 				}
-				if urlEl.Submitted() && hasReq && !snap.runningReq {
+			}).
+				RowHeight(42).
+				Select(w.selectedHistoryIDSig).
+				OnActivate(func(entry apitesting.HistoryEntry) {
+					w.restoreHistoryRequestUI(entry)
+				}).
+				Label("请求历史表").
+				OnChange(func() {
+					id := w.selectedHistoryIDSig.Peek()
+					if id == "" {
+						return
+					}
+					for _, item := range w.historySig.Peek() {
+						if item.ID == id {
+							w.inspectHistoryEntryUI(item)
+							return
+						}
+					}
+				}).
+				Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+		}, func() {
+			mygoui.EmptyState(lucide.History(), "暂无请求历史", "发送请求后将自动记录到 SQLite 历史中", nil)
+		})
+	})
+}
+
+func (w *workbench) renderMainPane() {
+	busyMemo := ui.NewMemo(func() bool {
+		return w.runningReqSig.Get() || w.runningCollectionSig.Get()
+	})
+
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.MinWidth(0),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		w.renderTopRequestBar()
+		mygoui.ShimmerBar(busyMemo, s.Palette.Accent)
+		ui.SplitPercent(w.editorSplitPctSig, w.renderRequestEditor, w.renderResponsePane).
+			Limits(ui.SplitLimits{FirstMin: 300, SecondMin: 300}).
+			Reset(48).
+			Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+	})
+}
+
+func (w *workbench) renderTopRequestBar() {
+	noReqMemo := ui.NewMemo(func() bool { return w.activeRequestSig.Get() == "" })
+	saveLabelMemo := ui.NewMemo(func() string {
+		if w.dirtySig.Get() {
+			return "保存 *"
+		}
+		return "保存"
+	})
+
+	ui.Row().Style(
+		s.Padding(10, 12),
+		s.Gap(8),
+		s.Align(s.Center),
+		s.Background(s.Palette.Surface),
+		s.AlignSelf(s.Stretch),
+		s.NoShrink(true),
+	).Children(func() {
+		// Method SelectNamed
+		ui.SelectNamed(w.methodSig, httpMethods, func(m string) string { return m }).
+			Disabled(noReqMemo).
+			Label("HTTP 方法").
+			OnChange(func() {
+				val := normalizeMethod(w.methodSig.Peek())
+				w.mutateActiveRequestUI(func(req *apitesting.Request) {
+					req.Method = val
+				}, true)
+			}).
+			Style(s.Width(100), s.NoShrink(true), s.Font(mygoui.MonoFont), s.FontWeight(s.Semibold))
+
+		// URL Input
+		ui.TextInput(w.urlSig).
+			Placeholder("输入请求地址，例如 {{baseUrl}}/users/:id").
+			OnChange(func() {
+				val := w.urlSig.Peek()
+				w.mutateActiveRequestUI(func(req *apitesting.Request) {
+					req.URL = val
+				}, false)
+			}).
+			OnSubmit(func() {
+				if !w.runningReqSig.Peek() {
 					w.sendRequest()
 				}
-			})
+			}).
+			Disabled(noReqMemo).
+			Label("请求地址").
+			Style(s.Grow(1), s.MinWidth(0), s.Font(mygoui.MonoFont), s.FontSize(12.5))
 
-			// Send or Cancel button
-			if snap.runningReq {
-				stopBtn := action.Button(c, "停止", action.ButtonProps{
-					Variant: action.Primary,
-				}).Background(tk.Error).Border(1, tk.Error).Shrink(0)
-				if stopBtn.Clicked() {
-					w.stopRequest()
-				}
-			} else {
-				if action.Button(c, "发送", action.ButtonProps{
-					Variant: action.Primary,
-				}).Disabled(!hasReq).Shrink(0).Clicked() {
-					w.sendRequest()
-				}
-			}
-
-			// Save button
-			if action.Button(c, saveLabel, action.ButtonProps{
-				Variant: action.Default,
-			}).Disabled(snap.draft == nil).Shrink(0).Clicked() {
-				w.saveCollection()
-			}
-
-			// Copy cURL button
-			if action.Button(c, "cURL", action.ButtonProps{
-				Variant: action.Default,
-			}).Disabled(!hasReq).Shrink(0).Clicked() {
-				w.copyCurlCommand()
-			}
-
-			// Export shortcut button
-			if action.Button(c, "导出", action.ButtonProps{
-				Variant: action.Text,
-			}).Disabled(snap.draft == nil).Shrink(0).Clicked() {
-				w.setEditorTab(editorTabGitIO)
-			}
-		})
-}
-
-func (w *workbench) renderRequestEditor(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
-	hasReq := snap.draft != nil && snap.activeRequest != ""
-
-	paramCount := countEnabledKV(w.uiParamRows)
-	headerCount := countEnabledKV(w.uiHeaderRows)
-	assertCount := 0
-	if snap.draft != nil {
-		for _, r := range snap.draft.Requests {
-			if r.ID == snap.activeRequest {
-				for _, a := range r.Assertions {
-					if a.Enabled {
-						assertCount++
-					}
-				}
-				break
-			}
-		}
-	}
-	paramTabLabel := "参数"
-	if paramCount > 0 {
-		paramTabLabel = fmt.Sprintf("参数 (%d)", paramCount)
-	}
-	headerTabLabel := "请求头"
-	if headerCount > 0 {
-		headerTabLabel = fmt.Sprintf("请求头 (%d)", headerCount)
-	}
-	assertTabLabel := "断言"
-	if assertCount > 0 {
-		assertTabLabel = fmt.Sprintf("断言 (%d)", assertCount)
-	}
-
-	editorTabs := []nav.TabItem{
-		{Label: paramTabLabel},
-		{Label: headerTabLabel},
-		{Label: "Body"},
-		{Label: "认证"},
-		{Label: assertTabLabel},
-		{Label: "环境"},
-		{Label: "同步"},
-	}
-
-	ui.Column(c).
-		Grow(1).
-		Basis(0).
-		MinWidth(0).
-		AlignSelf(ui.Stretch).
-		Background(tk.BgLayout).
-		Clip().
-		Children(func() {
-			// Tab bar (horizontally scrollable if narrow so zero overflow)
-			ui.Row(c).
-				Padding(6, 10).
-				Background(tk.BgContainer).
-				AlignSelf(ui.Stretch).
-				Shrink(0).
+		// Send / Stop Button with Spinner
+		ui.Show(w.runningReqSig, func() {
+			ui.ButtonBase().
+				OnClick(w.stopRequest).
+				Style(
+					s.Padding(6, 12),
+					s.Gap(6),
+					s.Radius(6),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.FontSize(13),
+					s.FontWeight(s.Medium),
+					s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					s.Background(s.Palette.Danger),
+					s.TextColor(s.RGB(255, 255, 255)),
+				).
 				Children(func() {
-					ui.ScrollHorizontal(c).Scrollbars(false).Grow(1).MinWidth(0).Children(func() {
-						prevTab := w.uiEditorTab
-						nav.Tabs(c, &w.uiEditorTab, nav.TabsProps{
-							Items:   editorTabs,
-							Variant: nav.TabsRounded,
-							Size:    theme.Small,
-						}, nil)
-						if w.uiEditorTab != prevTab {
-							w.mu.Lock()
-							w.activeEditorTab = w.uiEditorTab
-							w.mu.Unlock()
-						}
-					})
+					mygoui.Spinner(13, s.RGB(255, 255, 255))
+					ui.Text("停止").Style(s.NoWrap(true))
 				})
-
-			mygoui.DividerH(c)
-
-			// Tab Panel Content
-			layout.ScrollArea(c, layout.ScrollAreaProps{Direction: layout.Vertical}, func() {
-				ui.Column(c).Padding(12).Gap(10).AlignSelf(ui.Stretch).Children(func() {
-					switch w.uiEditorTab {
-					case editorTabParams:
-						w.renderParamsTab(c, tk, hasReq)
-					case editorTabHeaders:
-						w.renderHeadersTab(c, tk, hasReq)
-					case editorTabBody:
-						w.renderBodyTab(c, tk, hasReq)
-					case editorTabAuth:
-						w.renderAuthTab(c, tk, hasReq)
-					case editorTabAssertions:
-						w.renderAssertionsTab(c, tk, hasReq)
-					case editorTabEnv:
-						w.renderEnvTab(c, tk, snap)
-					case editorTabGitIO:
-						w.renderGitIOTab(c, tk, snap)
-					}
+		}, func() {
+			ui.ButtonBase().
+				Disabled(noReqMemo).
+				OnClick(w.sendRequest).
+				Style(
+					s.Padding(6, 14),
+					s.Gap(6),
+					s.Radius(6),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.FontSize(13),
+					s.FontWeight(s.Medium),
+					s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					s.Background(s.Palette.Accent),
+					s.TextColor(s.Palette.AccentText),
+					s.Hover(s.Background(s.Palette.AccentHover)),
+					s.Pressed(s.Background(s.Palette.AccentPressed)),
+				).
+				Children(func() {
+					ui.Icon(lucide.Send()).Style(s.Width(13), s.Height(13))
+					ui.Text("发送").Style(s.NoWrap(true))
 				})
-			}).Grow(1).MinHeight(0).AlignSelf(ui.Stretch)
 		})
-}
 
-func (w *workbench) renderParamsTab(c *ui.Context, tk *theme.Tokens, hasReq bool) {
-	ui.Row(c).Gap(8).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-		ui.Column(c).Gap(4).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			ui.Text(c, "请求名称").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
-			prevName := w.uiReqName
-			field.Input(c, &w.uiReqName, field.InputProps{
-				Placeholder: "请求名称",
-				Size:        theme.Small,
-			}).Disabled(!hasReq).Label("请求名称")
-			if w.uiReqName != prevName {
-				val := w.uiReqName
-				w.mutateActiveRequest(func(req *apitesting.Request) {
-					req.Name = val
-				}, false)
-			}
+		// Save Button
+		smallReactiveButton(saveLabelMemo, noReqMemo, func() {
+			w.saveCollection()
 		})
-		ui.Column(c).Gap(4).Width(132).Shrink(0).Children(func() {
-			ui.Text(c, "分组目录").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
-			prevFolder := w.uiReqFolder
-			field.Input(c, &w.uiReqFolder, field.InputProps{
-				Placeholder: "可选分组",
-				Size:        theme.Small,
-			}).Disabled(!hasReq).Label("分组目录")
-			if w.uiReqFolder != prevFolder {
-				val := strings.TrimSpace(w.uiReqFolder)
-				w.mutateActiveRequest(func(req *apitesting.Request) {
-					req.Folder = val
-				}, false)
-			}
+
+		// Import cURL Modal Trigger
+		mygoui.Button("导入 cURL", mygoui.ButtonProps{
+			Variant: mygoui.BtnDefault,
+			Size:    mygoui.SizeSmall,
+			Icon:    lucide.Terminal(),
+			OnClick: func() {
+				w.curlErrorSig.Set("")
+				w.curlDialogOpenSig.Set(true)
+			},
+		})
+
+		// Copy cURL Button
+		mygoui.Button("复制 cURL", mygoui.ButtonProps{
+			Variant: mygoui.BtnDefault,
+			Size:    mygoui.SizeSmall,
+			Icon:    lucide.Copy(),
+			OnClick: w.copyCurlCommand,
 		})
 	})
+}
 
-	mygoui.SectionCard(c, "Query / Path 参数", "支持勾选启用/禁用，参数值支持 {{变量}}", func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-			if !w.uiParamsBulk {
-				if action.Button(c, "+ 添加参数", action.ButtonProps{
-					Variant: action.Default,
-					Size:    theme.Small,
-				}).Disabled(!hasReq).Shrink(0).Clicked() {
-					w.uiParamRows = append(w.uiParamRows, kvRow{ID: newLocalID("prm"), Enabled: true, Type: "query"})
-					w.commitParamRows()
+func (w *workbench) renderRequestEditor() {
+	noReqMemo := ui.NewMemo(func() bool { return w.activeRequestSig.Get() == "" })
+
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.MinWidth(0),
+		s.Background(s.Palette.Background),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		// Request Name & Folder inline bar
+		ui.Row().Style(
+			s.Padding(8, 12, 6, 12),
+			s.Gap(8),
+			s.Align(s.Center),
+			s.Background(s.Palette.Surface),
+			s.AlignSelf(s.Stretch),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.TextInput(w.reqNameSig).
+				Placeholder("请求名称").
+				Disabled(noReqMemo).
+				Label("请求名称").
+				OnChange(func() {
+					val := w.reqNameSig.Peek()
+					w.mutateActiveRequestUI(func(req *apitesting.Request) {
+						req.Name = val
+					}, true)
+				}).
+				Style(s.Grow(1), s.MinWidth(0), s.FontSize(12.5))
+			ui.TextInput(w.reqFolderSig).
+				Placeholder("分组目录（如 用户/登录）").
+				Disabled(noReqMemo).
+				Label("分组目录").
+				OnChange(func() {
+					val := strings.TrimSpace(w.reqFolderSig.Peek())
+					w.mutateActiveRequestUI(func(req *apitesting.Request) {
+						req.Folder = val
+					}, true)
+				}).
+				Style(s.Width(160), s.NoShrink(true), s.FontSize(12))
+		})
+
+		// Editor Tabs
+		ui.Row().Style(
+			s.Padding(4, 10, 6, 10),
+			s.Background(s.Palette.Surface),
+			s.AlignSelf(s.Stretch),
+			s.NoShrink(true),
+			s.Overflow(s.ScrollX),
+		).Children(func() {
+			ui.Tabs(w.editorTabSig, "参数", "请求头", "Body", "认证", "断言", "变量", "设置", "同步")
+		})
+
+		mygoui.DividerH()
+
+		// Tab Content
+		ui.Column().Style(
+			s.Padding(12),
+			s.Gap(10),
+			s.Width(s.Fill),
+			s.Grow(1),
+			s.MinHeight(0),
+			s.Overflow(s.Clip),
+		).Children(func() {
+			ui.DynamicOn(w.editorTabSig.Get, func(tab int) {
+				switch tab {
+				case editorTabParams:
+					w.renderParamsTab()
+				case editorTabHeaders:
+					w.renderHeadersTab()
+				case editorTabBody:
+					w.renderBodyTab()
+				case editorTabAuth:
+					w.renderAuthTab()
+				case editorTabAssertions:
+					w.renderAssertionsTab()
+				case editorTabEnv:
+					w.renderEnvTab()
+				case editorTabSettings:
+					w.renderSettingsTab()
+				case editorTabGitIO:
+					w.renderGitIOTab()
 				}
-			}
-			ui.Box(c).Grow(1).MinWidth(0)
-			modeLabel := "批量编辑"
-			if w.uiParamsBulk {
-				modeLabel = "表格编辑"
-			}
-			if action.Button(c, modeLabel, action.ButtonProps{
-				Variant: action.Text,
-				Size:    theme.Small,
-			}).Disabled(!hasReq).Shrink(0).Clicked() {
-				if w.uiParamsBulk {
-					w.uiParamRows = paramsToKVRows(ParseParamsText(w.uiParamsText, kvRowsToParams(w.uiParamRows)))
-					w.uiParamsBulk = false
+			})
+		})
+	})
+}
+
+func (w *workbench) renderParamsTab() {
+	bulkLabelMemo := ui.NewMemo(func() string {
+		if w.paramsBulkSig.Get() {
+			return "表格编辑"
+		}
+		return "批量编辑"
+	})
+
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
+		ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+			ui.Text("Query / Path 参数（支持 :id / {id} 路径段替换与 {{变量}}）").Style(
+				s.FontSize(12),
+				s.TextColor(s.Palette.TextMuted),
+				s.Grow(1),
+				s.MinWidth(0),
+				s.NoWrap(true),
+				s.Ellipsis("…"),
+			)
+			ui.Show(func() bool { return !w.paramsBulkSig.Get() }, func() {
+				mygoui.Button("+ 添加参数", mygoui.ButtonProps{
+					Variant: mygoui.BtnDefault,
+					Size:    mygoui.SizeSmall,
+					OnClick: w.addParamRowUI,
+				})
+			})
+			smallReactiveButton(bulkLabelMemo, nil, func() {
+				if w.paramsBulkSig.Peek() {
+					parsed := ParseParamsText(w.paramsTextSig.Peek(), rowStatesToParams(w.paramsRowsSig.Peek()))
+					w.paramsRowsSig.Set(paramsToRowStates(parsed))
+					w.paramsBulkSig.Set(false)
 				} else {
-					w.uiParamsText = FormatParamsText(kvRowsToParams(w.uiParamRows))
-					w.uiParamsBulk = true
+					w.paramsTextSig.Set(FormatParamsText(rowStatesToParams(w.paramsRowsSig.Peek())))
+					w.paramsBulkSig.Set(true)
 				}
-			}
+			})
 		})
 
-		if w.uiParamsBulk {
-			prevParams := w.uiParamsText
-			field.TextArea(c, &w.uiParamsText, field.TextAreaProps{
-				Placeholder: "page=1\nsize=20\n# debug=true",
-				MinRows:     6,
-				MaxRows:     16,
-			}).Font(mygoui.MonoFont).FontSize(13).Disabled(!hasReq).Label("Query 参数")
-			if w.uiParamsText != prevParams {
-				val := w.uiParamsText
-				w.mutateActiveRequest(func(req *apitesting.Request) {
-					req.Params = ParseParamsText(val, req.Params)
-				}, false)
-				w.uiParamRows = paramsToKVRows(ParseParamsText(val, kvRowsToParams(w.uiParamRows)))
-			}
-			return
-		}
-
-		if w.renderKVTable(c.Key("params-table"), tk, &w.uiParamRows, kvTableSpec{
-			KeyHeader:        "参数名 (Key)",
-			ValueHeader:      "参数值 (Value)",
-			KeyPlaceholder:   "例如 page",
-			ValuePlaceholder: "例如 1 或 {{page}}",
-			EmptyText:        "暂无参数，点击「+ 添加参数」新增一行",
-			RowPrefix:        "prm",
-			Disabled:         !hasReq,
-		}) {
-			w.commitParamRows()
-		}
+		ui.Show(w.paramsBulkSig, func() {
+			ui.TextArea(w.paramsTextSig).
+				Placeholder("page=1\nsize=20\n# debug=true").
+				Lines(8, 20).
+				Label("Query 参数批量编辑").
+				OnChange(func() {
+					val := w.paramsTextSig.Peek()
+					parsed := ParseParamsText(val, rowStatesToParams(w.paramsRowsSig.Peek()))
+					w.paramsRowsSig.Set(paramsToRowStates(parsed))
+					w.mutateActiveRequestUI(func(req *apitesting.Request) {
+						req.Params = parsed
+					}, false)
+				}).
+				Style(s.Width(s.Fill), s.Grow(1), s.Font(mygoui.MonoFont), s.FontSize(12.5))
+		}, func() {
+			w.renderParamsTable()
+		})
 	})
 }
 
-func (w *workbench) renderHeadersTab(c *ui.Context, tk *theme.Tokens, hasReq bool) {
-	mygoui.SectionCard(c, "请求头 (Headers)", "支持勾选启用/禁用，请求头值支持 {{变量}}", func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-			if !w.uiHeadersBulk {
-				if action.Button(c, "+ 添加请求头", action.ButtonProps{
-					Variant: action.Default,
-					Size:    theme.Small,
-				}).Disabled(!hasReq).Shrink(0).Clicked() {
-					w.uiHeaderRows = append(w.uiHeaderRows, kvRow{ID: newLocalID("hdr"), Enabled: true})
-					w.commitHeaderRows()
-				}
-			}
-			ui.Box(c).Grow(1).MinWidth(0)
-			modeLabel := "批量编辑"
-			if w.uiHeadersBulk {
-				modeLabel = "表格编辑"
-			}
-			if action.Button(c, modeLabel, action.ButtonProps{
-				Variant: action.Text,
-				Size:    theme.Small,
-			}).Disabled(!hasReq).Shrink(0).Clicked() {
-				if w.uiHeadersBulk {
-					w.uiHeaderRows = headersToKVRows(ParseHeadersText(w.uiHeadersText, kvRowsToHeaders(w.uiHeaderRows)))
-					w.uiHeadersBulk = false
+func (w *workbench) renderHeadersTab() {
+	bulkLabelMemo := ui.NewMemo(func() string {
+		if w.headersBulkSig.Get() {
+			return "表格编辑"
+		}
+		return "批量编辑"
+	})
+
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
+		ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+			ui.Text("请求头 (Headers，同名优先覆盖集合公共请求头)").Style(
+				s.FontSize(12),
+				s.TextColor(s.Palette.TextMuted),
+				s.Grow(1),
+				s.MinWidth(0),
+				s.NoWrap(true),
+				s.Ellipsis("…"),
+			)
+			ui.Show(func() bool { return !w.headersBulkSig.Get() }, func() {
+				mygoui.Button("+ 添加请求头", mygoui.ButtonProps{
+					Variant: mygoui.BtnDefault,
+					Size:    mygoui.SizeSmall,
+					OnClick: w.addHeaderRowUI,
+				})
+			})
+			smallReactiveButton(bulkLabelMemo, nil, func() {
+				if w.headersBulkSig.Peek() {
+					parsed := ParseHeadersText(w.headersTextSig.Peek(), rowStatesToHeaders(w.headersRowsSig.Peek()))
+					w.headersRowsSig.Set(headersToRowStates(parsed))
+					w.headersBulkSig.Set(false)
 				} else {
-					w.uiHeadersText = FormatHeadersText(kvRowsToHeaders(w.uiHeaderRows))
-					w.uiHeadersBulk = true
+					w.headersTextSig.Set(FormatHeadersText(rowStatesToHeaders(w.headersRowsSig.Peek())))
+					w.headersBulkSig.Set(true)
 				}
-			}
+			})
 		})
 
-		if w.uiHeadersBulk {
-			prevHeaders := w.uiHeadersText
-			field.TextArea(c, &w.uiHeadersText, field.TextAreaProps{
-				Placeholder: "Accept: application/json\nAuthorization: Bearer {{token}}\n# X-Debug: 1",
-				MinRows:     8,
-				MaxRows:     18,
-			}).Font(mygoui.MonoFont).FontSize(13).Disabled(!hasReq).Label("请求头")
-			if w.uiHeadersText != prevHeaders {
-				val := w.uiHeadersText
-				w.mutateActiveRequest(func(req *apitesting.Request) {
-					req.Headers = ParseHeadersText(val, req.Headers)
-				}, false)
-				w.uiHeaderRows = headersToKVRows(ParseHeadersText(val, kvRowsToHeaders(w.uiHeaderRows)))
-			}
-			return
-		}
-
-		if w.renderKVTable(c.Key("headers-table"), tk, &w.uiHeaderRows, kvTableSpec{
-			KeyHeader:        "请求头名称 (Key)",
-			ValueHeader:      "值 (Value)",
-			KeyPlaceholder:   "例如 X-Open-Key",
-			ValuePlaceholder: "例如 Bearer {{token}}",
-			EmptyText:        "暂无请求头，点击「+ 添加请求头」新增一行",
-			RowPrefix:        "hdr",
-			Disabled:         !hasReq,
-		}) {
-			w.commitHeaderRows()
-		}
+		ui.Show(w.headersBulkSig, func() {
+			ui.TextArea(w.headersTextSig).
+				Placeholder("Accept: application/json\nAuthorization: Bearer {{token}}\n# X-Debug: 1").
+				Lines(8, 20).
+				Label("请求头批量编辑").
+				OnChange(func() {
+					val := w.headersTextSig.Peek()
+					parsed := ParseHeadersText(val, rowStatesToHeaders(w.headersRowsSig.Peek()))
+					w.headersRowsSig.Set(headersToRowStates(parsed))
+					w.mutateActiveRequestUI(func(req *apitesting.Request) {
+						req.Headers = parsed
+					}, false)
+				}).
+				Style(s.Width(s.Fill), s.Grow(1), s.Font(mygoui.MonoFont), s.FontSize(12.5))
+		}, func() {
+			w.renderHeadersTable(
+				w.headersRowsSig,
+				w.commitHeaderRowsUI,
+				w.removeHeaderRowUI,
+				"例如 X-Trace-Id",
+				"例如 {{traceId}}",
+				"请求头表",
+			)
+		})
 	})
 }
 
-func (w *workbench) renderBodyTab(c *ui.Context, tk *theme.Tokens, hasReq bool) {
-	ui.Row(c).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-		ui.Text(c, "Body 模式").FontSize(12).FontWeight(600).TextColor(tk.Text).Shrink(0).SingleLine()
-		ui.Box(c).Width(176).Shrink(0).Children(func() {
-			prevMode := w.uiBodyMode
-			field.Select(c, &w.uiBodyMode, field.SelectProps{
-				Options:  bodyModeOptions(),
-				Size:     theme.Small,
-				Disabled: !hasReq,
-			}).AlignSelf(ui.Stretch)
-			if w.uiBodyMode != prevMode {
-				val := normalizeBodyMode(w.uiBodyMode)
-				w.uiBodyMode = val
-				w.mutateActiveRequest(func(req *apitesting.Request) {
-					req.BodyType = val
-				}, false)
-			}
-		})
-		ui.Box(c).Grow(1).MinWidth(0)
-		if action.Button(c, "格式化 JSON", action.ButtonProps{
-			Variant: action.Default,
-			Size:    theme.Small,
-		}).Disabled(!hasReq).Shrink(0).Clicked() {
-			w.formatRequestJSON()
-		}
+func (w *workbench) renderBodyTab() {
+	isTextBodyMemo := ui.NewMemo(func() bool {
+		m := w.bodyModeSig.Get()
+		return m == "json" || m == "text" || m == "xml" || m == "graphql"
 	})
 
-	placeholder := "{\n  \"key\": \"value\"\n}"
-	switch w.uiBodyMode {
-	case "form":
-		placeholder = "grant_type=client_credentials\nscope=read"
-	case "graphql":
-		placeholder = "query GetUser($id: ID!) {\n  user(id: $id) { id name }\n}"
-	case "text":
-		placeholder = "输入纯文本请求体..."
-	case "xml":
-		placeholder = "<request><id>1</id></request>"
-	}
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
+		// Body Mode Selector + Format/Minify/Find
+		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+			ui.Text("Body 模式").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoShrink(true))
+			ui.SelectNamed(w.bodyModeSig, bodyModeValues, bodyModeLabel).
+				Label("Body 模式").
+				OnChange(func() {
+					val := normalizeBodyMode(w.bodyModeSig.Peek())
+					w.reqBodyBuf.SetLanguage(syntaxLanguageForBodyMode(val))
+					w.reqBodyState.Refresh()
+					w.mutateActiveRequestUI(func(req *apitesting.Request) {
+						req.BodyType = val
+					}, false)
+				}).
+				Style(s.Width(210), s.NoShrink(true))
+			ui.Box().Style(s.Grow(1), s.MinWidth(0))
+			ui.Show(isTextBodyMemo, func() {
+				mygoui.Button("格式化", mygoui.ButtonProps{
+					Variant: mygoui.BtnDefault,
+					Size:    mygoui.SizeSmall,
+					OnClick: w.formatRequestJSONUI,
+				})
+				mygoui.Button("压缩", mygoui.ButtonProps{
+					Variant: mygoui.BtnText,
+					Size:    mygoui.SizeSmall,
+					OnClick: w.minifyRequestJSONUI,
+				})
+				mygoui.Button("查找", mygoui.ButtonProps{
+					Variant: mygoui.BtnText,
+					Size:    mygoui.SizeSmall,
+					Icon:    lucide.Search(),
+					OnClick: func() {
+						w.reqBodyState.Run(editor.Find)
+					},
+				})
+			})
+		})
 
-	prevBody := w.uiBodyText
-	field.TextArea(c, &w.uiBodyText, field.TextAreaProps{
-		Placeholder: placeholder,
-		MinRows:     10,
-		MaxRows:     22,
-	}).Font(mygoui.MonoFont).FontSize(13).Disabled(!hasReq).Label("请求体")
-	if w.uiBodyText != prevBody {
-		val := w.uiBodyText
-		w.mutateActiveRequest(func(req *apitesting.Request) {
-			req.Body = val
-		}, false)
-	}
-
-	if w.uiBodyMode == "graphql" {
-		mygoui.SectionCard(c, "GraphQL Variables (JSON)", "", func() {
-			prevGQL := w.uiGraphQLVarsText
-			field.TextArea(c, &w.uiGraphQLVarsText, field.TextAreaProps{
-				Placeholder: "{\n  \"id\": \"1\"\n}",
-				MinRows:     4,
-				MaxRows:     10,
-			}).Font(mygoui.MonoFont).FontSize(12).Disabled(!hasReq).Label("GraphQL 变量")
-			if w.uiGraphQLVarsText != prevGQL {
-				val := w.uiGraphQLVarsText
-				w.mutateActiveRequest(func(req *apitesting.Request) {
-					req.GraphQLVariables = val
-				}, false)
+		ui.DynamicOn(w.bodyModeSig.Get, func(mode string) {
+			switch mode {
+			case "none":
+				mygoui.EmptyState(lucide.FileText(), "无请求体 (none)", "选择 JSON、Form、Multipart、XML、纯文本或 GraphQL 以编辑请求体", nil)
+			case "form":
+				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
+					ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+						ui.Text("表单字段 (application/x-www-form-urlencoded)").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MinWidth(0))
+						mygoui.Button("+ 添加字段", mygoui.ButtonProps{
+							Variant: mygoui.BtnDefault,
+							Size:    mygoui.SizeSmall,
+							OnClick: func() { w.addFormFieldRowUI("text") },
+						})
+					})
+					w.renderFormFieldsTable(false)
+				})
+			case "multipart":
+				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
+					ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+						ui.Text("多部分表单 (multipart/form-data，发送时自动生成 boundary)").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MinWidth(0))
+						mygoui.Button("+ 文本字段", mygoui.ButtonProps{
+							Variant: mygoui.BtnDefault,
+							Size:    mygoui.SizeSmall,
+							OnClick: func() { w.addFormFieldRowUI("text") },
+						})
+						mygoui.Button("+ 文件字段", mygoui.ButtonProps{
+							Variant: mygoui.BtnFilled,
+							Size:    mygoui.SizeSmall,
+							Icon:    lucide.Paperclip(),
+							OnClick: func() { w.addFormFieldRowUI("file") },
+						})
+					})
+					w.renderFormFieldsTable(true)
+				})
+			case "graphql":
+				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
+					ui.Text("GraphQL Query").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+					ui.Box().Style(
+						s.Width(s.Fill),
+						s.Grow(2),
+						s.MinHeight(120),
+						s.Radius(8),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Border),
+						s.Background(s.Palette.Surface),
+						s.Overflow(s.Clip),
+					).Children(func() {
+						editor.View(w.reqBodyState).Style(s.Width(s.Fill), s.Height(s.Fill))
+					})
+					ui.Text("GraphQL Variables (JSON)").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+					ui.Box().Style(
+						s.Width(s.Fill),
+						s.Grow(1),
+						s.MinHeight(90),
+						s.Radius(8),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Border),
+						s.Background(s.Palette.Surface),
+						s.Overflow(s.Clip),
+					).Children(func() {
+						editor.View(w.gqlVarsState).Style(s.Width(s.Fill), s.Height(s.Fill))
+					})
+				})
+			default:
+				ui.Box().Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(160),
+					s.Radius(8),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Border),
+					s.Background(s.Palette.Surface),
+					s.Overflow(s.Clip),
+				).Children(func() {
+					editor.View(w.reqBodyState).Style(s.Width(s.Fill), s.Height(s.Fill))
+				})
 			}
 		})
-	}
+	})
 }
 
-func (w *workbench) renderAuthTab(c *ui.Context, tk *theme.Tokens, hasReq bool) {
-	mygoui.SectionCard(c, "请求认证 (Auth)", "配置 Bearer Token、Basic Auth 或 API Key；支持 {{变量}} 占位符", func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
-			ui.Text(c, "认证方式").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).Width(72).Shrink(0).SingleLine()
-			ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-				prevAuth := w.uiAuthType
-				field.Select(c, &w.uiAuthType, field.SelectProps{
-					Options:  authModeOptions(),
-					Size:     theme.Small,
-					Disabled: !hasReq,
-				}).AlignSelf(ui.Stretch)
-				if w.uiAuthType != prevAuth {
-					val := normalizeAuthType(w.uiAuthType)
-					w.uiAuthType = val
-					w.setActiveAuth(func(a *apitesting.AuthConfig) {
-						a.Type = val
-					})
-				}
+func (w *workbench) renderAuthTab() {
+	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		mygoui.SectionCard("请求认证 (Auth)", "配置 Bearer Token、Basic Auth 或 API Key；支持 {{变量}} 占位符", func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+				ui.Text("认证方式").Style(s.Width(72), s.NoShrink(true), s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+				ui.SelectNamed(w.authTypeSig, authModeValues, authModeLabel).
+					Label("请求认证方式").
+					OnChange(func() {
+						val := normalizeAuthType(w.authTypeSig.Peek())
+						w.setActiveAuthUI(func(a *apitesting.AuthConfig) { a.Type = val })
+					}).
+					Style(s.Grow(1), s.MinWidth(0))
 			})
-		})
 
-		switch w.uiAuthType {
-		case "bearer":
-			ui.Column(c).Gap(4).AlignSelf(ui.Stretch).Children(func() {
-				ui.Text(c, "Bearer Token").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
-				prev := w.uiAuthToken
-				field.Input(c, &w.uiAuthToken, field.InputProps{
-					Placeholder: "例如 {{token}} 或实际访问令牌",
-					Size:        theme.Small,
-				}).Disabled(!hasReq).Label("Bearer Token")
-				if w.uiAuthToken != prev {
-					val := w.uiAuthToken
-					w.setActiveAuth(func(a *apitesting.AuthConfig) {
-						a.Token = val
+			ui.DynamicOn(w.authTypeSig.Get, func(mode string) {
+				switch mode {
+				case "bearer":
+					ui.Column().Style(s.Gap(4), s.AlignSelf(s.Stretch)).Children(func() {
+						ui.Text("Bearer Token").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+						ui.TextInput(w.authTokenSig).
+							Placeholder("例如 {{token}} 或实际访问令牌").
+							Label("Bearer Token").
+							OnChange(func() {
+								val := w.authTokenSig.Peek()
+								w.setActiveAuthUI(func(a *apitesting.AuthConfig) { a.Token = val })
+							}).
+							Style(s.Width(s.Fill), s.Font(mygoui.MonoFont), s.FontSize(12.5))
 					})
-				}
-			})
-		case "basic":
-			ui.Column(c).Gap(8).AlignSelf(ui.Stretch).Children(func() {
-				ui.Column(c).Gap(4).Children(func() {
-					ui.Text(c, "用户名").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
-					prevU := w.uiAuthUser
-					field.Input(c, &w.uiAuthUser, field.InputProps{
-						Placeholder: "用户名",
-						Size:        theme.Small,
-					}).Disabled(!hasReq).Label("Basic 用户名")
-					if w.uiAuthUser != prevU {
-						val := w.uiAuthUser
-						w.setActiveAuth(func(a *apitesting.AuthConfig) {
-							a.Username = val
+				case "basic":
+					ui.Column().Style(s.Gap(8), s.AlignSelf(s.Stretch)).Children(func() {
+						ui.Column().Style(s.Gap(4), s.AlignSelf(s.Stretch)).Children(func() {
+							ui.Text("用户名").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+							ui.TextInput(w.authUserSig).
+								Placeholder("用户名").
+								Label("Basic 用户名").
+								OnChange(func() {
+									val := w.authUserSig.Peek()
+									w.setActiveAuthUI(func(a *apitesting.AuthConfig) { a.Username = val })
+								}).
+								Style(s.Width(s.Fill), s.FontSize(12.5))
 						})
-					}
-				})
-				ui.Column(c).Gap(4).Children(func() {
-					ui.Text(c, "密码").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
-					prevP := w.uiAuthPass
-					field.Input(c, &w.uiAuthPass, field.InputProps{
-						Placeholder: "密码或 {{password}}",
-						Size:        theme.Small,
-					}).Disabled(!hasReq).Label("Basic 密码")
-					if w.uiAuthPass != prevP {
-						val := w.uiAuthPass
-						w.setActiveAuth(func(a *apitesting.AuthConfig) {
-							a.Password = val
+						ui.Column().Style(s.Gap(4), s.AlignSelf(s.Stretch)).Children(func() {
+							ui.Text("密码").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+							ui.TextInput(w.authPassSig).
+								Placeholder("密码或 {{password}}").
+								Password(true).
+								Label("Basic 密码").
+								OnChange(func() {
+									val := w.authPassSig.Peek()
+									w.setActiveAuthUI(func(a *apitesting.AuthConfig) { a.Password = val })
+								}).
+								Style(s.Width(s.Fill), s.FontSize(12.5))
 						})
-					}
-				})
-			})
-		case "apikey":
-			ui.Column(c).Gap(8).AlignSelf(ui.Stretch).Children(func() {
-				ui.Row(c).Gap(8).AlignSelf(ui.Stretch).Children(func() {
-					ui.Column(c).Gap(4).Grow(1).Basis(0).MinWidth(0).Children(func() {
-						ui.Text(c, "Key 名称").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
-						prevK := w.uiAuthKey
-						field.Input(c, &w.uiAuthKey, field.InputProps{
-							Placeholder: "X-API-Key",
-							Size:        theme.Small,
-						}).Disabled(!hasReq).Label("API Key 名称")
-						if w.uiAuthKey != prevK {
-							val := w.uiAuthKey
-							w.setActiveAuth(func(a *apitesting.AuthConfig) {
-								a.Key = val
+					})
+				case "apikey":
+					ui.Column().Style(s.Gap(8), s.AlignSelf(s.Stretch)).Children(func() {
+						ui.Row().Style(s.Gap(8), s.AlignSelf(s.Stretch)).Children(func() {
+							ui.Column().Style(s.Gap(4), s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.Text("Key 名称").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.TextInput(w.authKeySig).
+									Placeholder("X-API-Key").
+									Label("API Key 名称").
+									OnChange(func() {
+										val := w.authKeySig.Peek()
+										w.setActiveAuthUI(func(a *apitesting.AuthConfig) { a.Key = val })
+									}).
+									Style(s.Width(s.Fill), s.Font(mygoui.MonoFont), s.FontSize(12.5))
 							})
-						}
-					})
-					ui.Column(c).Gap(4).Width(120).Shrink(0).Children(func() {
-						ui.Text(c, "传递位置").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
-						prevIn := w.uiAuthIn
-						field.Select(c, &w.uiAuthIn, field.SelectProps{
-							Options:  apiKeyInOptions(),
-							Size:     theme.Small,
-							Disabled: !hasReq,
-						}).AlignSelf(ui.Stretch)
-						if w.uiAuthIn != prevIn {
-							val := normalizeAPIKeyIn(w.uiAuthIn)
-							w.uiAuthIn = val
-							w.setActiveAuth(func(a *apitesting.AuthConfig) {
-								a.In = val
+							ui.Column().Style(s.Gap(4), s.Width(130), s.NoShrink(true)).Children(func() {
+								ui.Text("传递位置").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+								ui.SelectNamed(w.authInSig, apiKeyInValues, apiKeyInLabel).
+									Label("API Key 传递位置").
+									OnChange(func() {
+										val := normalizeAPIKeyIn(w.authInSig.Peek())
+										w.setActiveAuthUI(func(a *apitesting.AuthConfig) { a.In = val })
+									}).
+									Style(s.Width(s.Fill))
 							})
-						}
-					})
-				})
-				ui.Column(c).Gap(4).Children(func() {
-					ui.Text(c, "Value 值").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
-					prevV := w.uiAuthVal
-					field.Input(c, &w.uiAuthVal, field.InputProps{
-						Placeholder: "{{apiKey}}",
-						Size:        theme.Small,
-					}).Disabled(!hasReq).Label("API Key 值")
-					if w.uiAuthVal != prevV {
-						val := w.uiAuthVal
-						w.setActiveAuth(func(a *apitesting.AuthConfig) {
-							a.Value = val
 						})
-					}
-				})
-			})
-		case "inherit":
-			ui.Text(c, "将继承当前集合的默认认证配置。").FontSize(12).TextColor(tk.TextSecondary)
-		default:
-			ui.Text(c, "当前请求不附加认证头。").FontSize(12).TextColor(tk.TextSecondary)
-		}
-	})
-}
-
-func (w *workbench) renderAssertionsTab(c *ui.Context, tk *theme.Tokens, hasReq bool) {
-	mygoui.SectionCard(c, "响应断言 (Assertions)", "每行一条规则，例如：status equals 200 / json $.ok equals true / response_time less_than 1000", func() {
-		ui.Row(c).Gap(6).Shrink(0).Children(func() {
-			if action.Button(c, "+ 状态码 200", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Disabled(!hasReq).Clicked() {
-				w.appendAssertionPreset("status equals 200")
-			}
-			if action.Button(c, "+ 耗时 < 1000ms", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Disabled(!hasReq).Clicked() {
-				w.appendAssertionPreset("response_time less_than 1000")
-			}
-		})
-		prevAsserts := w.uiAssertionsText
-		field.TextArea(c, &w.uiAssertionsText, field.TextAreaProps{
-			Placeholder: "status equals 200\njson $.ok equals true\nheader Content-Type contains json",
-			MinRows:     5,
-			MaxRows:     12,
-		}).Font(mygoui.MonoFont).FontSize(12).Disabled(!hasReq).Label("响应断言")
-		if w.uiAssertionsText != prevAsserts {
-			val := w.uiAssertionsText
-			w.mutateActiveRequest(func(req *apitesting.Request) {
-				req.Assertions = ParseAssertionsText(val, req.Assertions)
-			}, false)
-		}
-	})
-
-	mygoui.SectionCard(c, "响应变量提取 (Post-Response Vars)", "格式：变量名 = 来源:路径 [environment|collection]，例如 token = json:$.token [environment]", func() {
-		prevVars := w.uiVarExtractsText
-		field.TextArea(c, &w.uiVarExtractsText, field.TextAreaProps{
-			Placeholder: "token = json:$.data.token [environment]\nrequestId = header:X-Request-Id [environment]",
-			MinRows:     4,
-			MaxRows:     10,
-		}).Font(mygoui.MonoFont).FontSize(12).Disabled(!hasReq).Label("响应变量提取")
-		if w.uiVarExtractsText != prevVars {
-			val := w.uiVarExtractsText
-			w.mutateActiveRequest(func(req *apitesting.Request) {
-				req.Vars = ParseVarExtractsText(val, req.Vars)
-			}, false)
-		}
-	})
-}
-
-func (w *workbench) renderEnvTab(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
-	envOpts := make([]field.SelectOption, 0)
-	envCount := 0
-	if snap.draft != nil {
-		envCount = len(snap.draft.Environments)
-		for _, env := range snap.draft.Environments {
-			envOpts = append(envOpts, field.SelectOption{
-				Value: env.ID,
-				Label: firstNonEmpty(env.Name, "未命名环境"),
-			})
-		}
-	}
-
-	ui.Row(c).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			prevEnv := w.uiEnvID
-			field.Select(c, &w.uiEnvID, field.SelectProps{
-				Options:     envOpts,
-				Placeholder: "选择环境",
-				Size:        theme.Small,
-				Disabled:    len(envOpts) == 0,
-			}).AlignSelf(ui.Stretch)
-			if w.uiEnvID != prevEnv && strings.TrimSpace(w.uiEnvID) != "" {
-				w.selectEnvironment(w.uiEnvID)
-			}
-		})
-		if action.Button(c, "+ 环境", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Shrink(0).Clicked() {
-			w.addEnvironment()
-		}
-		if action.Button(c, "删除", action.ButtonProps{Variant: action.Text, Size: theme.Small}).Disabled(envCount <= 1).Shrink(0).Clicked() {
-			w.deleteEnvironment()
-		}
-		if action.Button(c, "保存变量", action.ButtonProps{Variant: action.Primary, Size: theme.Small}).Shrink(0).Clicked() {
-			w.saveEnvironments()
-		}
-	})
-
-	ui.Row(c).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-		ui.Text(c, "环境名称").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).Width(64).Shrink(0).SingleLine()
-		ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			prevName := w.uiEnvName
-			field.Input(c, &w.uiEnvName, field.InputProps{
-				Placeholder: "例如：开发环境 / 生产环境",
-				Size:        theme.Small,
-			}).Label("环境名称")
-			if w.uiEnvName != prevName {
-				w.setActiveEnvName(w.uiEnvName)
-			}
-		})
-	})
-
-	mygoui.SectionCard(c, "当前环境变量", "当前环境生效，优先覆盖集合共享变量", func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-			if !w.uiEnvVarsBulk {
-				if action.Button(c, "+ 添加环境变量", action.ButtonProps{
-					Variant: action.Default,
-					Size:    theme.Small,
-				}).Shrink(0).Clicked() {
-					w.uiEnvVarRows = append(w.uiEnvVarRows, kvRow{ID: newLocalID("var"), Enabled: true})
-					w.commitEnvVarRows()
-				}
-			}
-			ui.Box(c).Grow(1).MinWidth(0)
-			modeLabel := "批量编辑"
-			if w.uiEnvVarsBulk {
-				modeLabel = "表格编辑"
-			}
-			if action.Button(c, modeLabel, action.ButtonProps{
-				Variant: action.Text,
-				Size:    theme.Small,
-			}).Shrink(0).Clicked() {
-				if w.uiEnvVarsBulk {
-					w.uiEnvVarRows = variablesToKVRows(ParseVariablesText(w.uiEnvVarsText, kvRowsToVariables(w.uiEnvVarRows)))
-					w.uiEnvVarsBulk = false
-				} else {
-					w.uiEnvVarsText = FormatVariablesText(kvRowsToVariables(w.uiEnvVarRows))
-					w.uiEnvVarsBulk = true
-				}
-			}
-		})
-		if w.uiEnvVarsBulk {
-			prevEnvVars := w.uiEnvVarsText
-			field.TextArea(c, &w.uiEnvVarsText, field.TextAreaProps{
-				Placeholder: "baseUrl=https://api.dev.example.com\ntoken=dev-token",
-				MinRows:     5,
-				MaxRows:     12,
-			}).Font(mygoui.MonoFont).FontSize(13).Label("当前环境变量")
-			if w.uiEnvVarsText != prevEnvVars {
-				w.setActiveEnvVars(w.uiEnvVarsText)
-				w.uiEnvVarRows = variablesToKVRows(ParseVariablesText(w.uiEnvVarsText, kvRowsToVariables(w.uiEnvVarRows)))
-			}
-			return
-		}
-		if w.renderKVTable(c.Key("env-vars-table"), tk, &w.uiEnvVarRows, kvTableSpec{
-			KeyHeader:        "变量名",
-			ValueHeader:      "变量值",
-			KeyPlaceholder:   "例如 host",
-			ValuePlaceholder: "例如 https://api.example.com",
-			EmptyText:        "暂无环境变量，点击「+ 添加环境变量」新增一行",
-			RowPrefix:        "var",
-		}) {
-			w.commitEnvVarRows()
-		}
-	})
-
-	mygoui.SectionCard(c, "集合共享变量", "在集合下所有环境中生效", func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-			if !w.uiColVarsBulk {
-				if action.Button(c, "+ 添加集合变量", action.ButtonProps{
-					Variant: action.Default,
-					Size:    theme.Small,
-				}).Shrink(0).Clicked() {
-					w.uiColVarRows = append(w.uiColVarRows, kvRow{ID: newLocalID("var"), Enabled: true})
-					w.commitColVarRows()
-				}
-			}
-			ui.Box(c).Grow(1).MinWidth(0)
-			modeLabel := "批量编辑"
-			if w.uiColVarsBulk {
-				modeLabel = "表格编辑"
-			}
-			if action.Button(c, modeLabel, action.ButtonProps{
-				Variant: action.Text,
-				Size:    theme.Small,
-			}).Shrink(0).Clicked() {
-				if w.uiColVarsBulk {
-					w.uiColVarRows = variablesToKVRows(ParseVariablesText(w.uiColVarsText, kvRowsToVariables(w.uiColVarRows)))
-					w.uiColVarsBulk = false
-				} else {
-					w.uiColVarsText = FormatVariablesText(kvRowsToVariables(w.uiColVarRows))
-					w.uiColVarsBulk = true
-				}
-			}
-		})
-		if w.uiColVarsBulk {
-			prevColVars := w.uiColVarsText
-			field.TextArea(c, &w.uiColVarsText, field.TextAreaProps{
-				Placeholder: "baseUrl=https://httpbin.org",
-				MinRows:     4,
-				MaxRows:     10,
-			}).Font(mygoui.MonoFont).FontSize(13).Label("集合共享变量")
-			if w.uiColVarsText != prevColVars {
-				w.setCollectionVars(w.uiColVarsText)
-				w.uiColVarRows = variablesToKVRows(ParseVariablesText(w.uiColVarsText, kvRowsToVariables(w.uiColVarRows)))
-			}
-			return
-		}
-		if w.renderKVTable(c.Key("col-vars-table"), tk, &w.uiColVarRows, kvTableSpec{
-			KeyHeader:        "变量名",
-			ValueHeader:      "变量值",
-			KeyPlaceholder:   "例如 baseUrl",
-			ValuePlaceholder: "例如 https://httpbin.org",
-			EmptyText:        "暂无集合变量，点击「+ 添加集合变量」新增一行",
-			RowPrefix:        "var",
-		}) {
-			w.commitColVarRows()
-		}
-	})
-}
-
-func (w *workbench) renderGitIOTab(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
-	mygoui.SectionCard(c, "Git 仓库同步", "将当前集合双向同步到本地 Git 仓库", func() {
-		ui.Column(c).Gap(6).AlignSelf(ui.Stretch).Children(func() {
-			ui.Text(c, "本地仓库目录").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
-			field.Input(c, &w.uiGitRepoPath, field.InputProps{
-				Placeholder: `例如：D:\repos\api-collections`,
-				Size:        theme.Small,
-			}).Label("本地仓库目录")
-
-			ui.Text(c, "远端地址（可选）").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
-			field.Input(c, &w.uiGitRemote, field.InputProps{
-				Placeholder: "https://... 或 git@...",
-				Size:        theme.Small,
-			}).Label("远端地址")
-
-			ui.Text(c, "提交说明（提交推送时使用）").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
-			field.Input(c, &w.uiGitCommitMsg, field.InputProps{
-				Placeholder: "留空则自动生成提交说明",
-				Size:        theme.Small,
-			}).Label("提交说明")
-
-			ui.Row(c).Gap(6).Wrap().Children(func() {
-				if action.Button(c, "保存配置", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Disabled(snap.gitBusy).Clicked() {
-					w.configureGit(w.uiGitRepoPath, w.uiGitRemote)
-				}
-				if action.Button(c, "刷新状态", action.ButtonProps{Variant: action.Text, Size: theme.Small}).Disabled(snap.gitBusy).Clicked() {
-					w.refreshGitStatus()
-				}
-				if action.Button(c, "拉取 (Pull)", action.ButtonProps{Variant: action.Filled, Size: theme.Small}).Disabled(snap.gitBusy).Clicked() {
-					w.gitPull()
-				}
-				if action.Button(c, "提交推送 (Push)", action.ButtonProps{Variant: action.Primary, Size: theme.Small}).Disabled(snap.gitBusy).Clicked() {
-					msg := w.uiGitCommitMsg
-					w.uiGitCommitMsg = ""
-					w.gitCommitPush(msg)
-				}
-			})
-
-			ui.Column(c).
-				Padding(8, 10).
-				Radius(tk.BorderRadius).
-				Background(tk.FillQuaternary).
-				Border(1, tk.BorderSecondary).
-				AlignSelf(ui.Stretch).
-				Children(func() {
-					ui.Text(c, FormatGitStatusSummary(snap.gitStatus, snap.gitBusy)).
-						Font(mygoui.MonoFont).
-						FontSize(12).
-						TextColor(tk.Text)
-				})
-		})
-	})
-
-	mygoui.SectionCard(c, "导入 / 导出", "支持 Postman / Fancun JSON / Bruno .bru 文件或目录", func() {
-		ui.Column(c).Gap(6).AlignSelf(ui.Stretch).Children(func() {
-			ui.Text(c, "导入路径").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
-			ui.Row(c).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
-				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-					field.Input(c, &w.uiImportPath, field.InputProps{
-						Placeholder: "输入待导入的文件或目录路径",
-						Size:        theme.Small,
-					}).Label("导入路径")
-				})
-				if action.Button(c, "导入请求", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Disabled(snap.ioBusy).Shrink(0).Clicked() {
-					w.importRequests(w.uiImportPath)
-				}
-			})
-
-			ui.Text(c, "导出路径（导出当前集合为 JSON）").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
-			ui.Row(c).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
-				ui.Column(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-					field.Input(c, &w.uiExportPath, field.InputProps{
-						Placeholder: `例如：D:\exports\collection.json`,
-						Size:        theme.Small,
-					}).Label("导出路径")
-				})
-				if action.Button(c, "导出集合", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Disabled(snap.ioBusy).Shrink(0).Clicked() {
-					w.exportCollection(w.uiExportPath)
-				}
-			})
-		})
-	})
-}
-
-func (w *workbench) renderResponsePane(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
-	statusLabel, statusColor := responseStatusSummary(snap.response, snap.runningReq)
-	elapsedText := "0 ms"
-	sizeText := "0 B"
-	hdrCount := 0
-	assertCount := 0
-	assertPassed := 0
-	if snap.response != nil {
-		durMs := snap.response.DurationMs
-		if snap.runningReq && !snap.runningStartedAt.IsZero() {
-			if liveMs := time.Since(snap.runningStartedAt).Milliseconds(); liveMs > durMs {
-				durMs = liveMs
-			}
-		}
-		elapsedText = fmt.Sprintf("%d ms", durMs)
-		sizeText = mygoui.FormatBytes(int64(snap.response.BodySize))
-		hdrCount = len(snap.response.Headers)
-		assertCount = len(snap.response.AssertionResults)
-		assertPassed = snap.response.Passed
-	} else if snap.runningReq && !snap.runningStartedAt.IsZero() {
-		elapsedText = fmt.Sprintf("%d ms", time.Since(snap.runningStartedAt).Milliseconds())
-	}
-
-	hdrTabLabel := "响应头"
-	if hdrCount > 0 {
-		hdrTabLabel = fmt.Sprintf("响应头 (%d)", hdrCount)
-	}
-	assertTabLabel := "断言"
-	if assertCount > 0 {
-		assertTabLabel = fmt.Sprintf("断言 (%d/%d)", assertPassed, assertCount)
-	}
-	runnerTabLabel := "批量结果"
-	if snap.runnerResult != nil {
-		runnerTabLabel = fmt.Sprintf("批量结果 (%d/%d)", snap.runnerResult.Passed, len(snap.runnerResult.Items))
-	}
-
-	respTabs := []nav.TabItem{
-		{Label: "响应体"},
-		{Label: hdrTabLabel},
-		{Label: assertTabLabel},
-		{Label: runnerTabLabel},
-	}
-
-	ui.Column(c).
-		Grow(1).
-		Basis(0).
-		MinWidth(0).
-		AlignSelf(ui.Stretch).
-		Background(tk.BgLayout).
-		Clip().
-		Children(func() {
-			// Status Strip
-			ui.Row(c).
-				Padding(8, 12).
-				Gap(8).
-				AlignItems(ui.Center).
-				Background(tk.BgContainer).
-				AlignSelf(ui.Stretch).
-				Shrink(0).
-				Children(func() {
-					display.Tag(c, statusLabel, display.TagProps{
-						Color: statusColor,
-					}).Shrink(0)
-					ui.Text(c, elapsedText).Font(mygoui.MonoFont).FontSize(12).TextColor(tk.TextSecondary).Shrink(0).SingleLine()
-					ui.Text(c, sizeText).Font(mygoui.MonoFont).FontSize(12).TextColor(tk.TextSecondary).Shrink(0).SingleLine()
-					ui.Box(c).Grow(1).MinWidth(0)
-
-					isSSE := snap.response != nil && snap.response.Streaming
-					if !isSSE {
-						hlLabel := "高亮"
-						hlVar := action.Text
-						if w.uiRespHighlight {
-							hlLabel = "原文"
-							hlVar = action.Filled
-						}
-						if action.Button(c, hlLabel, action.ButtonProps{Variant: hlVar, Size: theme.Small}).Shrink(0).Clicked() {
-							w.uiRespHighlight = !w.uiRespHighlight
-						}
-					}
-					if action.Button(c, "复制", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Shrink(0).Clicked() {
-						w.copyResponseBody()
-					}
-					if !isSSE {
-						if action.Button(c, "格式化", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Shrink(0).Clicked() {
-							w.formatResponseJSON()
-						}
-					}
-					if action.Button(c, "清空", action.ButtonProps{Variant: action.Text, Size: theme.Small}).Shrink(0).Clicked() {
-						w.clearResponse()
-					}
-				})
-
-			mygoui.DividerH(c)
-
-			// Response Tabs
-			ui.Row(c).
-				Padding(6, 10).
-				Background(tk.BgContainer).
-				AlignSelf(ui.Stretch).
-				Shrink(0).
-				Children(func() {
-					ui.ScrollHorizontal(c).Scrollbars(false).Grow(1).MinWidth(0).Children(func() {
-						prevTab := w.uiRespTab
-						nav.Tabs(c, &w.uiRespTab, nav.TabsProps{
-							Items:   respTabs,
-							Variant: nav.TabsRounded,
-							Size:    theme.Small,
-						}, nil)
-						if w.uiRespTab != prevTab {
-							w.mu.Lock()
-							w.activeRespTab = w.uiRespTab
-							w.mu.Unlock()
-						}
-					})
-				})
-
-			mygoui.DividerH(c)
-
-			// Response Content Area
-			layout.ScrollArea(c, layout.ScrollAreaProps{Direction: layout.Vertical}, func() {
-				ui.Column(c).Padding(12).Gap(10).AlignSelf(ui.Stretch).Children(func() {
-					switch w.uiRespTab {
-					case respTabBody:
-						w.renderResponseBodyTab(c, tk, snap)
-					case respTabHeaders:
-						w.renderResponseHeadersTab(c, tk, snap)
-					case respTabAssertions:
-						w.renderResponseAssertionsTab(c, tk, snap)
-					case respTabRunner:
-						w.renderResponseRunnerTab(c, tk, snap)
-					}
-				})
-			}).Grow(1).MinHeight(0).AlignSelf(ui.Stretch)
-		})
-}
-
-func (w *workbench) renderResponseBodyTab(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
-	// Error / Missing Variables / Assertion notice banner
-	if snap.response != nil {
-		var notices []string
-		if strings.TrimSpace(snap.response.Error) != "" {
-			notices = append(notices, "错误："+strings.TrimSpace(snap.response.Error))
-		}
-		if len(snap.response.MissingVariables) > 0 {
-			notices = append(notices, "未定义变量："+strings.Join(snap.response.MissingVariables, ", "))
-		}
-		if len(snap.response.AssertionResults) > 0 {
-			notices = append(notices, fmt.Sprintf("断言：%d/%d 通过", snap.response.Passed, len(snap.response.AssertionResults)))
-		}
-		if len(notices) > 0 {
-			isErr := strings.TrimSpace(snap.response.Error) != "" || snap.response.Failed > 0
-			bg := tk.WarningBg
-			border := tk.WarningBorder
-			fg := tk.WarningText
-			if isErr {
-				bg = tk.ErrorBg
-				border = tk.ErrorBorder
-				fg = tk.ErrorText
-			}
-			ui.Row(c).
-				Padding(8, 10).
-				Radius(tk.BorderRadius).
-				Background(bg).
-				Border(1, border).
-				AlignSelf(ui.Stretch).
-				Shrink(0).
-				Children(func() {
-					ui.Text(c, strings.Join(notices, " · ")).FontSize(12).TextColor(fg).Grow(1).MinWidth(0)
-				})
-		}
-	}
-
-	if snap.response != nil && snap.response.Streaming {
-		w.renderSSEResponseBody(c, tk, snap)
-		return
-	}
-
-	if w.uiRespHighlight && !snap.runningReq && strings.TrimSpace(w.uiRespBody) != "" {
-		if w.uiRespIsJSON {
-			displayBody := w.uiRespPrettyBody
-			if displayBody == "" {
-				displayBody = w.uiRespBody
-			}
-			mygoui.JSONBlock(c.Key("resp-json"), displayBody, 13)
-			return
-		}
-		lang := detectResponseLanguage(snap.response)
-		code.Highlighter(c, w.uiRespBody, code.HighlighterProps{
-			Language: lang,
-			Variant:  code.Outlined,
-			Wrap:     true,
-			NoCopy:   true,
-			FontSize: 13,
-		})
-		return
-	}
-
-	field.TextArea(c, &w.uiRespBody, field.TextAreaProps{
-		Placeholder: "发送请求后将在此显示响应正文...",
-		MinRows:     14,
-		MaxRows:     32,
-	}).Font(mygoui.MonoFont).FontSize(13).ReadOnly(true).Label("响应正文")
-}
-
-func (w *workbench) renderResponseHeadersTab(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
-	if snap.response == nil || len(snap.response.Headers) == 0 {
-		display.Empty(c, display.EmptyProps{
-			Icon:        lucide.FileJson(),
-			Title:       "暂无响应头",
-			Description: "发送请求后将展示服务端返回的 HTTP 响应头",
-		})
-		return
-	}
-
-	ui.Row(c).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-		ui.Text(c, fmt.Sprintf("共 %d 项响应头", len(snap.response.Headers))).FontSize(12).TextColor(tk.TextSecondary).Grow(1).MinWidth(0).SingleLine()
-		if action.Button(c, "复制全部", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Shrink(0).Clicked() {
-			if w.deps.CopyText != nil && w.deps.CopyText(w.uiRespHeaders) {
-				w.notifySuccess("已复制全部响应头")
-			}
-		}
-	})
-
-	ui.Column(c).
-		Radius(tk.BorderRadius).
-		Background(tk.BgContainer).
-		Border(1, tk.BorderSecondary).
-		AlignSelf(ui.Stretch).
-		Clip().
-		Children(func() {
-			ui.Row(c).
-				Padding(7, 10).
-				Gap(8).
-				AlignItems(ui.Center).
-				Background(tk.FillQuaternary).
-				AlignSelf(ui.Stretch).
-				Children(func() {
-					ui.Text(c, "Header").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).Grow(2).Basis(0).MinWidth(0).SingleLine()
-					ui.Text(c, "Value").FontSize(12).FontWeight(600).TextColor(tk.TextSecondary).Grow(3).Basis(0).MinWidth(0).SingleLine()
-					ui.Box(c).Width(26).Shrink(0)
-				})
-			for i, h := range snap.response.Headers {
-				mygoui.DividerH(c)
-				rc := c.Key(fmt.Sprintf("rh-%d-%s", i, h.Name))
-				row := ui.Row(rc).
-					Padding(6, 10).
-					Gap(8).
-					AlignItems(ui.Center).
-					AlignSelf(ui.Stretch)
-				if row.Hovered() {
-					row.Background(tk.FillQuaternary)
-				}
-				name, val := h.Name, h.Value
-				row.Children(func() {
-					ui.Text(rc, name).Font(mygoui.MonoFont).FontSize(12).FontWeight(600).TextColor(tk.Text).Grow(2).Basis(0).MinWidth(0)
-					ui.Text(rc, val).Font(mygoui.MonoFont).FontSize(12).TextColor(tk.TextSecondary).Grow(3).Basis(0).MinWidth(0)
-					if action.ActionIcon(rc, lucide.Copy(), action.ActionIconProps{
-						Size:  theme.Small,
-						Title: "复制值",
-					}).Shrink(0).Clicked() {
-						if w.deps.CopyText != nil && w.deps.CopyText(val) {
-							w.notifySuccess("已复制 " + name)
-						}
-					}
-				})
-			}
-		})
-}
-
-func (w *workbench) renderResponseAssertionsTab(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
-	if snap.response == nil || (len(snap.response.AssertionResults) == 0 && len(snap.response.ExtractedVariables) == 0) {
-		display.Empty(c, display.EmptyProps{
-			Icon:        lucide.CheckCircle2(),
-			Title:       "暂无断言结果",
-			Description: "在左侧「断言」标签页添加断言规则并发送请求即可验证响应",
-		})
-		return
-	}
-
-	if len(snap.response.AssertionResults) > 0 {
-		mygoui.SectionCard(c, fmt.Sprintf("断言结果 (%d/%d 通过)", snap.response.Passed, len(snap.response.AssertionResults)), "", func() {
-			for i, ar := range snap.response.AssertionResults {
-				cItem := c.Key(fmt.Sprintf("ar-%d-%s", i, ar.ID))
-				tagColor := display.TagSuccess
-				tagText := "通过"
-				if !ar.Passed {
-					tagColor = display.TagError
-					tagText = "失败"
-				}
-				ruleDesc := strings.TrimSpace(strings.Join([]string{ar.Kind, ar.Target, ar.Operator, ar.Expected}, " "))
-				detail := firstNonEmpty(ar.Message, fmt.Sprintf("实际值：%s", ar.Actual))
-				ui.Row(cItem).
-					Padding(8, 10).
-					Gap(8).
-					AlignItems(ui.Center).
-					Radius(tk.BorderRadius).
-					Background(tk.FillQuaternary).
-					AlignSelf(ui.Stretch).
-					Children(func() {
-						display.Tag(cItem, tagText, display.TagProps{Color: tagColor, Size: theme.Small}).Shrink(0)
-						ui.Column(cItem).Gap(2).Grow(1).Basis(0).MinWidth(0).Children(func() {
-							ui.Text(cItem, mygoui.SingleLineText(ruleDesc)).Font(mygoui.MonoFont).FontSize(12).FontWeight(600).TextColor(tk.Text).SingleLine()
-							ui.Text(cItem, mygoui.SingleLineText(detail)).FontSize(12).TextColor(tk.TextSecondary).SingleLine()
+						ui.Column().Style(s.Gap(4), s.AlignSelf(s.Stretch)).Children(func() {
+							ui.Text("Value 值").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+							ui.TextInput(w.authValSig).
+								Placeholder("{{apiKey}}").
+								Label("API Key 值").
+								OnChange(func() {
+									val := w.authValSig.Peek()
+									w.setActiveAuthUI(func(a *apitesting.AuthConfig) { a.Value = val })
+								}).
+								Style(s.Width(s.Fill), s.Font(mygoui.MonoFont), s.FontSize(12.5))
 						})
 					})
-			}
-		})
-	}
-
-	if len(snap.response.ExtractedVariables) > 0 {
-		mygoui.SectionCard(c, "已提取变量", "", func() {
-			for i, ev := range snap.response.ExtractedVariables {
-				cItem := c.Key(fmt.Sprintf("ev-%d-%s", i, ev.Name))
-				tagColor := display.TagSuccess
-				if !ev.OK {
-					tagColor = display.TagError
-				}
-				ui.Row(cItem).
-					Padding(6, 10).
-					Gap(8).
-					AlignItems(ui.Center).
-					Radius(tk.BorderRadius).
-					Background(tk.FillQuaternary).
-					AlignSelf(ui.Stretch).
-					Children(func() {
-						display.Tag(cItem, firstNonEmpty(ev.Scope, "env"), display.TagProps{Color: tagColor, Size: theme.Small}).Shrink(0)
-						ui.Text(cItem, fmt.Sprintf("%s = %s", ev.Name, firstNonEmpty(ev.Value, ev.Message))).
-							Font(mygoui.MonoFont).FontSize(12).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
+				case "inherit":
+					ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+						ui.Text("将继承当前集合的默认认证配置。").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MinWidth(0))
+						mygoui.Button("编辑集合认证", mygoui.ButtonProps{
+							Variant: mygoui.BtnDefault,
+							Size:    mygoui.SizeSmall,
+							OnClick: func() { w.colSettingsOpenSig.Set(true) },
+						})
 					})
-			}
+				default:
+					ui.Text("当前请求不附加认证头。").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				}
+			})
 		})
-	}
+	})
 }
 
-func (w *workbench) renderResponseRunnerTab(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
-	ui.Row(c).
-		Padding(10, 12).
-		Radius(tk.BorderRadius).
-		Background(tk.BgContainer).
-		Border(1, tk.BorderSecondary).
-		AlignSelf(ui.Stretch).
-		Shrink(0).
-		Children(func() {
-			ui.Text(c, FormatRunnerSummary(snap.runnerResult, snap.runningCollection)).
-				FontSize(13).
-				FontWeight(600).
-				TextColor(tk.Text).
-				Grow(1).
-				MinWidth(0)
+func (w *workbench) renderAssertionsTab() {
+	ui.SplitVerticalPercent(w.assertSplitPctSig, func() {
+		// Top: Assertions Table
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(6), s.Padding(0, 0, 6, 0)).Children(func() {
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+				ui.Text("响应断言 (Assertions)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(0))
+				mygoui.Button("+ 状态码 200", mygoui.ButtonProps{
+					Variant: mygoui.BtnText,
+					Size:    mygoui.SizeSmall,
+					OnClick: func() { w.addAssertionRowUI("status", "", "equals", "200") },
+				})
+				mygoui.Button("+ 耗时 < 1s", mygoui.ButtonProps{
+					Variant: mygoui.BtnText,
+					Size:    mygoui.SizeSmall,
+					OnClick: func() { w.addAssertionRowUI("response_time", "", "less_than", "1000") },
+				})
+				mygoui.Button("+ 添加断言", mygoui.ButtonProps{
+					Variant: mygoui.BtnDefault,
+					Size:    mygoui.SizeSmall,
+					OnClick: func() { w.addAssertionRowUI("json", "$.ok", "equals", "true") },
+				})
+			})
+			w.renderAssertionsTable()
 		})
-
-	if snap.runnerResult == nil || len(snap.runnerResult.Items) == 0 {
-		display.Empty(c, display.EmptyProps{
-			Icon:        lucide.Play(),
-			Title:       "暂无批量运行结果",
-			Description: "点击左侧「批量运行」按顺序执行当前集合中的所有请求",
+	}, func() {
+		// Bottom: Post-Response Variable Extracts Table
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(6), s.Padding(6, 0, 0, 0)).Children(func() {
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+				ui.Text("响应变量提取 (Post-Response Vars)").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(0))
+				mygoui.Button("+ 添加提取规则", mygoui.ButtonProps{
+					Variant: mygoui.BtnDefault,
+					Size:    mygoui.SizeSmall,
+					OnClick: w.addExtractRowUI,
+				})
+			})
+			w.renderVarExtractsTable()
 		})
-		return
-	}
+	}).Limits(ui.SplitLimits{FirstMin: 140, SecondMin: 130}).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+}
 
-	ui.Column(c).Gap(6).AlignSelf(ui.Stretch).Children(func() {
-		for i, item := range snap.runnerResult.Items {
-			row := runnerRow{
-				RequestID:  item.RequestID,
-				Method:     normalizeMethod(item.Method),
-				Name:       firstNonEmpty(item.Name, item.RequestURL, "未命名请求"),
-				OK:         item.OK,
-				StatusCode: item.StatusCode,
-				StatusText: item.StatusText,
-				DurationMs: item.DurationMs,
-				Passed:     item.Passed,
-				Failed:     item.Failed,
-				Error:      item.Error,
-			}
-			w.renderRunnerRowItem(c.Key(fmt.Sprintf("run-%d-%s", i, item.RequestID)), tk, row)
+func (w *workbench) renderEnvTab() {
+	envIDsMemo := ui.NewMemoFunc(func() []string {
+		envs := w.draftEnvsSig.Get()
+		ids := make([]string, 0, len(envs))
+		for _, e := range envs {
+			ids = append(ids, e.ID)
 		}
+		return ids
+	}, nil)
+	envNameByID := func(id string) string {
+		for _, e := range w.draftEnvsSig.Get() {
+			if e.ID == id {
+				return firstNonEmpty(e.Name, "未命名环境")
+			}
+		}
+		return "选择环境"
+	}
+	noDelEnvMemo := ui.NewMemo(func() bool { return len(w.draftEnvsSig.Get()) <= 1 })
+
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
+		// Env selector & actions
+		ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+			ui.SelectNamed(w.activeEnvSig, envIDsMemo, envNameByID).
+				Label("当前环境").
+				OnChange(func() { w.selectEnvironmentUI(w.activeEnvSig.Peek()) }).
+				Style(s.Grow(1), s.MinWidth(0))
+			mygoui.Button("+ 环境", mygoui.ButtonProps{
+				Variant: mygoui.BtnDefault,
+				Size:    mygoui.SizeSmall,
+				OnClick: w.addEnvironmentUI,
+			})
+			smallReactiveButton(ui.NewMemo(func() string { return "删除" }), noDelEnvMemo, w.deleteEnvironmentUI)
+			mygoui.Button("保存变量", mygoui.ButtonProps{
+				Variant: mygoui.BtnPrimary,
+				Size:    mygoui.SizeSmall,
+				Icon:    lucide.Save(),
+				OnClick: w.saveEnvironmentsUI,
+			})
+		})
+
+		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+			ui.Text("环境名称").Style(s.Width(64), s.NoShrink(true), s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+			ui.TextInput(w.envNameSig).
+				Placeholder("例如：开发环境 / 生产环境").
+				Label("环境名称").
+				OnChange(func() { w.setActiveEnvNameUI(w.envNameSig.Peek()) }).
+				Style(s.Grow(1), s.MinWidth(0), s.FontSize(12.5))
+		})
+
+		// Split Env Vars (top) & Collection Vars (bottom) with Secret mask toggles
+		ui.SplitVerticalPercent(w.varsSplitPctSig, func() {
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(6), s.Padding(0, 0, 6, 0)).Children(func() {
+				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+					ui.Text("当前环境变量（优先覆盖集合变量）").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(0))
+					mygoui.Button("+ 添加环境变量", mygoui.ButtonProps{
+						Variant: mygoui.BtnDefault,
+						Size:    mygoui.SizeSmall,
+						OnClick: w.addEnvVarRowUI,
+					})
+				})
+				w.renderVariablesTable(w.envVarRowsSig, w.commitEnvVarRowsUI, w.removeEnvVarRowUI, "例如 token", "例如 dev-123 或 fancun-{{$timestamp}}", "环境变量表")
+			})
+		}, func() {
+			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(6), s.Padding(6, 0, 0, 0)).Children(func() {
+				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+					ui.Text("集合共享变量（集合内所有环境生效）").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(0))
+					mygoui.Button("+ 添加集合变量", mygoui.ButtonProps{
+						Variant: mygoui.BtnDefault,
+						Size:    mygoui.SizeSmall,
+						OnClick: w.addColVarRowUI,
+					})
+				})
+				w.renderVariablesTable(w.colVarRowsSig, w.commitColVarRowsUI, w.removeColVarRowUI, "例如 baseUrl", "例如 https://api.example.com", "集合变量表")
+			})
+		}).Limits(ui.SplitLimits{FirstMin: 140, SecondMin: 130}).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
 	})
 }
 
-func (w *workbench) renderRunnerRowItem(c *ui.Context, tk *theme.Tokens, row runnerRow) {
-	statusColor := display.TagSuccess
-	statusText := "通过"
-	if !row.OK {
-		statusColor = display.TagError
-		statusText = "失败"
-	}
+func (w *workbench) renderSettingsTab() {
+	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			mygoui.SectionCard("请求执行设置 (Request Settings)", "控制单次请求的超时时间、重定向跟随与 TLS 证书校验", func() {
+				ui.Row().Style(s.Gap(10), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+					ui.Text("超时时间 (秒)").Style(s.Width(120), s.NoShrink(true), s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+					ui.TextInput(w.settingsTimeoutSig).
+						Placeholder("30 (范围 1-120)").
+						Label("请求超时秒数").
+						OnChange(w.commitSettingsUI).
+						Style(s.Width(120), s.Font(mygoui.MonoFont), s.FontSize(12.5))
+					ui.Text("默认 30 秒，SSE 仅用于连接与响应头超时").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MinWidth(0))
+				})
 
-	detail := fmt.Sprintf("%d · %d ms", row.StatusCode, row.DurationMs)
-	if row.Error != "" {
-		detail = row.Error
-	} else if row.Passed+row.Failed > 0 {
-		detail = fmt.Sprintf("%d · %d ms · 断言 %d/%d", row.StatusCode, row.DurationMs, row.Passed, row.Passed+row.Failed)
-	}
+				ui.Row().Style(s.Gap(10), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+					ui.Switch(w.settingsFollowRedirectSig, "自动跟随 HTTP 重定向 (301/302/307/308)").
+						Label("自动跟随重定向").
+						OnChange(w.commitSettingsUI)
+				})
 
-	el := ui.Row(c).
-		Padding(8, 10).
-		Gap(8).
-		AlignItems(ui.Center).
-		Radius(tk.BorderRadius).
-		Background(tk.BgContainer).
-		Border(1, tk.BorderSecondary).
-		AlignSelf(ui.Stretch).
-		Cursor(ui.CursorPointer)
-	if el.Hovered() {
-		el.Background(tk.FillQuaternary)
-	}
+				ui.Row().Style(s.Gap(10), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+					ui.Switch(w.settingsInsecureSig, "跳过 TLS/HTTPS 证书校验 (InsecureSkipVerify / curl -k)").
+						Label("跳过 TLS 证书校验").
+						OnChange(w.commitSettingsUI)
+				})
+			})
 
-	el.Children(func() {
-		display.Tag(c, statusText, display.TagProps{Color: statusColor, Size: theme.Small}).Shrink(0)
-		display.Tag(c, row.Method, display.TagProps{Color: methodTagColor(row.Method), Size: theme.Small}).Shrink(0)
-		ui.Column(c).Gap(2).Grow(1).Basis(0).MinWidth(0).Children(func() {
-			ui.Text(c, mygoui.SingleLineText(row.Name)).FontSize(13).FontWeight(600).TextColor(tk.Text).SingleLine()
-			ui.Text(c, mygoui.SingleLineText(detail)).FontSize(11).TextColor(tk.TextSecondary).SingleLine()
+			mygoui.SectionCard("请求备注 (Notes)", "记录接口说明或联调注意事项", func() {
+				ui.TextArea(w.notesSig).
+					Placeholder("输入接口备注...").
+					Lines(4, 10).
+					Label("请求备注").
+					OnChange(w.commitSettingsUI).
+					Style(s.Width(s.Fill), s.FontSize(12.5))
+			})
 		})
 	})
+}
 
-	if el.Clicked() && row.RequestID != "" {
-		w.selectRequest(row.RequestID)
-	}
+func (w *workbench) renderGitIOTab() {
+	gitSummaryMemo := ui.NewMemo(func() string {
+		return FormatGitStatusSummary(w.gitStatusSig.Get(), w.gitBusySig.Get())
+	})
+
+	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			mygoui.SectionCard("Git 仓库同步", "双向同步集合至本地 Git 仓库（密钥变量与 Auth 密钥自动脱敏）", func() {
+				ui.Column().Style(s.Gap(6), s.AlignSelf(s.Stretch)).Children(func() {
+					ui.Text("本地仓库目录").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+						ui.TextInput(w.gitRepoPathSig).
+							Placeholder(`例如：D:\repos\api-collections`).
+							Label("本地仓库目录").
+							Style(s.Grow(1), s.MinWidth(0), s.Font(mygoui.MonoFont), s.FontSize(12))
+						mygoui.Button("选择目录", mygoui.ButtonProps{
+							Variant: mygoui.BtnDefault,
+							Size:    mygoui.SizeSmall,
+							Icon:    lucide.FolderOpen(),
+							OnClick: w.pickGitRepoDir,
+						})
+					})
+
+					ui.Text("远端地址（可选）").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					ui.TextInput(w.gitRemoteSig).
+						Placeholder("https://... 或 git@...").
+						Label("远端地址").
+						Style(s.Width(s.Fill), s.Font(mygoui.MonoFont), s.FontSize(12))
+
+					ui.Text("提交说明（提交推送时使用）").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					ui.TextInput(w.gitCommitMsgSig).
+						Placeholder("留空则自动生成提交说明").
+						Label("提交说明").
+						Style(s.Width(s.Fill), s.FontSize(12))
+
+					ui.Row().Style(s.Gap(6), s.Wrap(true)).Children(func() {
+						smallReactiveButton(ui.NewMemo(func() string { return "保存配置" }), w.gitBusySig, func() {
+							w.configureGit(w.gitRepoPathSig.Peek(), w.gitRemoteSig.Peek())
+						})
+						smallReactiveButton(ui.NewMemo(func() string { return "刷新状态" }), w.gitBusySig, w.refreshGitStatus)
+						smallReactiveButton(ui.NewMemo(func() string { return "拉取 (Pull)" }), w.gitBusySig, w.gitPull)
+						smallReactiveButton(ui.NewMemo(func() string { return "提交推送 (Push)" }), w.gitBusySig, func() {
+							msg := w.gitCommitMsgSig.Peek()
+							w.gitCommitMsgSig.Set("")
+							w.gitCommitPush(msg)
+						})
+					})
+
+					ui.Column().Style(
+						s.Padding(8, 10),
+						s.Radius(6),
+						s.Background(s.Palette.Background),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Border),
+						s.AlignSelf(s.Stretch),
+					).Children(func() {
+						ui.Text(gitSummaryMemo).Style(s.Font(mygoui.MonoFont), s.FontSize(12), s.TextColor(s.Palette.Text))
+					})
+				})
+			})
+
+			mygoui.SectionCard("导入 / 导出", "支持 Postman / Fancun JSON / Bruno .bru 文件或目录", func() {
+				ui.Column().Style(s.Gap(6), s.AlignSelf(s.Stretch)).Children(func() {
+					ui.Text("导入路径").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+						ui.TextInput(w.importPathSig).
+							Placeholder("选择待导入的文件或 Bruno 目录").
+							Label("导入路径").
+							Style(s.Grow(1), s.MinWidth(0), s.Font(mygoui.MonoFont), s.FontSize(12))
+						mygoui.Button("选文件", mygoui.ButtonProps{
+							Variant: mygoui.BtnDefault,
+							Size:    mygoui.SizeSmall,
+							OnClick: func() { w.pickImportFile(false) },
+						})
+						mygoui.Button("选目录", mygoui.ButtonProps{
+							Variant: mygoui.BtnDefault,
+							Size:    mygoui.SizeSmall,
+							OnClick: func() { w.pickImportFile(true) },
+						})
+						smallReactiveButton(ui.NewMemo(func() string { return "导入" }), w.ioBusySig, func() {
+							w.importRequests(w.importPathSig.Peek())
+						})
+					})
+
+					ui.Text("导出路径（导出当前集合为 JSON）").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+						ui.TextInput(w.exportPathSig).
+							Placeholder(`例如：D:\exports\collection.json`).
+							Label("导出路径").
+							Style(s.Grow(1), s.MinWidth(0), s.Font(mygoui.MonoFont), s.FontSize(12))
+						mygoui.Button("浏览...", mygoui.ButtonProps{
+							Variant: mygoui.BtnDefault,
+							Size:    mygoui.SizeSmall,
+							OnClick: w.pickExportFile,
+						})
+						smallReactiveButton(ui.NewMemo(func() string { return "导出" }), w.ioBusySig, func() {
+							w.exportCollection(w.exportPathSig.Peek())
+						})
+					})
+				})
+			})
+		})
+	})
 }

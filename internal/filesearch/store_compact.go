@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"unsafe"
 )
 
@@ -19,6 +20,7 @@ type fileIndexNode struct {
 }
 
 type compactFileIndex struct {
+	mu        sync.RWMutex
 	volumes   []string
 	volumeIDs map[string]int
 	nodes     []compactFileNode
@@ -68,6 +70,8 @@ func (idx *compactFileIndex) AddNode(volume string, node fileIndexNode) error {
 	if name == "" {
 		return nil
 	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
 	volumeID := idx.volumeID(volume)
 	if volumeID > int(^uint16(0)) {
 		return nil
@@ -98,7 +102,7 @@ func (idx *compactFileIndex) Search(query string, limit int) []rawResult {
 }
 
 func (idx *compactFileIndex) SearchContext(ctx context.Context, query string, limit int) []rawResult {
-	if idx == nil || len(idx.nodes) == 0 {
+	if idx == nil {
 		return nil
 	}
 	if ctx == nil {
@@ -116,6 +120,11 @@ func (idx *compactFileIndex) SearchContext(ctx context.Context, query string, li
 		limit = int(defaultMaxResults)
 	}
 	idx.Finalize()
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if len(idx.nodes) == 0 {
+		return nil
+	}
 	matchQuery := normalized
 	if base := strings.ToLower(strings.TrimSpace(filepath.Base(query))); base != "" && base != "." {
 		matchQuery = base
@@ -162,6 +171,8 @@ func (idx *compactFileIndex) Count() int {
 	if idx == nil {
 		return 0
 	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	return len(idx.nodes)
 }
 
@@ -169,13 +180,26 @@ func (idx *compactFileIndex) Volumes() []string {
 	if idx == nil {
 		return nil
 	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	return append([]string(nil), idx.volumes...)
 }
 
 func (idx *compactFileIndex) Close() {}
 
 func (idx *compactFileIndex) Finalize() {
-	if idx == nil || idx.finalized {
+	if idx == nil {
+		return
+	}
+	idx.mu.RLock()
+	done := idx.finalized
+	idx.mu.RUnlock()
+	if done {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.finalized {
 		return
 	}
 	idx.nodes = slices.Clip(idx.nodes)

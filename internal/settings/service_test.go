@@ -81,6 +81,23 @@ func TestAdditionalLightThemesPersist(t *testing.T) {
 	}
 }
 
+func TestDarkLightSystemThemesPersistAcrossReload(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	service := NewServiceWithPath(configPath)
+	for _, theme := range []string{"light", "dark", "system"} {
+		cfg := service.GetSettings()
+		cfg.General.Theme = theme
+		updated := service.UpdateSettings(cfg)
+		if updated.General.Theme != theme {
+			t.Fatalf("theme %q should persist on update, got %q", theme, updated.General.Theme)
+		}
+		reloaded := NewServiceWithPath(configPath).GetSettings()
+		if reloaded.General.Theme != theme {
+			t.Fatalf("theme %q should persist across reload, got %q", theme, reloaded.General.Theme)
+		}
+	}
+}
+
 func TestStorageStatusReportsInvalidPersistedConfig(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")

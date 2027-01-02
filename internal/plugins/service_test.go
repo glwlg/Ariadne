@@ -83,7 +83,7 @@ func TestURLPluginMatchesLegacyQuoteSemantics(t *testing.T) {
 		{name: "spaces use percent20", query: "url hello world", want: "编码结果: hello%20world"},
 		{name: "slashes stay safe", query: "url https://a.com?q=中文", want: "https%3A//a.com%3Fq%3D%E4%B8%AD%E6%96%87"},
 		{name: "percent escapes decode", query: "url hello%20world", want: "解码结果: hello world"},
-		{name: "plus is literal", query: "url a+b", want: "编码结果: a%2Bb", notWant: "解码结果: a b"},
+		{name: "plus decodes as space via QueryUnescape", query: "url a+b", want: "解码结果: a b"},
 	}
 
 	for _, tc := range cases {
@@ -362,6 +362,71 @@ func TestCaptureOverlayOpensFromShotQuery(t *testing.T) {
 	action := results[0].Actions[0]
 	if action.ID != "open_tool" || action.Payload["command"] != "open_capture_overlay" {
 		t.Fatalf("expected capture overlay open_tool action, got %#v", action)
+	}
+}
+
+func TestSystemCommandsOrderIsDeterministic(t *testing.T) {
+	service := NewService()
+	wantIDs := []string{"system-lock", "system-sleep", "system-empty", "system-shutdown", "system-restart"}
+	for range 20 {
+		results := service.Search("sys")
+		if len(results) != len(wantIDs) {
+			t.Fatalf("expected %d system commands, got %d", len(wantIDs), len(results))
+		}
+		for i, want := range wantIDs {
+			if results[i].ID != want {
+				t.Fatalf("index %d: got %q, want %q", i, results[i].ID, want)
+			}
+		}
+	}
+}
+
+func TestTimestampPluginSupports13DigitMilliseconds(t *testing.T) {
+	service := NewService()
+	results := service.Search("ts 1710000000123")
+	if len(results) == 0 {
+		t.Fatal("expected millisecond timestamp result")
+	}
+	joined := joinResultText(results)
+	if !strings.Contains(joined, "2024-03-") || !strings.Contains(joined, ".123") {
+		t.Fatalf("expected 13-digit ms timestamp formatted with .123, got:\n%s", joined)
+	}
+}
+
+func TestBase64PluginSupportsURLSafeAndUnpadded(t *testing.T) {
+	service := NewService()
+	// Unpadded standard base64 of "hello" is "aGVsbG8"
+	unpadded := joinResultText(service.Search("base64 aGVsbG8"))
+	if !strings.Contains(unpadded, "解码结果: hello") {
+		t.Fatalf("expected unpadded base64 decode, got:\n%s", unpadded)
+	}
+	// URL-safe unpadded base64 of "hello?world/1+2" is "aGVsbG8_d29ybGQvMSsy"
+	urlSafe := joinResultText(service.Search("base64 aGVsbG8_d29ybGQvMSsy"))
+	if !strings.Contains(urlSafe, "解码结果: hello?world/1+2") {
+		t.Fatalf("expected URL-safe unpadded base64 decode, got:\n%s", urlSafe)
+	}
+}
+
+func TestImplicitMathExpressionEvaluatesWithoutKeyword(t *testing.T) {
+	service := NewService()
+	results := service.Search("12*(8+3)")
+	if len(results) == 0 || results[0].ID != "calc-result" || !strings.Contains(results[0].Title, "132") {
+		t.Fatalf("expected implicit math result 132, got %#v", results)
+	}
+	// Plain date must NOT evaluate as subtraction.
+	dateResults := service.Search("2026-03-01")
+	for _, r := range dateResults {
+		if r.ID == "calc-result" {
+			t.Fatalf("date query should not trigger implicit calculator: %#v", r)
+		}
+	}
+	// Disabled calculator must NOT fire implicit math.
+	service.ApplyEnabled(map[string]bool{"calculator": false})
+	disabledResults := service.Search("12*(8+3)")
+	for _, r := range disabledResults {
+		if r.ID == "calc-result" {
+			t.Fatalf("disabled calculator should not trigger implicit math: %#v", r)
+		}
 	}
 }
 

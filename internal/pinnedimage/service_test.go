@@ -33,8 +33,11 @@ func TestOpenCaptureStagesPinnedImage(t *testing.T) {
 		t.Fatalf("unexpected opened pin: %#v", opened)
 	}
 	pin := service.GetPinned(result.PinID)
-	if pin.ID != result.PinID || !strings.HasPrefix(pin.DataURL, "data:image/png;base64,") {
-		t.Fatalf("expected stored capture pin with data url, got %#v", pin)
+	if pin.ID != result.PinID || pin.ImagePath != entry.ImagePath {
+		t.Fatalf("expected stored capture pin with disk image path, got %#v", pin)
+	}
+	if pin.DataURL != "" {
+		t.Fatalf("expected disk-backed capture pin to avoid retaining duplicate DataURL in RAM, got len=%d", len(pin.DataURL))
 	}
 }
 
@@ -196,7 +199,7 @@ func TestOpenCurrentClipboardTextStagesTextPinnedImage(t *testing.T) {
 	if !result.OK || result.PinID == "" {
 		t.Fatalf("expected current clipboard text pin to open, got %#v", result)
 	}
-	if opened.Source != "clipboard_text" || opened.SourceID != entry.ID || opened.Text != entry.Text || !strings.HasPrefix(opened.DataURL, "data:image/svg+xml;base64,") {
+	if opened.Source != "clipboard_text" || opened.SourceID != entry.ID || opened.Text != entry.Text || opened.DataURL != "" {
 		t.Fatalf("unexpected current clipboard text pin: %#v", opened)
 	}
 	if opened.WindowW <= 0 || opened.WindowH <= 0 || opened.CanOCR {
@@ -207,7 +210,7 @@ func TestOpenCurrentClipboardTextStagesTextPinnedImage(t *testing.T) {
 func TestOpenQRTextStagesPinnedImage(t *testing.T) {
 	service := NewService(nil, nil)
 	service.openWindow = func(pin PinnedImage) error {
-		if pin.Source != "qr" || pin.Width != 320 || pin.Height != 320 || pin.CanOCR {
+		if pin.Source != "qr" || pin.Width != 320 || pin.Height != 320 || pin.CanOCR || !pin.CanCopy || pin.CopyAction != "copy_qr_image" {
 			t.Fatalf("unexpected QR pin: %#v", pin)
 		}
 		return nil
@@ -217,8 +220,32 @@ func TestOpenQRTextStagesPinnedImage(t *testing.T) {
 	if !result.OK || result.PinID == "" {
 		t.Fatalf("expected QR pin to open, got %#v", result)
 	}
-	if pin := service.GetPinned(result.PinID); !strings.HasPrefix(pin.DataURL, "data:image/png;base64,") {
-		t.Fatalf("expected QR data url, got %#v", pin)
+	if pin := service.GetPinned(result.PinID); !strings.HasPrefix(pin.DataURL, "data:image/png;base64,") || !pin.CanCopy {
+		t.Fatalf("expected QR data url and CanCopy=true, got %#v", pin)
+	}
+}
+
+func TestStopClosesActivePinWindowsAndClearsItems(t *testing.T) {
+	service := NewService(nil, nil)
+	service.openWindow = func(PinnedImage) error { return nil }
+	var closedIDs []string
+	service.SetWindowCloser(func(id string) {
+		closedIDs = append(closedIDs, id)
+	})
+
+	r1 := service.OpenQRText("first")
+	r2 := service.OpenQRText("second")
+	if !r1.OK || !r2.OK {
+		t.Fatalf("expected pins to open: r1=%#v r2=%#v", r1, r2)
+	}
+
+	service.Stop()
+
+	if len(closedIDs) != 2 {
+		t.Fatalf("expected Stop to close 2 pin windows, got %v", closedIDs)
+	}
+	if got := service.GetPinned(r1.PinID); got.ID != "" {
+		t.Fatalf("expected items cleared on Stop, got %#v", got)
 	}
 }
 

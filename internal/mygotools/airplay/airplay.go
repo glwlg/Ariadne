@@ -9,18 +9,15 @@ import (
 	airplaysvc "fancun/internal/airplay"
 	"fancun/internal/contracts"
 	"fancun/internal/mygoui"
+	"fancun/internal/mygoui/lucide"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/feedback"
-	"github.com/lobehub/lobe-mygo/pkg/layout"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
+	"github.com/egoist/mygo/ui/editor"
 )
 
-const pollInterval = 1500 * time.Millisecond
+const activeLogSyncInterval = 3 * time.Second
 
 type Deps struct {
 	AirPlay  *airplaysvc.Service
@@ -34,29 +31,40 @@ type logEntry struct {
 }
 
 type controller struct {
-	deps Deps
+	deps   Deps
+	toasts mygoui.ToastQueue
 
 	mu              sync.Mutex
 	win             *mygo.Window
+	ctx             *ui.Context
 	status          airplaysvc.Status
 	hasStatus       bool
 	lastLogText     string
 	logEntries      []logEntry
 	busy            bool
 	inFlight        bool
-	started         bool
+	watcherStarted  bool
 	stopped         bool
 	stopOnce        sync.Once
 	stopCh          chan struct{}
+	unsubStatus     func()
 	lastNotifiedErr string
+	nameDirty       bool
 
-	// UI state
-	logsExpanded bool
+	// Reactive signals
+	statusSig       *ui.Signal[airplaysvc.Status]
+	hasStatusSig    *ui.Signal[bool]
+	busySig         *ui.Signal[bool]
+	logsExpandedSig *ui.Signal[bool]
+	hasLogsSig      *ui.Signal[bool]
+	receiverNameSig *ui.Signal[string]
 
-	toasts mygoui.ToastQueue
+	// Read-only searchable log viewer
+	logBuf     *editor.Buffer
+	logEdState *editor.State
 }
 
-// NewView builds the MyGo + Lobe MyGo iPhone AirPlay mirror & BLE control center view.
+// NewView builds the retained mygo 1.0 iPhone AirPlay mirror & BLE control center view.
 func NewView(deps Deps) (content mygo.Content, bindWindow func(*mygo.Window), refresh func(), cleanup func()) {
 	ctrl := newController(deps)
 	content = ui.View(ctrl.render)
@@ -68,7 +76,7 @@ func NewView(deps Deps) (content mygo.Content, bindWindow func(*mygo.Window), re
 		}
 		ctrl.win = w
 		ctrl.mu.Unlock()
-		ctrl.startPolling()
+		ctrl.ensureSubscribed()
 		ctrl.refresh()
 	}
 	refresh = ctrl.refresh
@@ -77,32 +85,84 @@ func NewView(deps Deps) (content mygo.Content, bindWindow func(*mygo.Window), re
 }
 
 func newController(deps Deps) *controller {
-	return &controller{
-		deps:         deps,
-		stopCh:       make(chan struct{}),
-		logsExpanded: true,
+	logBuf := editor.NewBuffer("")
+	logEdState := &editor.State{
+		Buffer:          logBuf,
+		ReadOnly:        true,
+		SoftWrap:        true,
+		LineNumbers:     editor.LineNumbersOn,
+		GutterDigits:    3,
+		NoFolding:       true,
+		NoIndentGuides:  true,
+		NoStickyScroll:  true,
+		NoScrollPastEnd: true,
+		Font:            editor.Font{Family: mygoui.MonoFont, Size: 11.5},
+		LineHeight:      1.5,
+		Placeholder:     "暂无投屏日志（启动接收服务后自动刷新）",
+		Label:           "投屏运行日志",
 	}
+
+	c := &controller{
+		deps:            deps,
+		stopCh:          make(chan struct{}),
+		statusSig:       ui.NewSignalFunc(airplaysvc.Status{Phase: "stopped", FrameRate: 30}, nil),
+		hasStatusSig:    ui.NewSignal(false),
+		busySig:         ui.NewSignal(false),
+		logsExpandedSig: ui.NewSignal(true),
+		hasLogsSig:      ui.NewSignal(false),
+		receiverNameSig: ui.NewSignal(""),
+		logBuf:          logBuf,
+		logEdState:      logEdState,
+	}
+	c.ensureSubscribed()
+	return c
 }
 
-func (c *controller) startPolling() {
+func (c *controller) ensureSubscribed() {
 	c.mu.Lock()
-	if c.started || c.stopped {
+	if c.stopped || c.watcherStarted {
 		c.mu.Unlock()
 		return
 	}
-	c.started = true
+	c.watcherStarted = true
+	svc := c.deps.AirPlay
 	stopCh := c.stopCh
 	c.mu.Unlock()
 
+	if svc != nil {
+		unsub := svc.RegisterStatusHandler(func(st airplaysvc.Status) {
+			logs, logErr := svc.Logs()
+			if logErr != nil && logs == "" {
+				logs = "读取日志失败：" + logErr.Error()
+			}
+			c.applyState(st, logs)
+		})
+		c.mu.Lock()
+		if c.stopped {
+			c.mu.Unlock()
+			unsub()
+			return
+		}
+		c.unsubStatus = unsub
+		c.mu.Unlock()
+	}
+
+	// Lightweight background sync ONLY while UxPlay or BLE Control is actively running,
+	// so logs and external BLE pipe readiness stay fresh with zero idle wakeups/redraws.
 	go func() {
-		ticker := time.NewTicker(pollInterval)
+		ticker := time.NewTicker(activeLogSyncInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				c.pollAsync()
+				c.mu.Lock()
+				active := !c.stopped && (c.status.Running || c.status.Control.Running)
+				c.mu.Unlock()
+				if active {
+					c.pollAsync()
+				}
 			}
 		}
 	}()
@@ -112,8 +172,14 @@ func (c *controller) cleanup() {
 	c.mu.Lock()
 	c.stopped = true
 	c.win = nil
+	c.ctx = nil
+	unsub := c.unsubStatus
+	c.unsubStatus = nil
 	c.mu.Unlock()
 
+	if unsub != nil {
+		unsub()
+	}
 	c.stopOnce.Do(func() {
 		close(c.stopCh)
 	})
@@ -126,8 +192,19 @@ func (c *controller) window() *mygo.Window {
 	return w
 }
 
-func (c *controller) invalidate() {
-	mygoui.Invalidate(c.window())
+func (c *controller) postUI(fn func()) {
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return
+	}
+	ctx := c.ctx
+	c.mu.Unlock()
+	if ctx != nil {
+		ctx.Post(fn)
+		return
+	}
+	fn()
 }
 
 func (c *controller) refresh() {
@@ -152,26 +229,13 @@ func (c *controller) pollAsync() {
 		}()
 
 		if svc == nil {
-			c.mu.Lock()
-			if c.stopped {
-				c.mu.Unlock()
-				return
-			}
-			c.hasStatus = true
-			c.status = airplaysvc.Status{
+			status := airplaysvc.Status{
 				Ready:     false,
 				LastError: "当前实例未注入 AirPlay 接收服务。",
 				Phase:     "stopped",
 				FrameRate: 30,
 			}
-			notify := c.lastNotifiedErr != "nil-airplay"
-			c.lastNotifiedErr = "nil-airplay"
-			w := c.win
-			c.mu.Unlock()
-			if notify {
-				c.toasts.Error(w, "AirPlay 服务未初始化")
-			}
-			mygoui.Invalidate(w)
+			c.applyState(status, "")
 			return
 		}
 
@@ -192,10 +256,14 @@ func (c *controller) applyState(status airplaysvc.Status, logs string) {
 		c.mu.Unlock()
 		return
 	}
+	statusChanged := !c.hasStatus || c.status != status
+	logsChanged := c.lastLogText != logs
+	nameDirty := c.nameDirty
 	c.status = status
 	c.hasStatus = true
 	c.lastLogText = logs
 	c.logEntries = entries
+
 	var toastErr string
 	if status.LastError != "" && c.lastNotifiedErr != status.LastError {
 		c.lastNotifiedErr = status.LastError
@@ -209,7 +277,43 @@ func (c *controller) applyState(status airplaysvc.Status, logs string) {
 	if toastErr != "" {
 		c.toasts.Error(w, toastErr)
 	}
-	mygoui.Invalidate(w)
+	if !statusChanged && !logsChanged {
+		return
+	}
+
+	c.postUI(func() {
+		if statusChanged {
+			c.statusSig.Set(status)
+			c.hasStatusSig.Set(true)
+			if !nameDirty && status.ReceiverName != "" && c.receiverNameSig.Peek() != status.ReceiverName {
+				c.receiverNameSig.Set(status.ReceiverName)
+			}
+		}
+		if logsChanged {
+			c.syncLogBufferUI(logs)
+		}
+	})
+}
+
+func (c *controller) syncLogBufferUI(logs string) {
+	normalized := strings.ReplaceAll(strings.ReplaceAll(logs, "\r\n", "\n"), "\r", "\n")
+	c.logBuf.Reset(normalized)
+	c.hasLogsSig.Set(strings.TrimSpace(normalized) != "")
+	c.logEdState.Refresh()
+	if lc := c.logBuf.LineCount(); lc > 0 {
+		c.logEdState.ScrollTo(lc - 1)
+	}
+}
+
+func (c *controller) openLogSearchUI() {
+	if !c.logsExpandedSig.Peek() {
+		c.logsExpandedSig.Set(true)
+	}
+	if cmd, ok := editor.CommandNamed("find"); ok {
+		c.logEdState.Run(cmd)
+		return
+	}
+	c.logEdState.Find("")
 }
 
 func (c *controller) runAction(label string, fn func(*airplaysvc.Service) contracts.ActionResult) {
@@ -228,8 +332,8 @@ func (c *controller) runAction(label string, fn func(*airplaysvc.Service) contra
 	c.busy = true
 	c.mu.Unlock()
 
+	c.postUI(func() { c.busySig.Set(true) })
 	c.toasts.Info(w, label+"...")
-	mygoui.Invalidate(w)
 
 	go func() {
 		res := fn(svc)
@@ -243,6 +347,7 @@ func (c *controller) runAction(label string, fn func(*airplaysvc.Service) contra
 		if stopped {
 			return
 		}
+		c.postUI(func() { c.busySig.Set(false) })
 		if res.Message != "" {
 			if res.OK {
 				c.toasts.Success(win, res.Message)
@@ -252,6 +357,20 @@ func (c *controller) runAction(label string, fn func(*airplaysvc.Service) contra
 		}
 		c.pollAsync()
 	}()
+}
+
+func (c *controller) saveReceiverName() {
+	name := strings.TrimSpace(c.receiverNameSig.Peek())
+	if name == "" {
+		c.toasts.Warning(c.window(), "接收名称不能为空")
+		return
+	}
+	c.mu.Lock()
+	c.nameDirty = false
+	c.mu.Unlock()
+	c.runAction("正在更新接收名称", func(s *airplaysvc.Service) contracts.ActionResult {
+		return s.SetReceiverName(name)
+	})
 }
 
 func (c *controller) copyText(text, label string) {
@@ -292,432 +411,784 @@ func (c *controller) copyDiagnostics() {
 	}()
 }
 
-func (c *controller) render(ctx *ui.Context) {
-	mygoui.Apply(ctx)
-	tk := mygoui.Tokens(ctx)
+func (c *controller) render() {
+	mygoui.Apply()
+	c.toasts.Bind()
+	ui.ToastViewport(func(v ui.Element) {
+		v.Style(s.AlignSelf(s.End), s.MarginTop(s.AutoMargin), s.MarginRight(16), s.MarginBottom(16))
+	})
 
+	ctx := ui.Current()
 	c.mu.Lock()
-	status := c.status
-	hasStatus := c.hasStatus
-	busy := c.busy
-	logEntries := c.logEntries
-	lastLogText := c.lastLogText
+	c.ctx = ctx
 	c.mu.Unlock()
+	ui.OnCleanup(func() {
+		c.mu.Lock()
+		if c.ctx == ctx {
+			c.ctx = nil
+		}
+		c.mu.Unlock()
+	})
 
-	stateBadge := "读取中"
-	stateColor := display.TagColor("")
-	if hasStatus {
-		stateBadge = status.StateLabel()
-		stateColor = statusTagColor(status)
-	}
+	stateBadgeMemo := ui.NewMemo(func() string {
+		if !c.hasStatusSig.Get() {
+			return "读取中"
+		}
+		return c.statusSig.Get().StateLabel()
+	})
 
-	ui.Column(ctx).Fill().Background(tk.BgLayout).Children(func() {
-		mygoui.PageHeader(ctx, "iPhone 投屏", "AirPlay 屏幕镜像、音频接收与蓝牙反控中心", func() {
-			ui.Row(ctx).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-				dotCol := tk.TextTertiary
-				if status.Running && status.Phase == "mirroring" {
-					dotCol = tk.Success
-				} else if status.Running {
-					dotCol = tk.Primary
-				}
-				mygoui.PulseDot(ctx, "airplay-live", dotCol, status.Running)
-				display.Tag(ctx, stateBadge, display.TagProps{
-					Color: stateColor,
-					Size:  theme.Middle,
+	stateToneMemo := ui.NewMemo(func() mygoui.TagColor {
+		if !c.hasStatusSig.Get() {
+			return mygoui.TagDefault
+		}
+		return statusTagColor(c.statusSig.Get())
+	})
+
+	// RippleSpinner runs ONLY while listening/waiting for iPhone connection;
+	// auto-paused when mirroring or stopped (zero idle GPU/CPU cost).
+	indicatorModeMemo := ui.NewMemo(func() string {
+		st := c.statusSig.Get()
+		if !st.Running {
+			return "stopped"
+		}
+		if st.Phase == "mirroring" {
+			return "mirroring"
+		}
+		return "discovering"
+	})
+
+	runningMemo := ui.NewMemo(func() bool {
+		return c.statusSig.Get().Running
+	})
+
+	startDisabledMemo := ui.NewMemo(func() bool {
+		return c.busySig.Get() || !c.statusSig.Get().Ready
+	})
+
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(s.Palette.Background),
+	).Children(func() {
+		mygoui.PageHeader("iPhone 投屏", "AirPlay 屏幕镜像、音频接收与蓝牙反控中心", func() {
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ui.DynamicOn(indicatorModeMemo.Get, func(mode string) {
+					switch mode {
+					case "discovering":
+						mygoui.RippleSpinner(16, s.Palette.Accent)
+					case "mirroring":
+						ui.Box().Style(s.Width(8), s.Height(8), s.Radius(4), s.Background(s.Palette.Success), s.NoShrink(true))
+					default:
+						ui.Box().Style(s.Width(8), s.Height(8), s.Radius(4), s.Background(s.Palette.TextMuted), s.Opacity(0.45), s.NoShrink(true))
+					}
+				})
+				ui.DynamicOn(stateToneMemo.Get, func(tone mygoui.TagColor) {
+					reactiveTag(stateBadgeMemo, tone)
 				})
 			})
-			if status.Running {
-				if action.Button(ctx, "停止接收", action.ButtonProps{Variant: action.Default, Size: theme.Small}).
-					TextColor(tk.Error).
-					Disabled(busy).
-					Clicked() {
-					c.runAction("正在停止 AirPlay 接收服务", func(s *airplaysvc.Service) contracts.ActionResult {
-						return s.Stop()
+
+			ui.Show(runningMemo, func() {
+				airplayButton(ui.NewMemo(func() string { return "停止接收" }), apBtnDangerText, c.busySig.Get, func() {
+					c.runAction("正在停止 AirPlay 接收服务", func(svc *airplaysvc.Service) contracts.ActionResult {
+						return svc.Stop()
 					})
-				}
-			} else {
-				if action.Button(ctx, "启动接收", action.ButtonProps{Variant: action.Primary, Size: theme.Small}).
-					Disabled(busy || !status.Ready).
-					Clicked() {
-					c.runAction("正在启动 AirPlay 接收服务", func(s *airplaysvc.Service) contracts.ActionResult {
-						return s.Start()
+				})
+			}, func() {
+				airplayButton(ui.NewMemo(func() string { return "启动接收" }), apBtnPrimary, startDisabledMemo.Get, func() {
+					c.runAction("正在启动 AirPlay 接收服务", func(svc *airplaysvc.Service) contracts.ActionResult {
+						return svc.Start()
 					})
-				}
-			}
-			if action.Button(ctx, "刷新状态", action.ButtonProps{Variant: action.Default, Size: theme.Small}).
-				Disabled(busy).
-				Clicked() {
+				})
+			})
+
+			airplayButton(ui.NewMemo(func() string { return "刷新状态" }), apBtnDefault, c.busySig.Get, func() {
 				c.refresh()
-			}
-			if action.Button(ctx, "复制诊断", action.ButtonProps{Variant: action.Default, Size: theme.Small}).
-				Disabled(busy).
-				Clicked() {
-				c.copyDiagnostics()
-			}
-		})
-		mygoui.ShimmerBar(ctx, "airplay-busy", busy, tk.Primary)
+			})
 
-		layout.ScrollArea(ctx, layout.ScrollAreaProps{}, func() {
-			ui.Column(ctx).Padding(14, 18).Gap(12).AlignSelf(ui.Stretch).Children(func() {
-				c.renderLanHint(ctx, tk, status, hasStatus, busy)
-				ui.Row(ctx).Gap(12).AlignSelf(ui.Stretch).AlignItems(ui.Start).Children(func() {
-					c.renderLeftColumn(ctx, tk, status, hasStatus, busy, logEntries, lastLogText)
-					c.renderRightColumn(ctx, tk, status, busy)
+			airplayButton(ui.NewMemo(func() string { return "复制诊断" }), apBtnDefault, c.busySig.Get, func() {
+				c.copyDiagnostics()
+			})
+		})
+
+		mygoui.ShimmerBar(c.busySig, s.Palette.Accent)
+
+		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.Column().Style(s.Padding(14, 18), s.Gap(12), s.Width(s.Fill)).Children(func() {
+				c.renderLanHint()
+				ui.Row().Style(s.Gap(12), s.Width(s.Fill), s.Align(s.Start)).Children(func() {
+					c.renderLeftColumn()
+					c.renderRightColumn()
 				})
 			})
-		}).Grow(1).MinHeight(0).AlignSelf(ui.Stretch)
-
-		mygoui.DividerH(ctx)
-		ui.Row(ctx).Padding(8, 18).Gap(10).AlignItems(ui.Center).Background(tk.BgContainer).Shrink(0).Children(func() {
-			ui.Text(ctx, "关闭此窗口后仍可继续投屏；退出 Fancun 时停止接收。").FontSize(11.5).TextColor(tk.TextSecondary).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-			ui.Text(ctx, "1.5s 状态同步 · AirPlay").FontSize(11.5).TextColor(tk.TextTertiary).Shrink(0).SingleLine()
 		})
 
-		c.toasts.FlushAndRender(ctx)
+		mygoui.DividerH()
+		ui.Row().Style(
+			s.Padding(8, 18),
+			s.Gap(10),
+			s.Align(s.Center),
+			s.Background(s.Palette.Surface),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.Text("关闭此窗口后仍可继续投屏；退出 Fancun 或停止接收时同步停止蓝牙反控。").Style(
+				s.FontSize(11.5),
+				s.TextColor(s.Palette.TextMuted),
+				s.Grow(1),
+				s.MinWidth(0),
+				s.NoWrap(true),
+				s.Ellipsis("…"),
+			)
+			ui.Text("事件实时推送 · AirPlay").Style(
+				s.FontSize(11.5),
+				s.TextColor(s.Palette.TextMuted),
+				s.Opacity(0.8),
+				s.NoShrink(true),
+				s.NoWrap(true),
+			)
+		})
 	})
 }
 
-func (c *controller) renderLanHint(ctx *ui.Context, tk *theme.Tokens, status airplaysvc.Status, hasStatus, busy bool) {
-	if hasStatus && status.Ready && status.Running && status.Phase == "mirroring" {
-		return
-	}
-	hint := "确保 iPhone 与本机处于同一局域网；若控制中心搜不到此电脑，可点击右侧放行 Windows 防火墙。"
-	if hasStatus && !status.Ready {
-		hint = "投屏接收组件缺失或未就绪，请检查安装包中的 uxplay 运行时。"
-	}
-	ui.Row(ctx).
-		Padding(9, 12).
-		Gap(10).
-		AlignItems(ui.Center).
-		Radius(tk.BorderRadius).
-		Background(tk.WarningBg).
-		Border(1, tk.WarningBorder).
-		AlignSelf(ui.Stretch).
-		Shrink(0).
-		Children(func() {
-			ui.Icon(ctx, lucide.ShieldCheck()).FontSize(16).TextColor(tk.Warning).Shrink(0)
-			ui.Text(ctx, mygoui.SingleLineText(hint)).FontSize(12).TextColor(tk.WarningText).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-			if action.Button(ctx, "允许局域网投屏", action.ButtonProps{Variant: action.Default, Size: theme.Small}).
-				Disabled(busy || !status.Ready).
-				Clicked() {
-				c.runAction("正在请求放行局域网防火墙", func(s *airplaysvc.Service) contracts.ActionResult {
-					return s.Execute("firewall")
-				})
+func (c *controller) renderLanHint() {
+	showHintMemo := ui.NewMemo(func() bool {
+		if !c.hasStatusSig.Get() {
+			return true
+		}
+		st := c.statusSig.Get()
+		return !(st.Ready && st.Running && st.Phase == "mirroring")
+	})
+
+	hintTextMemo := ui.NewMemo(func() string {
+		if c.hasStatusSig.Get() {
+			st := c.statusSig.Get()
+			if st.UnsupportedPlatform {
+				return "当前仅支持 Windows 端 AirPlay 接收，macOS / Linux 端暂不提供内置接收服务。"
 			}
+			if !st.Ready {
+				return "投屏接收组件缺失或未就绪，请检查安装包中的 uxplay 运行时。"
+			}
+		}
+		return "确保 iPhone 与本机处于同一局域网；若控制中心搜不到此电脑，可点击右侧放行 Windows 防火墙。"
+	})
+
+	firewallDisabledMemo := ui.NewMemo(func() bool {
+		return c.busySig.Get() || !c.statusSig.Get().Ready
+	})
+
+	showFirewallBtnMemo := ui.NewMemo(func() bool {
+		return !c.statusSig.Get().UnsupportedPlatform
+	})
+
+	ui.Show(showHintMemo, func() {
+		ui.Row().Style(
+			s.Padding(9, 12),
+			s.Gap(10),
+			s.Align(s.Center),
+			s.Radius(8),
+			s.Background(s.LightDark(s.RGB(0xFF, 0xFB, 0xEB), s.RGB(0x2D, 0x23, 0x0E))),
+			s.BorderWidth(1),
+			s.BorderColor(s.LightDark(s.RGB(0xFD, 0xE6, 0x8A), s.RGB(0x85, 0x4D, 0x0E))),
+			s.Width(s.Fill),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.Icon(lucide.ShieldCheck()).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Warning), s.NoShrink(true))
+			ui.Text(hintTextMemo).Style(
+				s.FontSize(12),
+				s.TextColor(s.Palette.Warning),
+				s.Grow(1),
+				s.MinWidth(0),
+				s.NoWrap(true),
+				s.Ellipsis("…"),
+			)
+			ui.Show(showFirewallBtnMemo, func() {
+				airplayButton(ui.NewMemo(func() string { return "允许局域网投屏" }), apBtnDefault, firewallDisabledMemo.Get, func() {
+					c.runAction("正在请求放行局域网防火墙", func(svc *airplaysvc.Service) contracts.ActionResult {
+						return svc.Execute("firewall")
+					})
+				})
+			})
 		})
+	})
 }
 
-func (c *controller) renderLeftColumn(ctx *ui.Context, tk *theme.Tokens, status airplaysvc.Status, hasStatus, busy bool, logEntries []logEntry, lastLogText string) {
-	heading, desc := "正在读取接收状态...", "请稍候，正在检查 AirPlay 接收组件状态。"
-	if hasStatus {
-		heading, desc = describeStatus(status)
-	}
-
-	receiverName := "-"
-	if status.ReceiverName != "" {
-		receiverName = status.ReceiverName
-	}
-	pinVal := "-"
-	hasPin := status.Running && status.PIN != ""
-	if hasPin {
-		pinVal = status.PIN
-	}
-	resolution := "等待视频流"
-	audioVideoState := "未连接"
-	if status.Running && status.Phase == "mirroring" {
-		if status.Width > 0 && status.Height > 0 {
-			resolution = fmt.Sprintf("%d × %d", status.Width, status.Height)
-		} else {
-			resolution = "自适应画面"
+func (c *controller) renderLeftColumn() {
+	headingMemo := ui.NewMemo(func() string {
+		if !c.hasStatusSig.Get() {
+			return "正在读取接收状态..."
 		}
-		audioVideoState = "D3D11 视频 + WASAPI 音频同步"
-	} else if status.Running {
-		audioVideoState = "接收就绪 · 等待镜像流"
-	}
+		h, _ := describeStatus(c.statusSig.Get())
+		return mygoui.SingleLineText(h)
+	})
+	descMemo := ui.NewMemo(func() string {
+		if !c.hasStatusSig.Get() {
+			return "请稍候，正在检查 AirPlay 接收组件状态。"
+		}
+		_, d := describeStatus(c.statusSig.Get())
+		return mygoui.SingleLineText(d)
+	})
+	receiverNameMemo := ui.NewMemo(func() string {
+		name := c.statusSig.Get().ReceiverName
+		if name == "" {
+			return "-"
+		}
+		return name
+	})
+	pinValMemo := ui.NewMemo(func() string {
+		st := c.statusSig.Get()
+		if st.Running && st.PIN != "" {
+			return st.PIN
+		}
+		return "-"
+	})
+	hasPinMemo := ui.NewMemo(func() bool {
+		st := c.statusSig.Get()
+		return st.Running && st.PIN != ""
+	})
+	runningMemo := ui.NewMemo(func() bool {
+		return c.statusSig.Get().Running
+	})
+	startDisabledMemo := ui.NewMemo(func() bool {
+		return c.busySig.Get() || !c.statusSig.Get().Ready
+	})
+	streamInfoMemo := ui.NewMemo(func() string {
+		return formatStreamInfo(c.statusSig.Get())
+	})
+	runtimeInfoMemo := ui.NewMemo(func() string {
+		return formatRuntimeInfo(c.statusSig.Get())
+	})
+	resolutionMemo := ui.NewMemo(func() string {
+		st := c.statusSig.Get()
+		if st.Running && st.Phase == "mirroring" {
+			if st.Width > 0 && st.Height > 0 {
+				return fmt.Sprintf("%d × %d", st.Width, st.Height)
+			}
+			return "自适应画面"
+		}
+		return "等待视频流"
+	})
+	avStateMemo := ui.NewMemo(func() string {
+		st := c.statusSig.Get()
+		if st.Running && st.Phase == "mirroring" {
+			return "D3D11 视频 + WASAPI 音频同步"
+		}
+		if st.Running {
+			return "接收就绪 · 等待镜像流"
+		}
+		return "未连接"
+	})
+	step2Memo := ui.NewMemo(func() string {
+		return "2. 在 iPhone 右上角下滑打开控制中心，点按「屏幕镜像」并选择 " + receiverNameMemo.Get() + "。"
+	})
 
-	ui.Column(ctx).Gap(12).Grow(1).Basis(0).MinWidth(0).Children(func() {
+	ui.Column().Style(s.Gap(12), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
 		// Receiver Status Card
-		mygoui.SectionCard(ctx, "", "", func() {
-			ui.Row(ctx).Gap(12).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
-				ui.Row(ctx).Size(40, 40).Center().Radius(tk.BorderRadius).Background(tk.PrimaryBg).Shrink(0).Children(func() {
-					ui.Icon(ctx, lucide.Airplay()).FontSize(20).TextColor(tk.Primary)
+		mygoui.SectionCard("", "", func() {
+			ui.Row().Style(s.Gap(12), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+				ui.Row().Style(
+					s.Width(40),
+					s.Height(40),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Radius(8),
+					s.Background(s.Palette.Accent.Alpha(0.12)),
+					s.NoShrink(true),
+				).Children(func() {
+					ui.Icon(lucide.Airplay()).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.Accent))
 				})
-				ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-					ui.Text(ctx, mygoui.SingleLineText(heading)).FontSize(15.5).FontWeight(700).TextColor(tk.Text).SingleLine().Ellipsis("…")
-					ui.Text(ctx, mygoui.SingleLineText(desc)).FontSize(12).TextColor(tk.TextSecondary)
+				ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Text(headingMemo).Style(
+						s.FontSize(15.5),
+						s.FontWeight(s.Bold),
+						s.TextColor(s.Palette.Text),
+						s.NoWrap(true),
+						s.Ellipsis("…"),
+					)
+					ui.Text(descMemo).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				})
 			})
 
-			ui.Row(ctx).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				if status.Running {
-					if action.Button(ctx, "停止投屏", action.ButtonProps{Variant: action.Default, Size: theme.Small}).
-						TextColor(tk.Error).
-						Disabled(busy).
-						Clicked() {
-						c.runAction("正在停止 AirPlay 接收服务", func(s *airplaysvc.Service) contracts.ActionResult {
-							return s.Stop()
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Wrap(true)).Children(func() {
+				ui.Show(runningMemo, func() {
+					airplayButton(ui.NewMemo(func() string { return "停止投屏" }), apBtnDangerText, c.busySig.Get, func() {
+						c.runAction("正在停止 AirPlay 接收服务", func(svc *airplaysvc.Service) contracts.ActionResult {
+							return svc.Stop()
 						})
-					}
-				} else {
-					if action.Button(ctx, "启动投屏", action.ButtonProps{Variant: action.Primary, Size: theme.Small}).
-						Disabled(busy || !status.Ready).
-						Clicked() {
-						c.runAction("正在启动 AirPlay 接收服务", func(s *airplaysvc.Service) contracts.ActionResult {
-							return s.Start()
+					})
+				}, func() {
+					airplayButton(ui.NewMemo(func() string { return "启动投屏" }), apBtnPrimary, startDisabledMemo.Get, func() {
+						c.runAction("正在启动 AirPlay 接收服务", func(svc *airplaysvc.Service) contracts.ActionResult {
+							return svc.Start()
 						})
-					}
-				}
-				if action.Button(ctx, "复制接收名称", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Clicked() {
-					c.copyText(status.ReceiverName, "接收名称")
-				}
-				if hasPin {
-					if action.Button(ctx, "复制配对码", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Clicked() {
-						c.copyText(status.PIN, "配对码")
-					}
-				}
+					})
+				})
+
+				airplayButton(ui.NewMemo(func() string { return "复制接收名称" }), apBtnDefault, nil, func() {
+					c.copyText(c.statusSig.Peek().ReceiverName, "接收名称")
+				})
+
+				ui.Show(hasPinMemo, func() {
+					airplayButton(ui.NewMemo(func() string { return "复制配对码" }), apBtnDefault, nil, func() {
+						c.copyText(c.statusSig.Peek().PIN, "配对码")
+					})
+				})
 			})
 
-			ui.Row(ctx).Gap(10).AlignSelf(ui.Stretch).Children(func() {
-				mygoui.StatCard(ctx, "接收名称", receiverName)
-				mygoui.StatCard(ctx, "配对码 (PIN)", pinVal)
+			ui.Row().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
+				mygoui.StatCard("接收名称", receiverNameMemo)
+				mygoui.StatCard("配对码 (PIN)", pinValMemo)
 			})
-			ui.Row(ctx).Gap(10).AlignSelf(ui.Stretch).Children(func() {
-				mygoui.StatCard(ctx, "设备与画面", formatStreamInfo(status))
-				mygoui.StatCard(ctx, "帧率与进程", formatRuntimeInfo(status))
+			ui.Row().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
+				mygoui.StatCard("设备与画面", streamInfoMemo)
+				mygoui.StatCard("帧率与进程", runtimeInfoMemo)
 			})
 
-			ui.Column(ctx).Gap(6).AlignSelf(ui.Stretch).Children(func() {
-				mygoui.MetaRow(ctx, "画面分辨率", resolution)
-				mygoui.MetaRow(ctx, "音视频通道", audioVideoState)
+			ui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
+				mygoui.MetaRow("画面分辨率", resolutionMemo)
+				mygoui.MetaRow("音视频通道", avStateMemo)
 			})
 		})
 
 		// Connection Steps Guide Card
-		mygoui.SectionCard(ctx, "连接步骤指引", "在 iPhone 控制中心快速开启屏幕镜像", func() {
-			steps := []string{
-				"1. 确保 iPhone 与本机连接同一 Wi-Fi / 局域网，点击上方「启动接收」。",
-				"2. 在 iPhone 右上角下滑打开控制中心，点按「屏幕镜像」并选择 " + receiverName + "。",
-				"3. 若弹出配对码提示，输入上方显示的 4 位 PIN；双击画面或按 Alt+Enter 可切换全屏。",
-			}
-			ui.Column(ctx).Gap(6).AlignSelf(ui.Stretch).Children(func() {
-				for i, step := range steps {
-					ui.Row(ctx.Key(i)).Padding(6, 10).Radius(tk.BorderRadiusSM).Background(tk.FillQuaternary).AlignSelf(ui.Stretch).Children(func() {
-						ui.Text(ctx, step).FontSize(12).TextColor(tk.Text)
-					})
-				}
+		mygoui.SectionCard("连接步骤指引", "在 iPhone 控制中心快速开启屏幕镜像", func() {
+			ui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
+				stepRow("1. 确保 iPhone 与本机连接同一 Wi-Fi / 局域网，点击上方「启动接收」。")
+				stepRow(step2Memo)
+				stepRow("3. 若弹出配对码提示，输入上方显示的 4 位 PIN；双击画面或按 Alt+Enter 可切换全屏。")
 			})
 		})
 
-		// Expandable Receiver Logs Card
-		c.renderLogsCard(ctx, tk, status.LogPath, logEntries, lastLogText)
+		// Selectable, Searchable Read-Only Editor Logs Card
+		c.renderLogsCard()
 	})
 }
 
-func (c *controller) renderLogsCard(ctx *ui.Context, tk *theme.Tokens, logPath string, entries []logEntry, rawLogs string) {
-	ui.Column(ctx).
-		Radius(tk.BorderRadiusLG).
-		Background(tk.BgContainer).
-		Border(1, tk.BorderSecondary).
-		AlignSelf(ui.Stretch).
-		Clip().
-		Children(func() {
-			ui.Row(ctx).
-				Padding(9, 12).
-				Gap(8).
-				AlignItems(ui.Center).
-				Background(tk.BgContainerSecondary).
-				AlignSelf(ui.Stretch).
-				Shrink(0).
-				Children(func() {
-					chevron := lucide.ChevronRight()
-					toggleLbl := "展开日志"
-					if c.logsExpanded {
-						chevron = lucide.ChevronDown()
-						toggleLbl = "收起日志"
-					}
-					toggleBtn := ui.ButtonBase(ctx).Gap(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-					if toggleBtn.Clicked() {
-						c.logsExpanded = !c.logsExpanded
-					}
-					toggleBtn.Children(func() {
-						ui.Icon(ctx, chevron).FontSize(14).TextColor(tk.TextSecondary)
-						ui.Icon(ctx, lucide.Terminal()).FontSize(14).TextColor(tk.TextSecondary)
-						ui.Text(ctx, "接收运行日志").FontSize(12.5).FontWeight(600).TextColor(tk.Text).SingleLine()
-					})
-					ui.Text(ctx, mygoui.SingleLineText(logPath)).FontSize(11).TextColor(tk.TextTertiary).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-					if action.Button(ctx, toggleLbl, action.ButtonProps{Variant: action.Text, Size: theme.Small}).Clicked() {
-						c.logsExpanded = !c.logsExpanded
-					}
-					if action.Button(ctx, "复制日志", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Clicked() {
-						c.copyText(rawLogs, "投屏日志")
-					}
-				})
-
-			if !c.logsExpanded {
-				return
-			}
-			mygoui.DividerH(ctx)
-			if len(entries) == 0 {
-				ui.Column(ctx).Padding(16).Center().Children(func() {
-					ui.Text(ctx, "暂无投屏日志（启动接收服务后自动刷新）").FontSize(12).TextColor(tk.TextSecondary)
-				})
-				return
-			}
-			layout.ScrollArea(ctx, layout.ScrollAreaProps{}, func() {
-				ui.Column(ctx).Padding(6, 8).Gap(2).AlignSelf(ui.Stretch).Children(func() {
-					for _, e := range entries {
-						ui.Row(ctx.Key(e.Key)).Padding(2, 4).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
-							ui.Text(ctx, fmt.Sprintf("%3d", e.Line)).Font("monospace").FontSize(11).TextColor(tk.TextTertiary).Width(32).TextAlign(ui.End).Shrink(0).SingleLine()
-							ui.Text(ctx, mygoui.SingleLineText(e.Text)).Font("monospace").FontSize(11.5).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-						})
-					}
-				})
-			}).Height(190).AlignSelf(ui.Stretch)
-		})
+func stepRow[V ui.StringValue](text V) {
+	ui.Row().Style(
+		s.Padding(6, 10),
+		s.Radius(5),
+		s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.025), s.RGBA(255, 255, 255, 0.035))),
+		s.Width(s.Fill),
+	).Children(func() {
+		ui.Text(text).Style(s.FontSize(12), s.TextColor(s.Palette.Text))
+	})
 }
 
-func (c *controller) renderRightColumn(ctx *ui.Context, tk *theme.Tokens, status airplaysvc.Status, busy bool) {
-	ui.Column(ctx).Gap(12).Width(310).Shrink(0).Children(func() {
-		// Frame rate selector
-		mygoui.SectionCard(ctx, "帧率上限", "运行中切换帧率将自动重启接收并刷新配对码", func() {
-			fps30Var := action.Primary
-			fps60Var := action.Default
-			if status.FrameRate == 60 {
-				fps30Var = action.Default
-				fps60Var = action.Primary
-			}
-			ui.Row(ctx).Gap(8).AlignSelf(ui.Stretch).Children(func() {
-				if action.Button(ctx, "30 fps · 省带宽", action.ButtonProps{Variant: fps30Var, Size: theme.Small}).
-					Grow(1).Basis(0).
-					Disabled(busy).
-					Clicked() {
-					c.runAction("正在切换至 30 fps", func(s *airplaysvc.Service) contracts.ActionResult {
-						return s.SetFrameRate(30)
+func (c *controller) renderLogsCard() {
+	logPathMemo := ui.NewMemo(func() string {
+		return mygoui.SingleLineText(c.statusSig.Get().LogPath)
+	})
+	toggleLabelMemo := ui.NewMemo(func() string {
+		if c.logsExpandedSig.Get() {
+			return "收起日志"
+		}
+		return "展开日志"
+	})
+
+	ui.Column().Style(
+		s.Radius(10),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Width(s.Fill),
+		s.Overflow(s.Clip),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Row().Style(
+			s.Padding(9, 12),
+			s.Gap(8),
+			s.Align(s.Center),
+			s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.02), s.RGBA(255, 255, 255, 0.025))),
+			s.Width(s.Fill),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.ButtonBase().OnClick(func() {
+				c.logsExpandedSig.Set(!c.logsExpandedSig.Peek())
+			}).Style(
+				s.Gap(6),
+				s.Align(s.Center),
+				s.Background(s.Transparent),
+				s.Cursor(s.CursorPointer),
+				s.NoShrink(true),
+			).Children(func() {
+				ui.Show(c.logsExpandedSig, func() {
+					ui.Icon(lucide.ChevronDown()).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
+				}, func() {
+					ui.Icon(lucide.ChevronRight()).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
+				})
+				ui.Icon(lucide.Terminal()).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
+				ui.Text("接收运行日志").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true))
+			})
+
+			ui.Text(logPathMemo).Style(
+				s.FontSize(11),
+				s.TextColor(s.Palette.TextMuted),
+				s.Grow(1),
+				s.MinWidth(0),
+				s.NoWrap(true),
+				s.Ellipsis("…"),
+			)
+
+			airplayButton(ui.NewMemo(func() string { return "搜索日志" }), apBtnText, nil, func() {
+				c.openLogSearchUI()
+			})
+
+			airplayButton(toggleLabelMemo, apBtnText, nil, func() {
+				c.logsExpandedSig.Set(!c.logsExpandedSig.Peek())
+			})
+
+			airplayButton(ui.NewMemo(func() string { return "复制日志" }), apBtnDefault, nil, func() {
+				c.mu.Lock()
+				raw := c.lastLogText
+				c.mu.Unlock()
+				c.copyText(raw, "投屏日志")
+			})
+		})
+
+		ui.Show(c.logsExpandedSig, func() {
+			mygoui.DividerH()
+			ui.Show(c.hasLogsSig, func() {
+				ui.Box().Style(s.Width(s.Fill), s.Height(210), s.Background(s.Palette.Background)).Children(func() {
+					editor.View(c.logEdState).Style(s.Width(s.Fill), s.Height(s.Fill))
+				})
+			}, func() {
+				ui.Column().Style(s.Padding(16), s.Align(s.Center), s.Justify(s.Center), s.Width(s.Fill)).Children(func() {
+					ui.Text("暂无投屏日志（启动接收服务后自动刷新，支持选中复制与 Ctrl+F 搜索）").Style(
+						s.FontSize(12),
+						s.TextColor(s.Palette.TextMuted),
+					)
+				})
+			})
+		})
+	})
+}
+
+func (c *controller) renderRightColumn() {
+	isFPS30Memo := ui.NewMemo(func() bool {
+		return c.statusSig.Get().FrameRate != 60
+	})
+	isFPS60Memo := ui.NewMemo(func() bool {
+		return c.statusSig.Get().FrameRate == 60
+	})
+	nameDisabledMemo := ui.NewMemo(func() bool {
+		return c.busySig.Get() || c.statusSig.Get().UnsupportedPlatform
+	})
+	ctrlPhaseMemo := ui.NewMemo(func() string {
+		return mygoui.SingleLineText(controlPhaseLabel(c.statusSig.Get()))
+	})
+	ctrlDetailMemo := ui.NewMemo(func() string {
+		return mygoui.SingleLineText(controlDetailText(c.statusSig.Get().Control))
+	})
+	ctrlShortMemo := ui.NewMemo(func() string {
+		return controlShortBadge(c.statusSig.Get().Control)
+	})
+	ctrlToneMemo := ui.NewMemo(func() mygoui.TagColor {
+		return controlTagColor(c.statusSig.Get().Control)
+	})
+	btStateMemo := ui.NewMemo(func() string {
+		ctrl := c.statusSig.Get().Control
+		if !ctrl.Running {
+			return "未运行"
+		}
+		if ctrl.Advertising {
+			return "广播中"
+		}
+		return "已启动（未广播）"
+	})
+	connectedMemo := ui.NewMemo(func() string {
+		ctrl := c.statusSig.Get().Control
+		text := fmt.Sprintf("%d 台", ctrl.ConnectedDevices)
+		if ctrl.TargetName != "" {
+			text += " · " + ctrl.TargetName
+		}
+		return text
+	})
+	ctrlHasErrorMemo := ui.NewMemo(func() bool {
+		return c.statusSig.Get().Control.LastError != ""
+	})
+	ctrlErrorMemo := ui.NewMemo(func() string {
+		return c.statusSig.Get().Control.LastError
+	})
+	ctrlBtnLabelMemo := ui.NewMemo(func() string {
+		if c.statusSig.Get().Control.Running {
+			return "打开手机控制设置"
+		}
+		return "启动蓝牙控制"
+	})
+	ctrlBtnDisabledMemo := ui.NewMemo(func() bool {
+		st := c.statusSig.Get()
+		return c.busySig.Get() || !st.ControlReady || st.Control.Phase == "closing"
+	})
+
+	ui.Column().Style(s.Gap(12), s.Width(316), s.NoShrink(true)).Children(func() {
+		// Custom Receiver Name Card
+		mygoui.SectionCard("接收器名称", "自定义 iPhone 屏幕镜像列表中显示的名称", func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+				ui.TextInput(c.receiverNameSig).
+					Placeholder("例如：Fancun · 书房电脑").
+					ReadOnly(nameDisabledMemo).
+					OnChange(func() {
+						c.mu.Lock()
+						c.nameDirty = true
+						c.mu.Unlock()
+					}).
+					OnSubmit(c.saveReceiverName).
+					Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.FontSize(12.5))
+
+				airplayButton(ui.NewMemo(func() string { return "保存名称" }), apBtnDefault, nameDisabledMemo.Get, c.saveReceiverName)
+			})
+		})
+
+		// Frame Rate Selector Card
+		mygoui.SectionCard("帧率上限", "运行中切换帧率将自动重启接收并刷新配对码", func() {
+			ui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+				airplayToggleButton("30 fps · 省带宽", isFPS30Memo.Get, c.busySig.Get, func() {
+					c.runAction("正在切换至 30 fps", func(svc *airplaysvc.Service) contracts.ActionResult {
+						return svc.SetFrameRate(30)
 					})
-				}
-				if action.Button(ctx, "60 fps · 更流畅", action.ButtonProps{Variant: fps60Var, Size: theme.Small}).
-					Grow(1).Basis(0).
-					Disabled(busy).
-					Clicked() {
-					c.runAction("正在切换至 60 fps", func(s *airplaysvc.Service) contracts.ActionResult {
-						return s.SetFrameRate(60)
+				})
+				airplayToggleButton("60 fps · 更流畅", isFPS60Memo.Get, c.busySig.Get, func() {
+					c.runAction("正在切换至 60 fps", func(svc *airplaysvc.Service) contracts.ActionResult {
+						return svc.SetFrameRate(60)
 					})
-				}
+				})
 			})
 		})
 
 		// iPhone BLE HID Remote Control Card
-		ctrl := status.Control
-		ctrlLabel := controlPhaseLabel(status)
-		ctrlTone := controlTagColor(ctrl)
-		btState := "未运行"
-		if ctrl.Running {
-			if ctrl.Advertising {
-				btState = "广播中"
-			} else {
-				btState = "已启动（未广播）"
-			}
-		}
-		connectedText := fmt.Sprintf("%d 台", ctrl.ConnectedDevices)
-		if ctrl.TargetName != "" {
-			connectedText += " · " + ctrl.TargetName
-		}
-
-		mygoui.SectionCard(ctx, "", "", func() {
-			ui.Row(ctx).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
-				ui.Icon(ctx, lucide.Bluetooth()).FontSize(16).TextColor(tk.Primary).Shrink(0)
-				ui.Text(ctx, "iPhone 蓝牙反控 (BLE HID)").FontSize(13.5).FontWeight(600).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
-				display.Tag(ctx, controlShortBadge(ctrl), display.TagProps{
-					Color: ctrlTone,
-					Size:  theme.Small,
+		mygoui.SectionCard("", "", func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+				ui.Icon(lucide.Bluetooth()).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+				ui.Text("iPhone 蓝牙反控 (BLE HID)").Style(
+					s.FontSize(13.5),
+					s.FontWeight(s.Semibold),
+					s.TextColor(s.Palette.Text),
+					s.Grow(1),
+					s.MinWidth(0),
+					s.NoWrap(true),
+				)
+				ui.DynamicOn(ctrlToneMemo.Get, func(tone mygoui.TagColor) {
+					reactiveTag(ctrlShortMemo, tone)
 				})
 			})
 
-			ui.Text(ctx, mygoui.SingleLineText(ctrlLabel)).FontSize(12.5).FontWeight(600).TextColor(tk.Text).SingleLine().Ellipsis("…")
-			ui.Text(ctx, mygoui.SingleLineText(controlDetailText(ctrl))).FontSize(11.5).TextColor(tk.TextSecondary)
+			ui.Text(ctrlPhaseMemo).Style(
+				s.FontSize(12.5),
+				s.FontWeight(s.Semibold),
+				s.TextColor(s.Palette.Text),
+				s.NoWrap(true),
+				s.Ellipsis("…"),
+			)
+			ui.Text(ctrlDetailMemo).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 
-			ui.Column(ctx).Gap(6).AlignSelf(ui.Stretch).Children(func() {
-				mygoui.MetaRow(ctx, "蓝牙状态", btState)
-				mygoui.MetaRow(ctx, "已配对连接", connectedText)
+			ui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
+				mygoui.MetaRow("蓝牙状态", btStateMemo)
+				mygoui.MetaRow("已配对连接", connectedMemo)
 			})
 
-			if ctrl.LastError != "" {
-				feedback.Alert(ctx, "蓝牙控制异常", feedback.AlertProps{
-					Type:        feedback.Error,
-					Variant:     feedback.Soft,
-					Description: ctrl.LastError,
+			ui.Show(ctrlHasErrorMemo, func() {
+				ui.Column().Style(
+					s.Padding(9, 11),
+					s.Gap(3),
+					s.Radius(8),
+					s.Background(s.LightDark(s.RGB(0xFE, 0xF2, 0xF2), s.RGB(0x2E, 0x16, 0x16))),
+					s.BorderWidth(1),
+					s.BorderColor(s.LightDark(s.RGB(0xFE, 0xCA, 0xCA), s.RGB(0x99, 0x1B, 0x1B))),
+					s.Width(s.Fill),
+				).Children(func() {
+					ui.Text("蓝牙控制异常").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Danger))
+					ui.Text(ctrlErrorMemo).Style(s.FontSize(11.5), s.TextColor(s.Palette.Text))
 				})
-			}
+			})
 
-			ctrlBtnLabel := "启动蓝牙控制"
-			if ctrl.Running {
-				ctrlBtnLabel = "打开手机控制设置"
-			}
-			ctrlEnabled := !busy && status.ControlReady && ctrl.Phase != "closing"
-
-			ui.Column(ctx).Gap(8).AlignSelf(ui.Stretch).Children(func() {
-				if action.Button(ctx, ctrlBtnLabel, action.ButtonProps{Variant: action.Primary, Size: theme.Small}).
-					AlignSelf(ui.Stretch).
-					Disabled(!ctrlEnabled).
-					Clicked() {
-					c.runAction("正在打开手机控制", func(s *airplaysvc.Service) contracts.ActionResult {
-						return s.OpenControl()
+			ui.Column().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+				airplayButton(ctrlBtnLabelMemo, s.Of(apBtnPrimary, s.Width(s.Fill)), ctrlBtnDisabledMemo.Get, func() {
+					c.runAction("正在打开手机控制", func(svc *airplaysvc.Service) contracts.ActionResult {
+						return svc.OpenControl()
 					})
-				}
-				ui.Row(ctx).Gap(8).AlignSelf(ui.Stretch).Children(func() {
-					if action.Button(ctx, "刷新蓝牙状态", action.ButtonProps{Variant: action.Default, Size: theme.Small}).
-						Grow(1).Basis(0).
-						Disabled(busy).
-						Clicked() {
+				})
+
+				ui.Row().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+					airplayButton(ui.NewMemo(func() string { return "刷新蓝牙状态" }), s.Of(apBtnDefault, s.Grow(1), s.Basis(0)), c.busySig.Get, func() {
 						c.refresh()
-					}
-					if action.Button(ctx, "复制控制诊断", action.ButtonProps{Variant: action.Default, Size: theme.Small}).
-						Grow(1).Basis(0).
-						Disabled(busy).
-						Clicked() {
-						if strings.TrimSpace(ctrl.Diagnostics) != "" {
-							c.copyText(ctrl.Diagnostics, "蓝牙控制诊断")
+					})
+					airplayButton(ui.NewMemo(func() string { return "复制控制诊断" }), s.Of(apBtnDefault, s.Grow(1), s.Basis(0)), c.busySig.Get, func() {
+						ctrlDiag := c.statusSig.Peek().Control.Diagnostics
+						if strings.TrimSpace(ctrlDiag) != "" {
+							c.copyText(ctrlDiag, "蓝牙控制诊断")
 						} else {
 							c.copyDiagnostics()
 						}
-					}
+					})
 				})
 			})
 
-			ui.Text(ctx, "配对提示：在 iPhone「设置 → 辅助功能 → 触控 → 辅助触控 → 设备 → 蓝牙设备」中配对本机。").
-				FontSize(11).
-				TextColor(tk.TextTertiary)
+			ui.Text("配对提示：在 iPhone「设置 → 辅助功能 → 触控 → 辅助触控 → 设备 → 蓝牙设备」中配对本机。").Style(
+				s.FontSize(11),
+				s.TextColor(s.Palette.TextMuted),
+				s.Opacity(0.85),
+			)
 		})
 	})
 }
 
-func statusTagColor(status airplaysvc.Status) display.TagColor {
+var (
+	apBtnDefault = s.Of(
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.TextColor(s.Palette.Text),
+		s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)),
+		s.Pressed(s.Background(s.Palette.SurfacePressed)),
+	)
+	apBtnPrimary = s.Of(
+		s.Background(s.Palette.Accent),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Accent),
+		s.TextColor(s.Palette.AccentText),
+		s.Hover(s.Background(s.Palette.AccentHover)),
+		s.Pressed(s.Background(s.Palette.AccentPressed)),
+	)
+	apBtnText = s.Of(
+		s.Background(s.Transparent),
+		s.BorderWidth(1),
+		s.BorderColor(s.Transparent),
+		s.TextColor(s.Palette.TextMuted),
+		s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+		s.Pressed(s.Background(s.Palette.SurfacePressed)),
+	)
+	apBtnDangerText = s.Of(
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.LightDark(s.RGB(0xFE, 0xCA, 0xCA), s.RGB(0x99, 0x1B, 0x1B))),
+		s.TextColor(s.Palette.Danger),
+		s.Hover(s.Background(s.LightDark(s.RGB(0xFE, 0xF2, 0xF2), s.RGB(0x2E, 0x16, 0x16)))),
+	)
+)
+
+func airplayButton[V ui.StringValue](label V, variant s.Attr, disabled func() bool, onClick func()) ui.Element {
+	btn := ui.ButtonBase()
+	if disabled != nil {
+		btn.Disabled(disabled)
+	}
+	if onClick != nil {
+		btn.OnClick(onClick)
+	}
+	btn.Style(
+		s.Padding(4, 10),
+		s.Gap(5),
+		s.Radius(6),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.FontSize(12),
+		s.FontWeight(s.Medium),
+		s.NoShrink(true),
+		s.Cursor(s.CursorPointer),
+		variant,
+	).Children(func() {
+		ui.Text(label).Style(s.NoWrap(true))
+	})
+	return btn
+}
+
+func airplayToggleButton(label string, active func() bool, disabled func() bool, onClick func()) ui.Element {
+	btn := ui.ButtonBase()
+	if disabled != nil {
+		btn.Disabled(disabled)
+	}
+	if onClick != nil {
+		btn.OnClick(onClick)
+	}
+	btn.Style(
+		s.Padding(5, 10),
+		s.Radius(6),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.FontSize(12),
+		s.FontWeight(s.Medium),
+		s.Grow(1),
+		s.Basis(0),
+		s.Cursor(s.CursorPointer),
+		apBtnDefault,
+		s.When(active, apBtnPrimary),
+	).Children(func() {
+		ui.Text(label).Style(s.NoWrap(true))
+	})
+	return btn
+}
+
+func reactiveTag[V ui.StringValue](label V, color mygoui.TagColor) ui.Element {
+	var bg, bdr, fg s.Color
+	switch color {
+	case mygoui.TagPrimary, mygoui.TagInfo:
+		bg = s.Palette.Accent.Alpha(0.12)
+		bdr = s.Palette.Accent.Alpha(0.32)
+		fg = s.Palette.Accent
+	case mygoui.TagSuccess:
+		bg = s.LightDark(s.RGB(0xEC, 0xFD, 0xF5), s.RGB(0x0F, 0x29, 0x20))
+		bdr = s.LightDark(s.RGB(0xA7, 0xF3, 0xD0), s.RGB(0x16, 0x65, 0x34))
+		fg = s.Palette.Success
+	case mygoui.TagWarning:
+		bg = s.LightDark(s.RGB(0xFF, 0xFB, 0xEB), s.RGB(0x2D, 0x23, 0x0E))
+		bdr = s.LightDark(s.RGB(0xFD, 0xE6, 0x8A), s.RGB(0x85, 0x4D, 0x0E))
+		fg = s.Palette.Warning
+	case mygoui.TagError:
+		bg = s.LightDark(s.RGB(0xFE, 0xF2, 0xF2), s.RGB(0x2E, 0x16, 0x16))
+		bdr = s.LightDark(s.RGB(0xFE, 0xCA, 0xCA), s.RGB(0x99, 0x1B, 0x1B))
+		fg = s.Palette.Danger
+	default:
+		bg = s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.07))
+		bdr = s.Palette.Border
+		fg = s.Palette.TextMuted
+	}
+	return ui.Row().Style(
+		s.Padding(2, 7),
+		s.Gap(4),
+		s.Radius(5),
+		s.Background(bg),
+		s.BorderWidth(1),
+		s.BorderColor(bdr),
+		s.Align(s.Center),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Text(label).Style(
+			s.FontSize(11),
+			s.FontWeight(s.Medium),
+			s.TextColor(fg),
+			s.NoWrap(true),
+		)
+	})
+}
+
+func statusTagColor(status airplaysvc.Status) mygoui.TagColor {
 	if !status.Ready {
-		return display.TagError
+		if status.UnsupportedPlatform {
+			return mygoui.TagWarning
+		}
+		return mygoui.TagError
 	}
 	if !status.Running {
-		return ""
+		return mygoui.TagDefault
 	}
 	switch status.Phase {
 	case "mirroring":
-		return display.TagSuccess
+		return mygoui.TagSuccess
 	case "disconnected":
-		return display.TagWarning
+		return mygoui.TagWarning
 	default:
-		return display.TagProcessing
+		return mygoui.TagPrimary
 	}
 }
 
-func controlTagColor(ctrl airplaysvc.ControlStatus) display.TagColor {
+func controlTagColor(ctrl airplaysvc.ControlStatus) mygoui.TagColor {
 	switch ctrl.Phase {
 	case "direct", "touchpad":
-		return display.TagSuccess
+		return mygoui.TagSuccess
 	case "waiting", "starting", "select-device":
-		return display.TagProcessing
+		return mygoui.TagPrimary
 	case "error", "exited", "not-installed", "unavailable":
-		return display.TagError
+		return mygoui.TagError
 	default:
-		return ""
+		return mygoui.TagDefault
 	}
 }
 
@@ -745,6 +1216,9 @@ func controlShortBadge(ctrl airplaysvc.ControlStatus) string {
 
 func describeStatus(status airplaysvc.Status) (string, string) {
 	if !status.Ready {
+		if status.UnsupportedPlatform {
+			return "当前仅支持 Windows 端 AirPlay 接收", "请在 Windows 端 Fancun 中使用 iPhone 投屏与蓝牙反控功能。"
+		}
 		desc := status.LastError
 		if desc == "" {
 			desc = "投屏组件缺失，请重新安装 Fancun。"

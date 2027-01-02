@@ -19,6 +19,4 @@ func isOrdinaryWindowAlive(window *mygo.Window) bool { return window != nil && !
 
 func releaseOrdinaryWindowIcons() {}
 
-func enableOrdinaryWindowTaskbarToggle(window *mygo.Window) {}
-
 func setOrdinaryWindowIcon(window *mygo.Window, icon []byte) {}

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -112,6 +113,46 @@ type ScreenshotHotkeyDecision struct {
 	Freeze  bool
 }
 
+const modMaskAll = modAlt | modControl | modShift | modWin
+
+func screenshotModifiersMatch(spec HotkeySpec, pressed uint32) bool {
+	return (spec.Modifiers & modMaskAll) == (pressed & modMaskAll)
+}
+
+func evaluateScreenshotKeyEvent(spec HotkeySpec, downState *atomic.Bool, vkCode uint32, keyDown, keyUp bool, pressedMods uint32) ScreenshotHotkeyDecision {
+	if vkCode != spec.KeyCode {
+		return ScreenshotHotkeyDecision{}
+	}
+	if keyUp {
+		wasDown := false
+		if downState != nil {
+			wasDown = downState.Swap(false)
+		}
+		if wasDown || screenshotModifiersMatch(spec, pressedMods) {
+			return HandleScreenshotHotkey(ScreenshotHotkeyEvent{
+				KeyDown: false,
+				Matches: true,
+			}, nil)
+		}
+		return ScreenshotHotkeyDecision{}
+	}
+	if !keyDown {
+		return ScreenshotHotkeyDecision{}
+	}
+	if !screenshotModifiersMatch(spec, pressedMods) {
+		return ScreenshotHotkeyDecision{}
+	}
+	repeat := false
+	if downState != nil {
+		repeat = downState.Swap(true)
+	}
+	return HandleScreenshotHotkey(ScreenshotHotkeyEvent{
+		KeyDown: true,
+		Repeat:  repeat,
+		Matches: true,
+	}, nil)
+}
+
 func HandleScreenshotHotkey(event ScreenshotHotkeyEvent, freeze func()) ScreenshotHotkeyDecision {
 	if !event.Matches {
 		return ScreenshotHotkeyDecision{}
@@ -150,7 +191,7 @@ func ParseHotkey(value string) (HotkeySpec, error) {
 			modifiers |= modControl
 		case "shift":
 			modifiers |= modShift
-		case "win", "windows", "meta", "cmd", "command":
+		case "win", "windows", "meta", "cmd", "command", "super":
 			modifiers |= modWin
 		default:
 			if keyCode != 0 {

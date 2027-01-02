@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"fancun/internal/contracts"
+	"fancun/internal/mygoui"
 )
 
 func TestResultIconVisualMatchesExtensionsAndCommonApps(t *testing.T) {
@@ -50,5 +51,13 @@ func TestResultIconVisualMatchesExtensionsAndCommonApps(t *testing.T) {
 	chromeVis := resultIconVisual(contracts.SearchResult{Type: contracts.ResultApp, Title: "Google Chrome"}, nil)
 	if wechatVis.glyph == nil || chromeVis.glyph == nil || wechatVis.color == chromeVis.color {
 		t.Fatalf("common apps should resolve to distinct built-in brand icons/colors")
+	}
+
+	// Verify dark theme tokens yield a distinct legible tint for fallback items.
+	lightTok := mygoui.PresetTokens(mygoui.PresetDefault, false)
+	darkTok := mygoui.PresetTokens(mygoui.PresetDefault, true)
+	cmd := contracts.SearchResult{Type: contracts.ResultCommand, Title: "命令"}
+	if resultIconVisual(cmd, lightTok).color == resultIconVisual(cmd, darkTok).color {
+		t.Fatalf("expected dark and light ThemeTokens to produce distinct icon colors")
 	}
 }

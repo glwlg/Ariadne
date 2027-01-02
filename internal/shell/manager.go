@@ -5,8 +5,6 @@ import (
 	"strings"
 	"sync"
 
-	"fancun/internal/launcherwindow"
-
 	"github.com/egoist/mygo"
 )
 
@@ -40,14 +38,14 @@ type mygoShortcutRegistry struct {
 }
 
 func (r mygoShortcutRegistry) Register(accelerator string, callback func()) error {
-	if r.mod == nil {
+	if r.mod == nil || !mygo.App.IsReady() {
 		return fmt.Errorf("global shortcut manager is unavailable")
 	}
 	return r.mod.Register(accelerator, callback)
 }
 
 func (r mygoShortcutRegistry) Unregister(accelerator string) error {
-	if r.mod == nil {
+	if r.mod == nil || !mygo.App.IsReady() {
 		return nil
 	}
 	r.mod.Unregister(accelerator)
@@ -55,7 +53,7 @@ func (r mygoShortcutRegistry) Unregister(accelerator string) error {
 }
 
 func (r mygoShortcutRegistry) IsRegistered(accelerator string) bool {
-	if r.mod == nil {
+	if r.mod == nil || !mygo.App.IsReady() {
 		return false
 	}
 	return r.mod.IsRegistered(accelerator)
@@ -69,6 +67,7 @@ type Manager struct {
 	toggleHotkey                 *ManagedHotkeyRegistration
 	screenshotHotkey             *ManagedHotkeyRegistration
 	screenshotHotkeyHook         screenshotHotkeyHook
+	screenshotHookStarter        func(HotkeySpec, func()) (screenshotHotkeyHook, error)
 	pinClipboardHotkey           *ManagedHotkeyRegistration
 	toggleHotkeyText             string
 	screenshotHotkeyText         string
@@ -109,6 +108,15 @@ func (m *Manager) ConfigureSingleInstance() bool {
 	}
 	mygo.App.OnSecondInstance(m.handleSecondInstance)
 	return true
+}
+
+// AttachSingleInstance binds second-instance routing after the caller has already
+// acquired mygo.App.RequestSingleInstanceLock() early during startup.
+func (m *Manager) AttachSingleInstance() {
+	m.mu.Lock()
+	m.singleInstanceConfigured = true
+	m.mu.Unlock()
+	mygo.App.OnSecondInstance(m.handleSecondInstance)
 }
 
 func (m *Manager) SetSecondInstanceHandler(fn func(args []string, cwd string)) {
@@ -413,7 +421,13 @@ func (m *Manager) registerScreenshotHotkey() {
 		m.setError(err.Error())
 		return
 	}
-	hook, err := startScreenshotHotkeyHook(spec, func() {
+	m.mu.RLock()
+	starter := m.screenshotHookStarter
+	m.mu.RUnlock()
+	if starter == nil {
+		starter = startScreenshotHotkeyHook
+	}
+	hook, err := starter(spec, func() {
 		m.openScreenshot()
 	})
 	if err != nil {
@@ -525,19 +539,4 @@ func normalizeHotkeyText(value string, fallback string) string {
 		return fallback
 	}
 	return value
-}
-
-func viewSize(view string) (int, int) {
-	switch view {
-	case "launcher":
-		return launcherwindow.Width, launcherwindow.CollapsedHeight
-	case "json-compare":
-		return 1180, 760
-	case "network-monitor":
-		return 980, 640
-	case "network-mini":
-		return 318, 168
-	default:
-		return 1120, 720
-	}
 }

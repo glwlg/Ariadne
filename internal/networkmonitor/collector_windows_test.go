@@ -81,3 +81,33 @@ func collectorTotals(snapshot privilegedTrafficSnapshot, pid uint32) (uint64, ui
 	}
 	return 0, 0
 }
+
+func TestKernelCollectorThrottlesFlush(t *testing.T) {
+	flushes := 0
+	c := &kernelNetworkCollector{
+		flushInterval: 500 * time.Millisecond,
+		flushFn: func() error {
+			flushes++
+			return nil
+		},
+	}
+	t0 := time.Unix(1000, 0)
+	if err := c.maybeFlush(t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.maybeFlush(t0.Add(200 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.maybeFlush(t0.Add(499 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if flushes != 1 {
+		t.Fatalf("expected throttled flush count=1 within 500ms, got %d", flushes)
+	}
+	if err := c.maybeFlush(t0.Add(500 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if flushes != 2 {
+		t.Fatalf("expected flush count=2 after 500ms, got %d", flushes)
+	}
+}

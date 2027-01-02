@@ -17,6 +17,7 @@ import (
 	"unsafe"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -123,6 +124,7 @@ var (
 	procIsWindowVisible         = dllUser32.NewProc("IsWindowVisible")
 	procIsIconic                = dllUser32.NewProc("IsIconic")
 	procGetMessageW             = dllUser32.NewProc("GetMessageW")
+	procPeekMessageW            = dllUser32.NewProc("PeekMessageW")
 	procTranslateMessage        = dllUser32.NewProc("TranslateMessage")
 	procDispatchMessageW        = dllUser32.NewProc("DispatchMessageW")
 	procPostThreadMessageW      = dllUser32.NewProc("PostThreadMessageW")
@@ -162,6 +164,7 @@ func regReadDefaultString(root uintptr, subKey string) (string, bool) {
 	}
 	var hKey uintptr
 	r, _, _ := procRegOpenKeyExW.Call(root, uintptr(unsafe.Pointer(subPtr)), 0, keyRead, uintptr(unsafe.Pointer(&hKey)))
+	runtime.KeepAlive(subPtr)
 	if r != 0 {
 		return "", false
 	}
@@ -233,20 +236,21 @@ func hasOfficePreviewHandler(filePath string) (string, bool) {
 	return info.name, info.found
 }
 
-func stageTempCopyIfNeeded(winPath string, data []byte) string {
+func stageTempCopyIfNeeded(winPath string, data []byte) (path string, cleanupDir string) {
 	if !strings.HasPrefix(winPath, `\\`) || len(data) == 0 {
-		return winPath
+		return winPath, ""
 	}
 	sum := sha256.Sum256([]byte(winPath))
 	dir := filepath.Join(os.TempDir(), "fancun-office-preview", hex.EncodeToString(sum[:8]))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return winPath
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return winPath, ""
 	}
 	outPath := filepath.Join(dir, filepath.Base(winPath))
 	if err := os.WriteFile(outPath, data, 0o600); err != nil {
-		return winPath
+		_ = os.RemoveAll(dir)
+		return winPath, ""
 	}
-	return outPath
+	return outPath, dir
 }
 
 func (h *officePreviewHost) Supported() bool {
@@ -390,31 +394,57 @@ func (h *officePreviewHost) State() officePreviewState {
 	}
 }
 
-func (h *officePreviewHost) Render(c *ui.Context, req officePreviewRequest) officePreviewState {
-	if c == nil {
-		return h.State()
+func (h *officePreviewHost) updateStageBounds(b ui.Rect) {
+	if h == nil || b.W <= 2 || b.H <= 2 {
+		return
 	}
-	box := ui.Box(c).
-		Key("workdocs-office-native-stage").
-		Bind(&h.stageHandle).
-		Fill()
+	h.mu.Lock()
+	prev := h.lastBounds
+	hasPrev := h.hasBounds
+	h.lastBounds = b
+	h.hasBounds = true
+	win := h.win
+	p := h.platformImpl
+	ready := h.ready
+	occluded := h.occluded
+	h.mu.Unlock()
 
+	if !ready || win == nil || win.IsDestroyed() || p == nil || (hasPrev && !rectChanged(prev, b)) {
+		return
+	}
+	parentHWND := win.NativeHandle()
+	if parentHWND == 0 {
+		return
+	}
+	if scrX, scrY, pxW, pxH, ok := computeScreenRect(parentHWND, b); ok {
+		p.post(func() {
+			p.repositionLocked(parentHWND, scrX, scrY, pxW, pxH, !occluded && !p.winHidden)
+		})
+	}
+}
+
+func (h *officePreviewHost) MountStage() {
+	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0)).Draw(func(_ *ui.Painter, r ui.Rect) {
+		h.updateStageBounds(r)
+	})
+}
+
+func (h *officePreviewHost) EnsureTarget(req officePreviewRequest) {
 	if h == nil || !h.Supported() {
-		return officePreviewState{Supported: false}
+		return
 	}
-
-	b := h.stageHandle.Bounds(c)
-	if b.W <= 0 || b.H <= 0 {
-		b = box.Bounds()
-	}
-
 	info := lookupPreviewHandlerInfo(req.FilePath)
 	if !info.found {
 		h.Release()
-		return officePreviewState{
-			Supported: true,
-			Error:     "本机未注册该文件类型的 Office 预览程序",
-		}
+		h.mu.Lock()
+		h.lastErr = "本机未注册该文件类型的 Office 预览程序"
+		h.mu.Unlock()
+		h.dispatch(func() {
+			h.loadingSig.Set(false)
+			h.readySig.Set(false)
+			h.errSig.Set("本机未注册该文件类型的 Office 预览程序")
+		})
+		return
 	}
 
 	reqKey := strings.TrimSpace(req.CacheKey)
@@ -424,65 +454,38 @@ func (h *officePreviewHost) Render(c *ui.Context, req officePreviewRequest) offi
 
 	h.mu.Lock()
 	win := h.win
-	needLoad := h.activeKey != reqKey && reqKey != ""
-	occluded := h.occluded
-	ready := h.ready
-	loading := h.loading
-	lastErr := h.lastErr
-	prevBounds := h.lastBounds
-	hasPrev := h.hasBounds
-	if b.W > 2 && b.H > 2 {
-		h.lastBounds = b
-		h.hasBounds = true
+	if h.activeKey == reqKey || reqKey == "" {
+		h.mu.Unlock()
+		return
 	}
-	var gen uint64
-	if needLoad {
-		h.gen++
-		gen = h.gen
-		h.activeKey = reqKey
-		h.activePath = req.FilePath
-		h.handlerName = info.name
-		h.loading = true
-		h.ready = false
-		h.lastErr = ""
-		loading = true
-		ready = false
-		lastErr = ""
+	h.gen++
+	gen := h.gen
+	h.activeKey = reqKey
+	h.activePath = req.FilePath
+	h.handlerName = info.name
+	h.loading = true
+	h.ready = false
+	h.lastErr = ""
+	useBounds := h.lastBounds
+	if useBounds.W <= 2 || useBounds.H <= 2 {
+		useBounds = ui.Rect{X: 620, Y: 120, W: 640, H: 600}
 	}
 	p := h.ensurePlatformLocked()
 	h.mu.Unlock()
 
 	if win == nil || win.IsDestroyed() {
-		return h.State()
+		return
 	}
 	parentHWND := win.NativeHandle()
 	if parentHWND == 0 {
-		return h.State()
+		return
 	}
-
-	if needLoad {
-		useBounds := b
-		if useBounds.W <= 2 || useBounds.H <= 2 {
-			useBounds = ui.Rect{X: 620, Y: 120, W: 640, H: 600}
-			c.Services().Invalidate()
-		}
-		go h.loadDocumentAsync(gen, parentHWND, win, p, info, req.FilePath, useBounds)
-	} else if ready && b.W > 2 && b.H > 2 && (!hasPrev || rectChanged(prevBounds, b)) {
-		if scrX, scrY, pxW, pxH, ok := computeScreenRect(parentHWND, b); ok {
-			p.post(func() {
-				p.repositionLocked(parentHWND, scrX, scrY, pxW, pxH, !occluded && !p.winHidden)
-			})
-		}
-	}
-
-	return officePreviewState{
-		Supported:   true,
-		Loading:     loading,
-		Ready:       ready,
-		HandlerName: info.name,
-		ActivePath:  req.FilePath,
-		Error:       lastErr,
-	}
+	h.dispatch(func() {
+		h.loadingSig.Set(true)
+		h.readySig.Set(false)
+		h.errSig.Set("")
+	})
+	go h.loadDocumentAsync(gen, parentHWND, win, p, info, req.FilePath, useBounds)
 }
 
 func rectChanged(a, b ui.Rect) bool {
@@ -533,14 +536,18 @@ func (h *officePreviewHost) loadDocumentAsync(
 ) {
 	winPath := filepath.Clean(filePath)
 	var fileBytes []byte
+	var stagedDir string
 	if data, err := os.ReadFile(winPath); err == nil && len(data) > 0 {
 		fileBytes = data
-		winPath = stageTempCopyIfNeeded(winPath, data)
+		winPath, stagedDir = stageTempCopyIfNeeded(winPath, data)
 	}
 
 	h.mu.Lock()
 	if h.gen != gen {
 		h.mu.Unlock()
+		if stagedDir != "" {
+			_ = os.RemoveAll(stagedDir)
+		}
 		return
 	}
 	curBounds := h.lastBounds
@@ -561,10 +568,13 @@ func (h *officePreviewHost) loadDocumentAsync(
 		stale := h.gen != gen
 		h.mu.Unlock()
 		if stale {
+			if stagedDir != "" {
+				_ = os.RemoveAll(stagedDir)
+			}
 			errCh <- nil
 			return
 		}
-		errCh <- p.mountPreviewLocked(parentHWND, info.clsid, winPath, fileBytes, scrX, scrY, pxW, pxH, officePreviewBGColor, !occluded)
+		errCh <- p.mountPreviewLocked(parentHWND, info.clsid, winPath, stagedDir, fileBytes, scrX, scrY, pxW, pxH, officePreviewBGColor, !occluded)
 	})
 	err := <-errCh
 
@@ -574,9 +584,11 @@ func (h *officePreviewHost) loadDocumentAsync(
 		return
 	}
 	h.loading = false
+	var errMsg string
 	if err != nil {
 		h.ready = false
 		h.lastErr = err.Error()
+		errMsg = err.Error()
 	} else {
 		h.ready = true
 		h.lastErr = ""
@@ -592,9 +604,11 @@ func (h *officePreviewHost) loadDocumentAsync(
 			})
 		}
 	}
-	if win != nil && !win.IsDestroyed() {
-		win.Invalidate()
-	}
+	h.dispatch(func() {
+		h.loadingSig.Set(false)
+		h.readySig.Set(err == nil)
+		h.errSig.Set(errMsg)
+	})
 }
 
 func (h *officePreviewHost) Reload() {
@@ -602,11 +616,11 @@ func (h *officePreviewHost) Reload() {
 		return
 	}
 	h.mu.Lock()
+	req := officePreviewRequest{FilePath: h.activePath}
 	h.activeKey = ""
-	win := h.win
 	h.mu.Unlock()
-	if win != nil && !win.IsDestroyed() {
-		win.Invalidate()
+	if req.FilePath != "" {
+		h.EnsureTarget(req)
 	}
 }
 
@@ -639,6 +653,11 @@ func (h *officePreviewHost) Release() {
 		case <-time.After(1500 * time.Millisecond):
 		}
 	}
+	h.dispatch(func() {
+		h.loadingSig.Set(false)
+		h.readySig.Set(false)
+		h.errSig.Set("")
+	})
 }
 
 func (h *officePreviewHost) Close() {
@@ -681,6 +700,7 @@ type officePreviewPlatform struct {
 	ownerHWND uintptr
 	ph        *comUnknown
 	stream    *comUnknown
+	stagedDir string
 	bgColor   uint32
 	winHidden bool
 }
@@ -761,6 +781,9 @@ func (p *officePreviewPlatform) staLoop() {
 	p.mu.Unlock()
 
 	var msg winMSG
+	// Force-create the Win32 thread message queue BEFORE signalling readyCh so
+	// concurrent PostThreadMessageW calls never drop messages or deadlock startup.
+	procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, 0)
 	procPostThreadMessageW.Call(tidRet, wmWakeWorker, 0, 0)
 	close(p.readyCh)
 
@@ -832,12 +855,14 @@ func (p *officePreviewPlatform) mountPreviewLocked(
 	ownerHWND uintptr,
 	clsidStr string,
 	winPath string,
+	stagedDir string,
 	fileBytes []byte,
 	scrX, scrY, pxW, pxH int32,
 	bgColor uint32,
 	visible bool,
 ) error {
 	p.unloadLocked()
+	p.stagedDir = stagedDir
 	p.bgColor = bgColor
 
 	cls := ensureOfficeHostWindowClass()
@@ -872,9 +897,11 @@ func (p *officePreviewPlatform) mountPreviewLocked(
 	}
 	var clsid winGUID
 	if hr, _, _ := procCLSIDFromString.Call(uintptr(unsafe.Pointer(clsidPtr)), uintptr(unsafe.Pointer(&clsid))); int32(hr) < 0 {
+		runtime.KeepAlive(clsidPtr)
 		p.unloadLocked()
 		return fmt.Errorf("无效的预览器 CLSID %s (0x%08x)", clsidStr, uint32(hr))
 	}
+	runtime.KeepAlive(clsidPtr)
 
 	var ph *comUnknown
 	hr, _, _ := procCoCreateInstance.Call(
@@ -921,6 +948,7 @@ func (p *officePreviewPlatform) initializeHandlerLocked(ph *comUnknown, winPath 
 	if len(fileBytes) > 0 {
 		if initStream := comQueryInterface(ph, &iidIInitializeWithStream); initStream != nil {
 			streamAddr, _, _ := procSHCreateMemStream.Call(uintptr(unsafe.Pointer(&fileBytes[0])), uintptr(len(fileBytes)))
+			runtime.KeepAlive(fileBytes)
 			if streamAddr != 0 {
 				hr := comCall2(initStream, 3, streamAddr, stgmRead)
 				comRelease(initStream)
@@ -945,6 +973,7 @@ func (p *officePreviewPlatform) initializeHandlerLocked(ph *comUnknown, winPath 
 			pathPtr, err := syscall.UTF16PtrFromString(winPath)
 			if err == nil {
 				hr := comCall2(initFile, 3, uintptr(unsafe.Pointer(pathPtr)), stgmRead)
+				runtime.KeepAlive(pathPtr)
 				comRelease(initFile)
 				if int32(hr) >= 0 {
 					return nil
@@ -967,6 +996,7 @@ func (p *officePreviewPlatform) initializeHandlerLocked(ph *comUnknown, winPath 
 					uintptr(unsafe.Pointer(&iidIShellItem)),
 					uintptr(unsafe.Pointer(&shellItem)),
 				)
+				runtime.KeepAlive(pathPtr)
 				if int32(hrCreate) >= 0 && shellItem != nil {
 					hr := comCall2(initItem, 3, uintptr(unsafe.Pointer(shellItem)), stgmRead)
 					comRelease(shellItem)
@@ -1046,6 +1076,10 @@ func (p *officePreviewPlatform) unloadLocked() {
 		if ok, _, _ := procIsWindow.Call(hwnd); ok != 0 {
 			procDestroyWindow.Call(hwnd)
 		}
+	}
+	if p.stagedDir != "" {
+		_ = os.RemoveAll(p.stagedDir)
+		p.stagedDir = ""
 	}
 }
 

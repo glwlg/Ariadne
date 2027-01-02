@@ -99,7 +99,7 @@ echo "Building Windows x64 standalone binary (${CLEAN_VERSION})..."
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build \
   -tags mygo_noinspector \
   -trimpath \
-  -ldflags="-H windowsgui -s -w -X main.appVersion=${CLEAN_VERSION}" \
+  -ldflags="-H windowsgui -s -w -X main.appVersion=${CLEAN_VERSION} -X github.com/egoist/mygo.production=1" \
   -o "${NATIVE_EXE_OUT}" \
   ./cmd/fancun-workdocs
 
@@ -112,6 +112,33 @@ if [[ -f "${CAPTURE_PROJ}" ]] && command -v dotnet >/dev/null 2>&1; then
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
     -p:PublishReadyToRun=false -p:DebugType=None -p:DebugSymbols=false \
     -o "${NATIVE_CAP_OUT}"
+fi
+
+# Build & bundle native Rust anydoc + PDFium document parsing engine (doc-parse/)
+DOCPARSE_DIR="${STAGE_DIR}/doc-parse"
+mkdir -p "${DOCPARSE_DIR}"
+if [[ -f "${REPO_ROOT}/bin/doc-parse/fancun_docparse.dll" ]]; then
+  cp "${REPO_ROOT}/bin/doc-parse/fancun_docparse.dll" "${DOCPARSE_DIR}/fancun_docparse.dll"
+elif [[ -f "${REPO_ROOT}/native/fancun-docparse/Cargo.toml" ]] && command -v cargo >/dev/null 2>&1; then
+  echo "Building native Rust anydoc parser (fancun_docparse.dll)..."
+  (
+    cd "${REPO_ROOT}/native/fancun-docparse"
+    cargo build --release
+  )
+  if [[ -f "${REPO_ROOT}/native/fancun-docparse/target/release/fancun_docparse.dll" ]]; then
+    cp "${REPO_ROOT}/native/fancun-docparse/target/release/fancun_docparse.dll" "${DOCPARSE_DIR}/fancun_docparse.dll"
+  fi
+fi
+if [[ -f "${REPO_ROOT}/bin/doc-parse/pdfium.dll" ]]; then
+  cp "${REPO_ROOT}/bin/doc-parse/pdfium.dll" "${DOCPARSE_DIR}/pdfium.dll"
+elif command -v curl >/dev/null 2>&1; then
+  echo "Downloading pinned PDFium Windows x64 DLL (chromium/7713)..."
+  PDFIUM_TMP="${STAGE_DIR}/pdfium-tmp"
+  mkdir -p "${PDFIUM_TMP}"
+  if curl -fsSL "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F7713/pdfium-win-x64.tgz" -o "${PDFIUM_TMP}/pdfium.tgz"; then
+    tar -xzf "${PDFIUM_TMP}/pdfium.tgz" -C "${PDFIUM_TMP}" bin/pdfium.dll && cp "${PDFIUM_TMP}/bin/pdfium.dll" "${DOCPARSE_DIR}/pdfium.dll" || true
+  fi
+  rm -rf "${PDFIUM_TMP}"
 fi
 
 PACK_DIR="${STAGE_DIR}/pack"

@@ -6,19 +6,14 @@ import (
 	"time"
 
 	"fancun/internal/mygoui"
+	"fancun/internal/mygoui/lucide"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
+	"github.com/egoist/mygo/ui/editor"
 )
 
-const (
-	ssePreviewRuneLimit = 480
-	sseMaxRenderedCards = 100
-)
+const ssePreviewRuneLimit = 480
 
 type sseEventItem struct {
 	Seq        int
@@ -74,7 +69,6 @@ func ParseSSEEvents(raw string) []sseEventItem {
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
-			// SSE comment / keepalive line
 			continue
 		}
 		fieldName := line
@@ -104,32 +98,18 @@ func ParseSSEEvents(raw string) []sseEventItem {
 	return events
 }
 
-func (w *workbench) syncSSEEventsFromBody(body string) {
-	parsed := ParseSSEEvents(body)
-	now := time.Now()
-	prev := w.uiSSEEvents
-	for i := range parsed {
-		if i < len(prev) && !prev[i].ReceivedAt.IsZero() && prev[i].Event == parsed[i].Event {
-			parsed[i].ReceivedAt = prev[i].ReceivedAt
-		} else {
-			parsed[i].ReceivedAt = now
-		}
-	}
-	w.uiSSEEvents = parsed
-}
-
-func sseEventTagColor(eventName string) display.TagColor {
+func sseEventTagColor(eventName string) mygoui.TagColor {
 	switch strings.ToLower(strings.TrimSpace(eventName)) {
 	case "ping", "heartbeat", "keepalive":
-		return display.TagGray
+		return mygoui.TagDefault
 	case "error", "fail", "failed":
-		return display.TagError
+		return mygoui.TagError
 	case "done", "complete", "completed", "end":
-		return display.TagSuccess
+		return mygoui.TagSuccess
 	case "message", "data":
-		return display.TagBlue
+		return mygoui.TagBlue
 	default:
-		return display.TagPurple
+		return mygoui.TagPurple
 	}
 }
 
@@ -153,247 +133,298 @@ func formatSSEEventPreview(data string, expanded bool) (string, bool, bool) {
 	return trimmed, isLarge, isJSON
 }
 
-func (w *workbench) renderSSEResponseBody(c *ui.Context, tk *theme.Tokens, snap viewSnapshot) {
-	events := w.uiSSEEvents
-	totalCount := len(events)
-	pingCount := 0
-	for _, ev := range events {
-		if strings.EqualFold(ev.Event, "ping") || strings.EqualFold(ev.Event, "heartbeat") {
-			pingCount++
+func (w *workbench) renderSSEStreamTab() {
+	liveTextMemo := ui.NewMemo(func() string {
+		events := w.sseEventsSig.Get()
+		total := len(events)
+		running := w.runningReqSig.Get()
+		var base string
+		if running {
+			base = fmt.Sprintf("SSE 实时接收中 · 已收 %d 条事件", total)
+		} else {
+			base = fmt.Sprintf("SSE 已结束 · 共 %d 条事件", total)
 		}
-	}
-
-	// Live SSE status & control strip
-	pulseAlpha := float32(1.0)
-	if snap.runningReq && (time.Now().UnixMilli()/450)%2 == 1 {
-		pulseAlpha = 0.35
-	}
-	dotColor := tk.TextTertiary
-	liveText := fmt.Sprintf("SSE 已结束 · 共 %d 条事件", totalCount)
-	if snap.runningReq {
-		dotColor = tk.Success
-		liveText = fmt.Sprintf("SSE 实时接收中 · 已收 %d 条事件", totalCount)
-		if !snap.runningStartedAt.IsZero() {
-			liveText += fmt.Sprintf(" · %.1fs", time.Since(snap.runningStartedAt).Seconds())
+		if total > 0 {
+			last := events[total-1]
+			if !last.ReceivedAt.IsZero() {
+				base += " · 最新 " + last.ReceivedAt.Format("15:04:05")
+			}
 		}
-	}
-	if totalCount > 0 {
-		last := events[totalCount-1]
-		if !last.ReceivedAt.IsZero() {
-			liveText += " · 最新 " + last.ReceivedAt.Format("15:04:05")
+		return base
+	})
+
+	pingCountMemo := ui.NewMemo(func() int {
+		n := 0
+		for _, ev := range w.sseEventsSig.Get() {
+			if strings.EqualFold(ev.Event, "ping") || strings.EqualFold(ev.Event, "heartbeat") {
+				n++
+			}
 		}
-	}
+		return n
+	})
 
-	ui.Row(c).
-		Padding(8, 10).
-		Gap(8).
-		AlignItems(ui.Center).
-		Radius(8).
-		Background(tk.BgContainer).
-		Border(1, tk.BorderSecondary).
-		AlignSelf(ui.Stretch).
-		Shrink(0).
-		Children(func() {
-			_ = pulseAlpha
-			mygoui.PulseDot(c, "sse-live", dotColor, snap.runningReq)
-			ui.Text(c, liveText).FontSize(12).FontWeight(600).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
+	hasPingMemo := ui.NewMemo(func() bool {
+		return pingCountMemo.Get() > 0 && !w.sseRawModeSig.Get()
+	})
 
-			if pingCount > 0 && !w.uiSSERawMode {
-				pingVar := action.Text
-				pingLabel := fmt.Sprintf("隐藏 ping (%d)", pingCount)
-				if w.uiSSEHidePing {
-					pingVar = action.Filled
-					pingLabel = fmt.Sprintf("已隐藏 ping (%d)", pingCount)
-				}
-				if action.Button(c, pingLabel, action.ButtonProps{Variant: pingVar, Size: theme.Small}).Shrink(0).Clicked() {
-					w.uiSSEHidePing = !w.uiSSEHidePing
-				}
-			}
+	pingLabelMemo := ui.NewMemo(func() string {
+		cnt := pingCountMemo.Get()
+		if w.sseHidePingSig.Get() {
+			return fmt.Sprintf("已隐藏 ping (%d)", cnt)
+		}
+		return fmt.Sprintf("隐藏 ping (%d)", cnt)
+	})
 
-			if !w.uiSSERawMode {
-				orderLabel := "最新在前"
-				if w.uiSSEChronological {
-					orderLabel = "时间正序"
-				}
-				if action.Button(c, orderLabel, action.ButtonProps{Variant: action.Default, Size: theme.Small}).Shrink(0).Clicked() {
-					w.uiSSEChronological = !w.uiSSEChronological
-				}
-			}
+	orderLabelMemo := ui.NewMemo(func() string {
+		if w.sseChronologicalSig.Get() {
+			return "时间正序"
+		}
+		return "最新在前"
+	})
 
-			modeLabel := "原始流"
-			modeVar := action.Default
-			if w.uiSSERawMode {
-				modeLabel = "事件流"
-				modeVar = action.Filled
+	modeLabelMemo := ui.NewMemo(func() string {
+		if w.sseRawModeSig.Get() {
+			return "事件流"
+		}
+		return "原始流"
+	})
+
+	visibleEventsMemo := ui.NewMemoFunc(func() []sseEventItem {
+		events := w.sseEventsSig.Get()
+		hidePing := w.sseHidePingSig.Get()
+		chrono := w.sseChronologicalSig.Get()
+		visible := make([]sseEventItem, 0, len(events))
+		for _, ev := range events {
+			if hidePing && (strings.EqualFold(ev.Event, "ping") || strings.EqualFold(ev.Event, "heartbeat")) {
+				continue
 			}
-			if action.Button(c, modeLabel, action.ButtonProps{Variant: modeVar, Size: theme.Small}).Shrink(0).Clicked() {
-				w.uiSSERawMode = !w.uiSSERawMode
+			visible = append(visible, ev)
+		}
+		if !chrono && len(visible) > 1 {
+			for i, j := 0, len(visible)-1; i < j; i, j = i+1, j-1 {
+				visible[i], visible[j] = visible[j], visible[i]
 			}
+		}
+		return visible
+	}, nil)
+
+	hasVisibleMemo := ui.NewMemo(func() bool {
+		return len(visibleEventsMemo.Get()) > 0
+	})
+
+	emptyTextMemo := ui.NewMemo(func() string {
+		if w.runningReqSig.Get() {
+			return "已建立 SSE 连接，等待服务端推送事件..."
+		}
+		return "暂无可展示的 SSE 事件"
+	})
+
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(8)).Children(func() {
+		// Control Strip
+		ui.Row().Style(
+			s.Padding(8, 10),
+			s.Gap(8),
+			s.Align(s.Center),
+			s.Radius(8),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border),
+			s.AlignSelf(s.Stretch),
+			s.NoShrink(true),
+		).Children(func() {
+			mygoui.PulseDot(s.Palette.Success, w.runningReqSig)
+			ui.Text(liveTextMemo).Style(
+				s.FontSize(12),
+				s.FontWeight(s.Semibold),
+				s.TextColor(s.Palette.Text),
+				s.Grow(1),
+				s.MinWidth(0),
+				s.NoWrap(true),
+				s.Ellipsis("…"),
+			)
+
+			ui.Show(hasPingMemo, func() {
+				smallReactiveButton(pingLabelMemo, nil, func() {
+					w.sseHidePingSig.Set(!w.sseHidePingSig.Peek())
+				})
+			})
+
+			ui.Show(func() bool { return !w.sseRawModeSig.Get() }, func() {
+				smallReactiveButton(orderLabelMemo, nil, func() {
+					w.sseChronologicalSig.Set(!w.sseChronologicalSig.Peek())
+				})
+			})
+
+			smallReactiveButton(modeLabelMemo, nil, func() {
+				w.sseRawModeSig.Set(!w.sseRawModeSig.Peek())
+			})
 		})
 
-	if w.uiSSERawMode {
-		field.TextArea(c, &w.uiRespBody, field.TextAreaProps{
-			Placeholder: "等待 SSE 原始数据流...",
-			MinRows:     14,
-			MaxRows:     32,
-		}).Font(mygoui.MonoFont).FontSize(13).ReadOnly(true).Label("响应正文")
-		if snap.runningReq {
-			sentinel := ui.Box(c.Key("sse-raw-tail")).Height(1)
-			sentinel.ScrollIntoView()
-		}
-		return
-	}
-
-	// Filter events
-	visible := make([]sseEventItem, 0, totalCount)
-	for _, ev := range events {
-		if w.uiSSEHidePing && (strings.EqualFold(ev.Event, "ping") || strings.EqualFold(ev.Event, "heartbeat")) {
-			continue
-		}
-		visible = append(visible, ev)
-	}
-
-	if len(visible) == 0 {
-		msg := "已建立 SSE 连接，等待服务端推送事件..."
-		if !snap.runningReq {
-			msg = "暂无可展示的 SSE 事件"
-		}
-		ui.Row(c).
-			Padding(20, 12).
-			Justify(ui.Center).
-			AlignItems(ui.Center).
-			Radius(tk.BorderRadius).
-			Background(tk.BgContainer).
-			Border(1, tk.BorderSecondary).
-			AlignSelf(ui.Stretch).
-			Children(func() {
-				ui.Text(c, msg).FontSize(13).TextColor(tk.TextSecondary)
+		// Body: Raw editor or virtualized ui.List of SSE event cards
+		ui.Show(w.sseRawModeSig, func() {
+			ui.Box().Style(
+				s.Width(s.Fill),
+				s.Grow(1),
+				s.MinHeight(0),
+				s.Radius(8),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.Border),
+				s.Background(s.Palette.Surface),
+				s.Overflow(s.Clip),
+			).Children(func() {
+				editor.View(w.sseRawState).Style(s.Width(s.Fill), s.Height(s.Fill))
 			})
-		return
-	}
-
-	truncatedCount := 0
-	if len(visible) > sseMaxRenderedCards {
-		truncatedCount = len(visible) - sseMaxRenderedCards
-		visible = visible[truncatedCount:]
-	}
-	if truncatedCount > 0 {
-		ui.Text(c, fmt.Sprintf("仅展示最新 %d 条事件（已折叠更早的 %d 条，切换「原始流」或点击「复制」查看完整内容）", len(visible), truncatedCount)).
-			FontSize(12).TextColor(tk.TextTertiary)
-	}
-
-	if w.uiSSEExpanded == nil {
-		w.uiSSEExpanded = make(map[int]bool)
-	}
-
-	// Render newest-first by default so incoming SSE events immediately appear at the top.
-	startIdx, endIdx, step := len(visible)-1, -1, -1
-	if w.uiSSEChronological {
-		startIdx, endIdx, step = 0, len(visible), 1
-	}
-	for i := startIdx; i != endIdx; i += step {
-		ev := visible[i]
-		isNewest := ev.Seq == totalCount
-		w.renderSSEEventCard(c.Key(fmt.Sprintf("sse-ev-%d", ev.Seq)), tk, ev, isNewest && snap.runningReq)
-	}
-	if w.uiSSEChronological && snap.runningReq {
-		sentinel := ui.Box(c.Key("sse-list-tail")).Height(1)
-		sentinel.ScrollIntoView()
-	}
+		}, func() {
+			ui.Show(hasVisibleMemo, func() {
+				ui.List(visibleEventsMemo, func(ev sseEventItem) int { return ev.Seq }, func(ev sseEventItem, _ ui.ListRow) {
+					w.renderSSEEventCard(ev)
+				}).
+					EstimatedRowHeight(96).
+					Label("SSE 事件列表").
+					Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+			}, func() {
+				mygoui.EmptyState(lucide.Activity(), "SSE 事件流", "", func() {
+					ui.Text(emptyTextMemo).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				})
+			})
+		})
+	})
 }
 
-func (w *workbench) renderSSEEventCard(c *ui.Context, tk *theme.Tokens, ev sseEventItem, highlightLive bool) {
-	expanded := w.uiSSEExpanded[ev.Seq]
-	previewText, isLarge, isJSON := formatSSEEventPreview(ev.Data, expanded)
+func (w *workbench) renderSSEEventCard(ev sseEventItem) {
+	expandedMemo := ui.NewMemo(func() bool {
+		return w.sseExpandedSet.Has(ev.Seq)
+	})
+	_, isLarge, isJSON := formatSSEEventPreview(ev.Data, false)
 
-	borderColor := tk.BorderSecondary
-	if highlightLive {
-		borderColor = tk.PrimaryBorder
-	}
+	previewMemo := ui.NewMemo(func() string {
+		text, _, _ := formatSSEEventPreview(ev.Data, expandedMemo.Get())
+		return text
+	})
 
-	ui.Column(c).
-		Padding(8, 10).
-		Gap(6).
-		Radius(tk.BorderRadius).
-		Background(tk.BgContainer).
-		Border(1, borderColor).
-		AlignSelf(ui.Stretch).
-		Shrink(0).
-		Children(func() {
+	toggleLabelMemo := ui.NewMemo(func() string {
+		if expandedMemo.Get() {
+			return "收起"
+		}
+		return "展开"
+	})
+
+	ui.Box().Style(s.Padding(0, 0, 6, 0), s.AlignSelf(s.Stretch)).Children(func() {
+		ui.Column().Style(
+			s.Padding(8, 10),
+			s.Gap(6),
+			s.Radius(8),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border),
+			s.AlignSelf(s.Stretch),
+		).Children(func() {
 			// Card Header
-			ui.Row(c).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-				ui.Text(c, fmt.Sprintf("#%d", ev.Seq)).
-					Font(mygoui.MonoFont).FontSize(12).FontWeight(700).TextColor(tk.TextSecondary).Shrink(0).SingleLine()
-
-				display.Tag(c, ev.Event, display.TagProps{
-					Color: sseEventTagColor(ev.Event),
-					Size:  theme.Small,
-				}).Shrink(0)
-
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch), s.NoShrink(true)).Children(func() {
+				ui.Text(fmt.Sprintf("#%d", ev.Seq)).Style(
+					s.Font(mygoui.MonoFont),
+					s.FontSize(12),
+					s.FontWeight(s.Bold),
+					s.TextColor(s.Palette.TextMuted),
+					s.NoShrink(true),
+					s.NoWrap(true),
+				)
+				mygoui.Tag(ev.Event, sseEventTagColor(ev.Event))
 				if ev.ID != "" {
-					ui.Text(c, "id:"+ev.ID).Font(mygoui.MonoFont).FontSize(11).TextColor(tk.TextTertiary).Shrink(0).SingleLine()
+					ui.Text("id:"+ev.ID).Style(
+						s.Font(mygoui.MonoFont),
+						s.FontSize(11),
+						s.TextColor(s.Palette.TextMuted),
+						s.NoShrink(true),
+						s.NoWrap(true),
+					)
 				}
 				if ev.Partial {
-					display.Tag(c, "接收中", display.TagProps{Color: display.TagWarning, Size: theme.Small}).Shrink(0)
+					mygoui.Tag("接收中", mygoui.TagWarning)
 				}
-
-				ui.Box(c).Grow(1).MinWidth(0)
-
+				ui.Box().Style(s.Grow(1), s.MinWidth(0))
 				if !ev.ReceivedAt.IsZero() {
-					ui.Text(c, ev.ReceivedAt.Format("15:04:05")).
-						Font(mygoui.MonoFont).FontSize(11).TextColor(tk.TextTertiary).Shrink(0).SingleLine()
+					ui.Text(ev.ReceivedAt.Format("15:04:05")).Style(
+						s.Font(mygoui.MonoFont),
+						s.FontSize(11),
+						s.TextColor(s.Palette.TextMuted),
+						s.NoShrink(true),
+						s.NoWrap(true),
+					)
 				}
-				ui.Text(c, mygoui.FormatBytes(int64(ev.Bytes))).
-					Font(mygoui.MonoFont).FontSize(11).TextColor(tk.TextTertiary).Shrink(0).SingleLine()
-
+				ui.Text(mygoui.FormatBytes(int64(ev.Bytes))).Style(
+					s.Font(mygoui.MonoFont),
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+					s.NoShrink(true),
+					s.NoWrap(true),
+				)
 				if isLarge {
-					toggleText := "展开"
-					if expanded {
-						toggleText = "收起"
-					}
-					if action.Button(c, toggleText, action.ButtonProps{Variant: action.Text, Size: theme.Small}).Shrink(0).Clicked() {
-						w.uiSSEExpanded[ev.Seq] = !expanded
-					}
+					smallReactiveButton(toggleLabelMemo, nil, func() {
+						w.sseExpandedSet.Toggle(ev.Seq)
+					})
 				}
-				if action.ActionIcon(c, lucide.Copy(), action.ActionIconProps{
-					Size:  theme.Small,
+				mygoui.ActionIcon(lucide.Copy(), mygoui.ActionIconProps{
+					Size:  mygoui.SizeSmall,
 					Title: "复制事件数据",
-				}).Shrink(0).Clicked() {
-					if w.deps.CopyText != nil && w.deps.CopyText(ev.Data) {
-						w.notifySuccess(fmt.Sprintf("已复制事件 #%d", ev.Seq))
-					}
-				}
+					OnClick: func() {
+						if w.deps.CopyText != nil && w.deps.CopyText(ev.Data) {
+							w.notifySuccess(fmt.Sprintf("已复制事件 #%d", ev.Seq))
+						}
+					},
+				})
 			})
 
-			// Event Data Payload (JSON syntax-highlighted when JSON)
+			// Event Payload
 			if isJSON {
-				mygoui.JSONBlock(c.Key("json"), previewText, 12)
+				mygoui.JSONBlock(previewMemo.Get, 12)
 			} else {
-				ui.Column(c).
-					Padding(8, 10).
-					Radius(tk.BorderRadiusSM).
-					Background(tk.BgLayout).
-					Border(1, tk.BorderSecondary).
-					AlignSelf(ui.Stretch).
-					Children(func() {
-						ui.Text(c, previewText).
-							Font(mygoui.MonoFont).
-							FontSize(12).
-							TextColor(tk.Text).
-							AlignSelf(ui.Stretch)
-					})
-			}
-
-			if isLarge && !expanded {
-				ui.Row(c).Justify(ui.End).AlignSelf(ui.Stretch).Shrink(0).Children(func() {
-					label := fmt.Sprintf("展开完整内容 (%s)", mygoui.FormatBytes(int64(ev.Bytes)))
-					if isJSON {
-						label = fmt.Sprintf("展开完整 JSON (%s)", mygoui.FormatBytes(int64(ev.Bytes)))
-					}
-					if action.Button(c, label, action.ButtonProps{Variant: action.Link, Size: theme.Small}).Clicked() {
-						w.uiSSEExpanded[ev.Seq] = true
-					}
+				ui.Column().Style(
+					s.Padding(8, 10),
+					s.Radius(6),
+					s.Background(s.Palette.Background),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Border),
+					s.AlignSelf(s.Stretch),
+				).Children(func() {
+					ui.Text(previewMemo).Style(
+						s.Font(mygoui.MonoFont),
+						s.FontSize(12),
+						s.TextColor(s.Palette.Text),
+						s.AlignSelf(s.Stretch),
+					)
 				})
 			}
 		})
+	})
+}
+
+func smallReactiveButton(label ui.Reader[string], disabled ui.Reader[bool], onClick func()) ui.Element {
+	btn := ui.ButtonBase().Style(
+		s.Padding(4, 9),
+		s.Gap(5),
+		s.Radius(6),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.FontSize(12),
+		s.FontWeight(s.Medium),
+		s.NoShrink(true),
+		s.Cursor(s.CursorPointer),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.TextColor(s.Palette.Text),
+		s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)),
+		s.Pressed(s.Background(s.Palette.SurfacePressed)),
+	)
+	if disabled != nil {
+		btn.Disabled(disabled.Get)
+	}
+	if onClick != nil {
+		btn.OnClick(onClick)
+	}
+	btn.Children(func() {
+		ui.Text(label.Get).Style(s.NoWrap(true))
+	})
+	return btn
 }

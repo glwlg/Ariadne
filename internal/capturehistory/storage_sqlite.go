@@ -144,8 +144,8 @@ func upsertCaptureEntry(conn *sqlite.Conn, entry Entry) error {
 	if entry.ID == "" || entry.ImagePath == "" {
 		return nil
 	}
-	if err := sqlitex.Execute(conn, `INSERT INTO capture_entries(id, image_path, thumbnail_path, thumbnail_width, thumbnail_height, thumbnail_bytes, saved_path, created_at, source, pinned, width, height, bytes, signature)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+	if err := sqlitex.Execute(conn, `INSERT INTO capture_entries(id, image_path, thumbnail_path, thumbnail_width, thumbnail_height, thumbnail_bytes, saved_path, created_at, source, pinned, width, height, bytes, signature, media_kind, duration_ms)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
 ON CONFLICT(id) DO UPDATE SET
   image_path = excluded.image_path,
   thumbnail_path = excluded.thumbnail_path,
@@ -159,8 +159,10 @@ ON CONFLICT(id) DO UPDATE SET
   width = excluded.width,
   height = excluded.height,
   bytes = excluded.bytes,
-  signature = excluded.signature`, &sqlitex.ExecOptions{
-		Args: []any{entry.ID, entry.ImagePath, entry.ThumbnailPath, entry.ThumbnailWidth, entry.ThumbnailHeight, entry.ThumbnailBytes, entry.SavedPath, entry.CreatedAt, entry.Source, appdb.BoolInt(entry.Pinned), entry.Width, entry.Height, entry.Bytes, entry.Signature},
+  signature = excluded.signature,
+  media_kind = excluded.media_kind,
+  duration_ms = excluded.duration_ms`, &sqlitex.ExecOptions{
+		Args: []any{entry.ID, entry.ImagePath, entry.ThumbnailPath, entry.ThumbnailWidth, entry.ThumbnailHeight, entry.ThumbnailBytes, entry.SavedPath, entry.CreatedAt, entry.Source, appdb.BoolInt(entry.Pinned), entry.Width, entry.Height, entry.Bytes, entry.Signature, entry.MediaKind, entry.DurationMS},
 	}); err != nil {
 		return err
 	}
@@ -177,7 +179,7 @@ ON CONFLICT(id) DO UPDATE SET
 }
 
 func ensureCaptureSchema(conn *sqlite.Conn) error {
-	return sqlitex.ExecScript(conn, `
+	if err := sqlitex.ExecScript(conn, `
 CREATE TABLE IF NOT EXISTS capture_entries(
   id TEXT PRIMARY KEY,
   image_path TEXT NOT NULL,
@@ -192,7 +194,9 @@ CREATE TABLE IF NOT EXISTS capture_entries(
   width INTEGER NOT NULL DEFAULT 0,
   height INTEGER NOT NULL DEFAULT 0,
   bytes INTEGER NOT NULL DEFAULT 0,
-  signature TEXT NOT NULL DEFAULT ''
+  signature TEXT NOT NULL DEFAULT '',
+  media_kind TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_capture_entries_pinned_created ON capture_entries(pinned DESC, created_at DESC);
 CREATE TABLE IF NOT EXISTS capture_entry_actions(
@@ -209,7 +213,29 @@ CREATE TABLE IF NOT EXISTS capture_entry_tags(
   PRIMARY KEY(entry_id, position),
   FOREIGN KEY(entry_id) REFERENCES capture_entries(id) ON DELETE CASCADE
 );
-`)
+`); err != nil {
+		return err
+	}
+	cols := map[string]bool{}
+	if err := sqlitex.Execute(conn, `PRAGMA table_info(capture_entries)`, &sqlitex.ExecOptions{
+		ResultFunc: func(stmt *sqlite.Stmt) error {
+			cols[stmt.ColumnText(1)] = true
+			return nil
+		},
+	}); err != nil {
+		return err
+	}
+	if !cols["media_kind"] {
+		if err := sqlitex.Execute(conn, `ALTER TABLE capture_entries ADD COLUMN media_kind TEXT NOT NULL DEFAULT ''`, nil); err != nil {
+			return err
+		}
+	}
+	if !cols["duration_ms"] {
+		if err := sqlitex.Execute(conn, `ALTER TABLE capture_entries ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0`, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func readCaptureEntries(conn *sqlite.Conn) ([]Entry, bool, error) {
@@ -235,7 +261,7 @@ func readRawCaptureEntryMap(conn *sqlite.Conn) (map[string]Entry, error) {
 
 func readRawCaptureEntries(conn *sqlite.Conn, normalize bool) ([]Entry, error) {
 	entries := []Entry{}
-	err := sqlitex.Execute(conn, `SELECT id, image_path, thumbnail_path, thumbnail_width, thumbnail_height, thumbnail_bytes, saved_path, created_at, source, pinned, width, height, bytes, signature FROM capture_entries`, &sqlitex.ExecOptions{
+	err := sqlitex.Execute(conn, `SELECT id, image_path, thumbnail_path, thumbnail_width, thumbnail_height, thumbnail_bytes, saved_path, created_at, source, pinned, width, height, bytes, signature, media_kind, duration_ms FROM capture_entries`, &sqlitex.ExecOptions{
 		ResultFunc: func(stmt *sqlite.Stmt) error {
 			entry := Entry{
 				ID:              stmt.ColumnText(0),
@@ -252,6 +278,8 @@ func readRawCaptureEntries(conn *sqlite.Conn, normalize bool) ([]Entry, error) {
 				Height:          stmt.ColumnInt(11),
 				Bytes:           stmt.ColumnInt64(12),
 				Signature:       stmt.ColumnText(13),
+				MediaKind:       stmt.ColumnText(14),
+				DurationMS:      stmt.ColumnInt64(15),
 			}
 			if normalize {
 				entry = normalizeEntry(entry)
@@ -310,9 +338,9 @@ func insertCaptureEntry(conn *sqlite.Conn, entry Entry) error {
 	if entry.ID == "" || entry.ImagePath == "" {
 		return nil
 	}
-	if err := sqlitex.Execute(conn, `INSERT INTO capture_entries(id, image_path, thumbnail_path, thumbnail_width, thumbnail_height, thumbnail_bytes, saved_path, created_at, source, pinned, width, height, bytes, signature)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`, &sqlitex.ExecOptions{
-		Args: []any{entry.ID, entry.ImagePath, entry.ThumbnailPath, entry.ThumbnailWidth, entry.ThumbnailHeight, entry.ThumbnailBytes, entry.SavedPath, entry.CreatedAt, entry.Source, appdb.BoolInt(entry.Pinned), entry.Width, entry.Height, entry.Bytes, entry.Signature},
+	if err := sqlitex.Execute(conn, `INSERT INTO capture_entries(id, image_path, thumbnail_path, thumbnail_width, thumbnail_height, thumbnail_bytes, saved_path, created_at, source, pinned, width, height, bytes, signature, media_kind, duration_ms)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`, &sqlitex.ExecOptions{
+		Args: []any{entry.ID, entry.ImagePath, entry.ThumbnailPath, entry.ThumbnailWidth, entry.ThumbnailHeight, entry.ThumbnailBytes, entry.SavedPath, entry.CreatedAt, entry.Source, appdb.BoolInt(entry.Pinned), entry.Width, entry.Height, entry.Bytes, entry.Signature, entry.MediaKind, entry.DurationMS},
 	}); err != nil {
 		return err
 	}
@@ -325,9 +353,9 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`, &sqlitex.
 func updateCaptureEntry(conn *sqlite.Conn, prev Entry, entry Entry) error {
 	if !captureEntryScalarEqual(prev, entry) {
 		if err := sqlitex.Execute(conn, `UPDATE capture_entries
-SET image_path = ?2, thumbnail_path = ?3, thumbnail_width = ?4, thumbnail_height = ?5, thumbnail_bytes = ?6, saved_path = ?7, created_at = ?8, source = ?9, pinned = ?10, width = ?11, height = ?12, bytes = ?13, signature = ?14
+SET image_path = ?2, thumbnail_path = ?3, thumbnail_width = ?4, thumbnail_height = ?5, thumbnail_bytes = ?6, saved_path = ?7, created_at = ?8, source = ?9, pinned = ?10, width = ?11, height = ?12, bytes = ?13, signature = ?14, media_kind = ?15, duration_ms = ?16
 WHERE id = ?1`, &sqlitex.ExecOptions{
-			Args: []any{entry.ID, entry.ImagePath, entry.ThumbnailPath, entry.ThumbnailWidth, entry.ThumbnailHeight, entry.ThumbnailBytes, entry.SavedPath, entry.CreatedAt, entry.Source, appdb.BoolInt(entry.Pinned), entry.Width, entry.Height, entry.Bytes, entry.Signature},
+			Args: []any{entry.ID, entry.ImagePath, entry.ThumbnailPath, entry.ThumbnailWidth, entry.ThumbnailHeight, entry.ThumbnailBytes, entry.SavedPath, entry.CreatedAt, entry.Source, appdb.BoolInt(entry.Pinned), entry.Width, entry.Height, entry.Bytes, entry.Signature, entry.MediaKind, entry.DurationMS},
 		}); err != nil {
 			return err
 		}
@@ -389,7 +417,9 @@ func captureEntryScalarEqual(a Entry, b Entry) bool {
 		a.Width == b.Width &&
 		a.Height == b.Height &&
 		a.Bytes == b.Bytes &&
-		a.Signature == b.Signature
+		a.Signature == b.Signature &&
+		a.MediaKind == b.MediaKind &&
+		a.DurationMS == b.DurationMS
 }
 
 func nonEmptyValues(values []string) []string {

@@ -482,6 +482,17 @@ func (s *Service) runElevated(file string, args []string) error {
 	return runner(file, args)
 }
 
+func (s *Service) CanQuitApplication() bool {
+	return s != nil && s.applicationQuit != nil
+}
+
+func (s *Service) QuitApplication() {
+	if s == nil || s.applicationQuit == nil {
+		return
+	}
+	s.applicationQuit()
+}
+
 func (s *Service) requestApplicationQuit() {
 	if s.applicationQuit == nil {
 		return
@@ -751,12 +762,17 @@ func defaultLogPath(diagnostics RuntimeDiagnostics) string {
 }
 
 func diagnosticsExportDir(diagnostics RuntimeDiagnostics) string {
-	base := diagnostics.AppDataEnv
+	base := strings.TrimSpace(diagnostics.AppDataEnv)
 	if base == "" {
-		base = os.Getenv("APPDATA")
+		base = strings.TrimSpace(os.Getenv("APPDATA"))
 	}
 	if base == "" {
-		base = diagnostics.WorkingDir
+		if dir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
+			base = dir
+		}
+	}
+	if base == "" {
+		base = strings.TrimSpace(diagnostics.WorkingDir)
 	}
 	if base == "" {
 		base = "."
@@ -1010,7 +1026,13 @@ func defaultCommandRunner(request commandRunRequest) error {
 		}
 		return err
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 func commandRunError(request commandRunRequest, err error) error {
@@ -1025,8 +1047,4 @@ func commandLabel(command string, args []string) string {
 	parts := []string{strings.TrimSpace(command)}
 	parts = append(parts, args...)
 	return strings.TrimSpace(strings.Join(parts, " "))
-}
-
-func openWithShell(path string) error {
-	return exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", path).Start()
 }

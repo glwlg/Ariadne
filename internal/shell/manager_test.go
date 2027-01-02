@@ -20,6 +20,7 @@ func TestManagerUsesRegistryForDynamicGlobalShortcuts(t *testing.T) {
 	opened := []string{}
 	screenshots := 0
 	pins := 0
+	screenshotRegistry := newFakeShortcutRegistry()
 	manager := NewManager("alt+q", "alt+a", "alt+v", func(view string) bool {
 		opened = append(opened, view)
 		return true
@@ -30,6 +31,13 @@ func TestManagerUsesRegistryForDynamicGlobalShortcuts(t *testing.T) {
 		pins++
 		return true
 	})
+	manager.screenshotHookStarter = func(spec HotkeySpec, freeze func()) (screenshotHotkeyHook, error) {
+		reg, err := RegisterManagedGlobalHotkey(screenshotRegistry, spec, freeze)
+		if err != nil {
+			return nil, err
+		}
+		return &fakeScreenshotHook{reg: reg}, nil
+	}
 
 	manager.attachShortcutRegistry(registry)
 	for _, accelerator := range []string{"Alt+Q", "Alt+V"} {
@@ -70,9 +78,23 @@ func TestManagerUsesRegistryForDynamicGlobalShortcuts(t *testing.T) {
 	if err := manager.Stop(); err != nil {
 		t.Fatal(err)
 	}
-	if len(registry.callbacks) != 0 {
-		t.Fatalf("expected shutdown to unregister shortcuts, got %#v", registry.callbacks)
+	if len(registry.callbacks) != 0 || len(screenshotRegistry.callbacks) != 0 {
+		t.Fatalf("expected shutdown to unregister shortcuts, got toggle=%#v screenshot=%#v", registry.callbacks, screenshotRegistry.callbacks)
 	}
+}
+
+type fakeScreenshotHook struct {
+	reg *ManagedHotkeyRegistration
+}
+
+func (f *fakeScreenshotHook) stop() {
+	if f.reg != nil {
+		_ = f.reg.Stop()
+	}
+}
+
+func (f *fakeScreenshotHook) active() bool {
+	return f.reg != nil && f.reg.IsRegistered()
 }
 
 func TestManagerRetriesShortcutRejectedDuringStartup(t *testing.T) {

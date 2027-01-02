@@ -5,33 +5,31 @@ import (
 	"strings"
 	"time"
 
+	"fancun/internal/appupdate"
 	"fancun/internal/mygoui"
 	"fancun/internal/settings"
+	"fancun/internal/shell"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/choice"
-	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 // ============================================================================
 // Section 1: 通用与更新
 // ============================================================================
 
-func (c *controller) renderGeneralSection(ctx *ui.Context, tk *theme.Tokens, st auxState) {
-	mygoui.SectionCard(ctx, "启动与外观", "配置 Fancun 的开机自启、静默启动与基础界面偏好。", func() {
+func (c *controller) renderGeneralSection(vs *viewSignals, syncOnUI func()) {
+	mygoui.SectionCard("启动与外观", "配置 Fancun 的开机自启、静默启动与基础界面偏好。", func() {
 		renderToggleRow(
-			ctx, tk, "run-on-startup",
 			"开机自启",
-			"登录 Windows 时自动在后台启动 Fancun，并驻留系统托盘。",
-			&c.runOnStartup,
+			"登录系统时自动在后台启动 Fancun，并驻留系统托盘。",
+			vs.runOnStartup,
 			func(on bool) {
-				if _, ok := c.mutateSettings(func(s *settings.AppSettings) {
-					s.General.RunOnStartup = on
+				if _, ok := c.mutateSettings(func(cfg *settings.AppSettings) {
+					cfg.General.RunOnStartup = on
 				}); ok {
-					c.refreshPlatformStatus()
+					syncOnUI()
+					c.runAsyncStatus(c.refreshPlatformStatus)
 					if on {
 						c.toastSuccess("已开启开机自启（静默托盘模式）")
 					} else {
@@ -41,160 +39,216 @@ func (c *controller) renderGeneralSection(ctx *ui.Context, tk *theme.Tokens, st 
 			},
 		)
 
-		renderStatusRow(ctx, tk, "静默启动", st.silentStart, "", "")
+		ui.Dynamic(func() {
+			st := vs.status.Get()
+			renderStatusRow("静默启动", st.silentStart, "", mygoui.TagDefault)
+		})
 
-		ui.Row(ctx).Gap(12).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			renderLabeledField(ctx, tk, "主题风格", func() {
-				prev := c.theme
-				field.Select(ctx.Key("theme"), &c.theme, field.SelectProps{
-					Options: []field.SelectOption{
-						{Value: "cloud-blue", Label: "云蓝（默认）"},
-						{Value: "light-graphite", Label: "亮石墨（亮色）"},
-						{Value: "professional-pink", Label: "专业粉（亮色）"},
-					},
-				}).AlignSelf(ui.Stretch).MinWidth(0)
-				if c.theme != prev && strings.TrimSpace(c.theme) != "" {
-					c.handleThemeStyleChanged(c.theme)
-				}
+		ui.Row().Style(s.Gap(12), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+			renderLabeledField("主题风格", func() {
+				ui.SelectNamed(vs.theme, []string{"cloud-blue", "light-graphite", "professional-pink"}, func(v string) string {
+					switch v {
+					case "light-graphite":
+						return "亮石墨（亮色）"
+					case "professional-pink":
+						return "专业粉（亮色）"
+					default:
+						return "云蓝（默认）"
+					}
+				}).Label("主题风格").OnChange(func() {
+					if val := strings.TrimSpace(vs.theme.Peek()); val != "" {
+						c.handleThemeStyleChanged(val)
+						syncOnUI()
+					}
+				}).Style(s.Width(s.Fill), s.MinWidth(0))
 			})
 
-			renderLabeledField(ctx, tk, "显示语言", func() {
-				prev := c.language
-				field.Select(ctx.Key("language"), &c.language, field.SelectProps{
-					Options: []field.SelectOption{
-						{Value: "zh-CN", Label: "简体中文"},
-						{Value: "en-US", Label: "English"},
-					},
-				}).AlignSelf(ui.Stretch).MinWidth(0)
-				if c.language != prev && strings.TrimSpace(c.language) != "" {
-					c.handleLanguageChanged(c.language)
-				}
+			renderLabeledField("显示语言", func() {
+				ui.SelectNamed(vs.language, []string{"zh-CN", "en-US"}, func(v string) string {
+					if v == "en-US" {
+						return "English"
+					}
+					return "简体中文"
+				}).Label("显示语言").OnChange(func() {
+					if val := strings.TrimSpace(vs.language.Peek()); val != "" {
+						c.handleLanguageChanged(val)
+						syncOnUI()
+					}
+				}).Style(s.Width(s.Fill), s.MinWidth(0))
 			})
 		})
 
-		ui.Row(ctx).Gap(10).AlignItems(ui.Center).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			ui.Text(ctx, "明暗外观").FontSize(12).FontWeight(600).TextColor(tk.Text).Width(104).Shrink(0).SingleLine()
-			ui.Row(ctx).Gap(8).Grow(1).Basis(0).MinWidth(0).Wrap().Children(func() {
-				for _, m := range appearanceModes {
-					variant := action.Default
-					if c.appearanceMode == m.id {
-						variant = action.Primary
+		ui.Row().Style(s.Gap(10), s.Align(s.Center), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+			ui.Text("明暗外观").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Width(104), s.NoShrink(true), s.NoWrap(true))
+			ui.Dynamic(func() {
+				cur := vs.appearanceMode.Get()
+				ui.Row().Style(s.Gap(8), s.Grow(1), s.Basis(0), s.MinWidth(0), s.Wrap(true)).Children(func() {
+					for _, m := range appearanceModes {
+						mode := m
+						variant := mygoui.BtnDefault
+						if cur == mode.id {
+							variant = mygoui.BtnPrimary
+						}
+						mygoui.Button(mode.label, mygoui.ButtonProps{
+							Variant: variant,
+							Size:    mygoui.SizeSmall,
+							OnClick: func() {
+								c.handleAppearanceModeChanged(mode.id)
+								syncOnUI()
+							},
+						})
 					}
-					btn := action.Button(ctx.Key("mode-"+m.id), m.label, action.ButtonProps{
-						Variant: variant,
-						Size:    theme.Small,
+				})
+			})
+		})
+
+		mygoui.DividerH()
+
+		ui.Dynamic(func() {
+			st := vs.status.Get()
+			ui.Row().Style(s.Gap(12), s.Align(s.Center), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+				ui.Text("恢复全部出厂默认配置（不会删除本地历史数据或安全密钥）。").Style(
+					s.FontSize(12),
+					s.TextColor(s.Palette.TextMuted),
+					s.Grow(1),
+					s.Basis(0),
+					s.MinWidth(0),
+				)
+				resetLabel := "重置全部设置"
+				if st.resetArmed {
+					resetLabel = "确认重置全部设置"
+				}
+				dangerButton(resetLabel, st.resetArmed, false, func() {
+					c.handleResetSettingsClick()
+					syncOnUI()
+				})
+			})
+		})
+	}).Style(s.MinWidth(0))
+
+	mygoui.SectionCard("应用版本与更新", "检查 GitHub Releases 最新版本并启动经过 SHA-256 校验的安装器。", func() {
+		ui.Dynamic(func() {
+			st := vs.status.Get()
+			ui.Column().Style(s.Gap(10), s.AlignSelf(s.Stretch), s.MinWidth(0)).Children(func() {
+				ui.Row().Style(s.Gap(12), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+					mygoui.StatCard("当前版本", st.appVersion)
+					mygoui.StatCard("更新状态", st.updateState)
+				})
+				ui.Text(st.updateDetail).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+					mygoui.Button("检查更新", mygoui.ButtonProps{
+						Variant:  mygoui.BtnDefault,
+						Size:     mygoui.SizeSmall,
+						Disabled: !st.updateCanCheck,
+						OnClick: func() {
+							c.handleCheckUpdates()
+							syncOnUI()
+						},
 					})
-					if btn.Clicked() {
-						c.handleAppearanceModeChanged(m.id)
+					if st.updateShowInst {
+						mygoui.Button("下载并安装", mygoui.ButtonProps{
+							Variant:  mygoui.BtnPrimary,
+							Size:     mygoui.SizeSmall,
+							Disabled: !st.updateCanInst,
+							OnClick: func() {
+								c.handleDownloadAndInstallUpdate()
+								syncOnUI()
+							},
+						})
 					}
-				}
+				})
 			})
 		})
+	}).Style(s.MinWidth(0))
 
-		mygoui.DividerH(ctx)
-
-		ui.Row(ctx).Gap(12).AlignItems(ui.Center).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			ui.Text(ctx, "恢复全部出厂默认配置（不会删除本地历史数据或安全密钥）。").
-				FontSize(12).TextColor(tk.TextSecondary).Grow(1).Basis(0).MinWidth(0)
-			resetLabel := "重置全部设置"
-			if st.resetArmed {
-				resetLabel = "确认重置全部设置"
-			}
-			if dangerButton(ctx.Key("reset-settings"), tk, resetLabel, st.resetArmed, false).Clicked() {
-				c.handleResetSettingsClick()
-			}
-		})
-	}).MinWidth(0)
-
-	mygoui.SectionCard(ctx, "应用版本与更新", "检查 GitHub Releases 最新版本并启动经过 SHA-256 校验的安装器。", func() {
-		ui.Row(ctx).Gap(12).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			mygoui.StatCard(ctx, "当前版本", st.appVersion)
-			mygoui.StatCard(ctx, "更新状态", st.updateState)
-		})
-		ui.Text(ctx, st.updateDetail).FontSize(12).TextColor(tk.TextSecondary)
-		ui.Row(ctx).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			checkBtn := action.Button(ctx.Key("check-update"), "检查更新", action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).Disabled(!st.updateCanCheck)
-			if checkBtn.Clicked() {
-				c.handleCheckUpdates()
-			}
-			if st.updateShowInst {
-				instBtn := action.Button(ctx.Key("install-update"), "下载并安装", action.ButtonProps{
-					Variant: action.Primary,
-					Size:    theme.Small,
-				}).Disabled(!st.updateCanInst)
-				if instBtn.Clicked() {
-					c.handleDownloadAndInstallUpdate()
+	mygoui.SectionCard("诊断导出与应用控制", "快速导出本地诊断压缩包或查看应用退出入口状态。", func() {
+		ui.Dynamic(func() {
+			st := vs.status.Get()
+			ui.Column().Style(s.Gap(10), s.AlignSelf(s.Stretch), s.MinWidth(0)).Children(func() {
+				ui.Text(st.diagSummary).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				if st.diagHasPath {
+					renderStatusRow("最近导出路径", st.diagPath, "", mygoui.TagDefault)
 				}
-			}
-		})
-	}).MinWidth(0)
+				ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+					mygoui.Button("导出诊断包", mygoui.ButtonProps{
+						Variant: mygoui.BtnFilled,
+						Size:    mygoui.SizeSmall,
+						OnClick: c.handleExportDiagnostics,
+					})
+					if st.diagHasPath {
+						diagPath := st.diagPath
+						mygoui.Button("复制导出路径", mygoui.ButtonProps{
+							Variant: mygoui.BtnDefault,
+							Size:    mygoui.SizeSmall,
+							OnClick: func() {
+								c.copyWithFeedback(diagPath, "诊断包路径已复制")
+							},
+						})
+					}
+				})
 
-	mygoui.SectionCard(ctx, "诊断导出与应用控制", "快速导出本地诊断压缩包或查看应用退出入口状态。", func() {
-		ui.Text(ctx, st.diagSummary).FontSize(12).TextColor(tk.TextSecondary)
-		if st.diagHasPath {
-			renderStatusRow(ctx, tk, "最近导出路径", st.diagPath, "", "")
-		}
-		ui.Row(ctx).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			if action.Button(ctx.Key("export-diag"), "导出诊断包", action.ButtonProps{
-				Variant: action.Filled,
-				Size:    theme.Small,
-			}).Clicked() {
-				c.handleExportDiagnostics()
-			}
-			if st.diagHasPath {
-				if action.Button(ctx.Key("copy-diag-path"), "复制导出路径", action.ButtonProps{
-					Variant: action.Default,
-					Size:    theme.Small,
-				}).Clicked() {
-					c.copyWithFeedback(st.diagPath, "诊断包路径已复制")
-				}
-			}
-		})
+				mygoui.DividerH()
 
-		mygoui.DividerH(ctx)
-
-		ui.Row(ctx).Gap(12).AlignItems(ui.Center).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			ui.Text(ctx, st.quitStatus).FontSize(12).TextColor(tk.TextSecondary).Grow(1).Basis(0).MinWidth(0)
-			if st.quitAvailable {
-				if dangerButton(ctx.Key("quit-app"), tk, "退出应用", true, false).Clicked() {
-					c.handleQuitApplication()
-				}
-			}
+				ui.Row().Style(s.Gap(12), s.Align(s.Center), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+					ui.Text(st.quitStatus).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.Basis(0), s.MinWidth(0))
+					if st.quitAvailable {
+						quitLabel := "退出应用"
+						if st.quitArmed {
+							quitLabel = "确认退出应用"
+						}
+						dangerButton(quitLabel, st.quitArmed, false, func() {
+							c.handleQuitApplication()
+							syncOnUI()
+						})
+					}
+				})
+			})
 		})
-	}).MinWidth(0)
+	}).Style(s.MinWidth(0))
 }
 
 func (c *controller) handleThemeStyleChanged(val string) {
-	if _, ok := c.mutateSettings(func(s *settings.AppSettings) {
-		s.General.Theme = val
+	if _, ok := c.mutateSettings(func(cfg *settings.AppSettings) {
+		cfg.General.Theme = val
 	}); ok {
 		mygoui.SetThemeMode(val)
-		c.appearanceMode = "light"
-		c.invalidate()
+		c.stateMu.Lock()
+		c.appearanceMode = appearanceModeFromTheme(val)
+		c.stateMu.Unlock()
+		c.scheduleSync()
 		c.toastSuccess("界面主题已保存")
 	}
 }
 
 func (c *controller) handleAppearanceModeChanged(mode string) {
-	c.appearanceMode = mode
-	mygoui.SetThemeMode(mode)
-	c.invalidate()
-	switch mode {
+	normalized := appearanceModeFromTheme(mode)
+	if c.deps.Settings != nil {
+		if _, ok := c.mutateSettings(func(cfg *settings.AppSettings) {
+			cfg.General.Theme = normalized
+		}); !ok {
+			return
+		}
+	} else {
+		c.stateMu.Lock()
+		c.theme = normalized
+		c.appearanceMode = normalized
+		c.stateMu.Unlock()
+	}
+	mygoui.SetThemeMode(normalized)
+	c.scheduleSync()
+	switch normalized {
 	case "dark":
-		c.toastSuccess("已切换为深色外观")
+		c.toastSuccess("已切换为深色外观并保存")
 	case "system":
-		c.toastSuccess("已切换为跟随系统外观")
+		c.toastSuccess("已切换为跟随系统外观并保存")
 	default:
-		c.toastSuccess("已切换为浅色外观")
+		c.toastSuccess("已切换为浅色外观并保存")
 	}
 }
 
 func (c *controller) handleLanguageChanged(val string) {
-	if _, ok := c.mutateSettings(func(s *settings.AppSettings) {
-		s.General.Language = val
+	if _, ok := c.mutateSettings(func(cfg *settings.AppSettings) {
+		cfg.General.Language = val
 	}); ok {
 		c.toastSuccess("界面语言已保存")
 	}
@@ -218,7 +272,7 @@ func (c *controller) handleResetSettingsClick() {
 		c.resetTimer = time.AfterFunc(armedWindowDuration, c.disarmReset)
 		c.mu.Unlock()
 
-		c.invalidate()
+		c.scheduleSync()
 		c.toastWarning("再次点击以确认重置全部设置")
 		return
 	}
@@ -235,9 +289,8 @@ func (c *controller) handleResetSettingsClick() {
 	updated := c.deps.Settings.ResetSettings()
 	c.applySettingsToState(updated)
 	mygoui.SetThemeMode(updated.General.Theme)
-	c.appearanceMode = "light"
-	c.refreshAuxStatus()
-	c.invalidate()
+	c.scheduleSync()
+	c.runAsyncStatus(c.refreshAuxStatus)
 	c.toastSuccess("已恢复全部默认设置")
 }
 
@@ -249,7 +302,7 @@ func (c *controller) disarmReset() {
 	c.statusMu.Lock()
 	c.status.resetArmed = false
 	c.statusMu.Unlock()
-	c.invalidate()
+	c.scheduleSync()
 }
 
 func (c *controller) refreshAppUpdateStatus() {
@@ -272,8 +325,12 @@ func (c *controller) refreshAppUpdateStatus() {
 		stateText = "安装器已启动"
 	case st.UpdateAvailable:
 		stateText = "可更新至 " + firstNonEmpty(st.AvailableVersion, "新版本")
-	case st.State == "up-to-date":
+	case st.State == string(appupdate.StateUpToDate):
 		stateText = "已是最新版本"
+	case st.State == string(appupdate.StateChecking):
+		stateText = "检查中..."
+	case st.State == string(appupdate.StateDownloading):
+		stateText = "下载校验中..."
 	}
 
 	detail := firstNonEmpty(st.Message, st.ReleaseNotes, st.ArtifactName, "通过 GitHub Releases 检查 Fancun Windows 安装器")
@@ -300,18 +357,17 @@ func (c *controller) handleCheckUpdates() {
 	c.status.updateCanCheck = false
 	c.status.updateState = "检查中..."
 	c.statusMu.Unlock()
-	c.invalidate()
+	c.scheduleSync()
 
-	go func() {
+	c.runAsyncStatus(func() {
 		res := c.deps.AppUpdate.CheckForUpdates()
 		c.refreshAppUpdateStatus()
-		c.invalidate()
 		if res.OK {
 			c.toastSuccess(firstNonEmpty(res.Message, "更新检查完成"))
 		} else {
 			c.toastError(firstNonEmpty(res.Message, "检查更新失败"))
 		}
-	}()
+	})
 }
 
 func (c *controller) handleDownloadAndInstallUpdate() {
@@ -323,18 +379,17 @@ func (c *controller) handleDownloadAndInstallUpdate() {
 	c.status.updateCanInst = false
 	c.status.updateState = "下载校验中..."
 	c.statusMu.Unlock()
-	c.invalidate()
+	c.scheduleSync()
 
-	go func() {
+	c.runAsyncStatus(func() {
 		res := c.deps.AppUpdate.DownloadAndLaunchInstaller()
 		c.refreshAppUpdateStatus()
-		c.invalidate()
 		if res.OK {
 			c.toastSuccess(firstNonEmpty(res.Message, "更新安装器已启动"))
 		} else {
 			c.toastError(firstNonEmpty(res.Message, "下载或启动安装器失败"))
 		}
-	}()
+	})
 }
 
 func (c *controller) handleExportDiagnostics() {
@@ -342,7 +397,7 @@ func (c *controller) handleExportDiagnostics() {
 		c.toastError("平台诊断服务不可用")
 		return
 	}
-	go func() {
+	c.runAsyncStatus(func() {
 		res := c.deps.Platform.ExportDiagnostics()
 		if res.OK {
 			c.statusMu.Lock()
@@ -350,24 +405,59 @@ func (c *controller) handleExportDiagnostics() {
 			c.status.diagHasPath = strings.TrimSpace(res.Path) != ""
 			c.status.diagSummary = fmt.Sprintf("已导出 %s（包含 %d 项诊断数据）", mygoui.FormatBytes(res.Bytes), len(res.Included))
 			c.statusMu.Unlock()
-			c.invalidate()
 			c.toastSuccess(firstNonEmpty(res.Message, "诊断包已导出"))
 		} else {
 			c.toastError(firstNonEmpty(res.Message, "导出诊断包失败"))
 		}
-	}()
+	})
 }
 
 func (c *controller) handleQuitApplication() {
-	if c.deps.Platform == nil {
-		c.toastWarning("请从系统托盘菜单退出 Fancun")
+	if !hasQuitApplication(c.deps.Platform) {
+		c.toastWarning("当前运行态请通过系统托盘菜单退出 Fancun")
 		return
 	}
-	if quitter, ok := any(c.deps.Platform).(interface{ QuitApplication() }); ok {
-		quitter.QuitApplication()
+
+	c.statusMu.Lock()
+	armed := c.status.quitArmed
+	if !armed {
+		c.status.quitArmed = true
+		c.statusMu.Unlock()
+
+		c.mu.Lock()
+		if c.quitTimer != nil {
+			c.quitTimer.Stop()
+		}
+		c.quitTimer = time.AfterFunc(armedWindowDuration, c.disarmQuit)
+		c.mu.Unlock()
+
+		c.scheduleSync()
+		c.toastWarning("再次点击以确认退出 Fancun")
 		return
 	}
-	c.toastWarning("当前运行态请通过系统托盘菜单退出 Fancun")
+	c.status.quitArmed = false
+	c.statusMu.Unlock()
+
+	c.mu.Lock()
+	if c.quitTimer != nil {
+		c.quitTimer.Stop()
+		c.quitTimer = nil
+	}
+	c.mu.Unlock()
+	c.scheduleSync()
+
+	c.deps.Platform.QuitApplication()
+}
+
+func (c *controller) disarmQuit() {
+	c.mu.Lock()
+	c.quitTimer = nil
+	c.mu.Unlock()
+
+	c.statusMu.Lock()
+	c.status.quitArmed = false
+	c.statusMu.Unlock()
+	c.scheduleSync()
 }
 
 func (c *controller) copyWithFeedback(text string, successMsg string) {
@@ -390,110 +480,156 @@ func (c *controller) copyWithFeedback(text string, successMsg string) {
 // Section 2: 快捷键
 // ============================================================================
 
-func (c *controller) renderHotkeysSection(ctx *ui.Context, tk *theme.Tokens, st auxState) {
-	mygoui.SectionCard(ctx, "全局快捷键设置", "输入修饰键组合（如 alt+q、ctrl+shift+a）或功能键（F1-F24），保存后立即重新注册。", func() {
-		ui.Row(ctx).Gap(12).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			renderLabeledField(ctx, tk, "唤起启动器", func() {
-				field.Input(ctx.Key("hk-toggle"), &c.hkToggle, field.InputProps{
-					Placeholder: "alt+q",
-				}).MinWidth(0)
-			})
-			renderLabeledField(ctx, tk, "区域截图", func() {
-				field.Input(ctx.Key("hk-shot"), &c.hkScreenshot, field.InputProps{
-					Placeholder: "alt+a",
-				}).MinWidth(0)
-			})
-			renderLabeledField(ctx, tk, "剪贴板贴图", func() {
-				field.Input(ctx.Key("hk-pin"), &c.hkPinClip, field.InputProps{
-					Placeholder: "alt+v",
-				}).MinWidth(0)
-			})
-		})
-
-		ui.Row(ctx).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			if action.Button(ctx.Key("save-hotkeys"), "保存快捷键", action.ButtonProps{
-				Variant: action.Primary,
-				Size:    theme.Small,
-			}).Clicked() {
-				c.handleSaveHotkeys()
-			}
-			if action.Button(ctx.Key("retry-hotkeys"), "重试注册快捷键", action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).Clicked() {
-				c.handleRetryHotkeys()
-			}
-		})
-	}).MinWidth(0)
-
-	mygoui.SectionCard(ctx, "当前注册状态", "展示 Windows 全局热键的实际接管情况。", func() {
-		tagFor := func(ok bool) (string, display.TagColor) {
-			if ok {
-				return "已注册", display.TagSuccess
-			}
-			return "未注册", display.TagWarning
+func (c *controller) renderHotkeysSection(vs *viewSignals, syncOnUI func()) {
+	validateShortcut := func(ks ui.KeyShortcut) error {
+		if ks.IsZero() {
+			return nil
 		}
-		tLabel, tColor := tagFor(st.hkToggleReg)
-		sLabel, sColor := tagFor(st.hkShotReg)
-		pLabel, pColor := tagFor(st.hkPinReg)
-
-		renderStatusRow(ctx, tk, "唤起启动器", st.hkToggleStat, tLabel, tColor)
-		renderStatusRow(ctx, tk, "区域截图", st.hkShotStat, sLabel, sColor)
-		renderStatusRow(ctx, tk, "剪贴板贴图", st.hkPinStat, pLabel, pColor)
-
-		if st.hkHasError {
-			ui.Text(ctx, st.hkError).FontSize(12).TextColor(tk.Error)
+		combo := shortcutToSettingString(ks)
+		if _, err := shell.ParseHotkey(combo); err != nil {
+			return fmt.Errorf("不支持的快捷键：%v", err)
 		}
+		return nil
+	}
 
-		ui.Row(ctx).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			if action.Button(ctx.Key("refresh-hotkeys"), "刷新热键状态", action.ButtonProps{
-				Variant: action.Filled,
-				Size:    theme.Small,
-			}).Clicked() {
-				c.refreshPlatformStatus()
-				c.invalidate()
-				c.toastSuccess("快捷键状态已刷新")
-			}
+	mygoui.SectionCard("全局快捷键设置", "点击录制框后直接按下修饰键组合（如 Alt+Q、Ctrl+Shift+Space）或功能键（F1-F12），保存后立即重新注册。", func() {
+		ui.Row().Style(s.Gap(12), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+			renderLabeledField("唤起启动器", func() {
+				ui.ShortcutRecorder(vs.hkToggle).
+					Label("唤起启动器").
+					Placeholder("点击录制 (如 Alt+Q)").
+					Validate(validateShortcut).
+					OnChange(func() {
+						c.stateMu.Lock()
+						c.hkToggle = shortcutToSettingString(vs.hkToggle.Peek())
+						c.stateMu.Unlock()
+					}).
+					Style(s.Width(s.Fill), s.MinWidth(0))
+			})
+			renderLabeledField("区域截图", func() {
+				ui.ShortcutRecorder(vs.hkScreenshot).
+					Label("区域截图").
+					Placeholder("点击录制 (如 Alt+A)").
+					Validate(validateShortcut).
+					OnChange(func() {
+						c.stateMu.Lock()
+						c.hkScreenshot = shortcutToSettingString(vs.hkScreenshot.Peek())
+						c.stateMu.Unlock()
+					}).
+					Style(s.Width(s.Fill), s.MinWidth(0))
+			})
+			renderLabeledField("剪贴板贴图", func() {
+				ui.ShortcutRecorder(vs.hkPinClip).
+					Label("剪贴板贴图").
+					Placeholder("点击录制 (如 Alt+V)").
+					Validate(validateShortcut).
+					OnChange(func() {
+						c.stateMu.Lock()
+						c.hkPinClip = shortcutToSettingString(vs.hkPinClip.Peek())
+						c.stateMu.Unlock()
+					}).
+					Style(s.Width(s.Fill), s.MinWidth(0))
+			})
 		})
-	}).MinWidth(0)
+
+		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+			mygoui.Button("保存快捷键", mygoui.ButtonProps{
+				Variant: mygoui.BtnPrimary,
+				Size:    mygoui.SizeSmall,
+				OnClick: func() {
+					c.handleSaveHotkeys()
+					syncOnUI()
+				},
+			})
+			mygoui.Button("重试注册快捷键", mygoui.ButtonProps{
+				Variant: mygoui.BtnDefault,
+				Size:    mygoui.SizeSmall,
+				OnClick: func() {
+					c.handleRetryHotkeys()
+					syncOnUI()
+				},
+			})
+		})
+	}).Style(s.MinWidth(0))
+
+	mygoui.SectionCard("当前注册状态", "展示系统全局热键的实际接管情况。", func() {
+		ui.Dynamic(func() {
+			st := vs.status.Get()
+			tagFor := func(ok bool) (string, mygoui.TagColor) {
+				if ok {
+					return "已注册", mygoui.TagSuccess
+				}
+				return "未注册", mygoui.TagWarning
+			}
+			tLabel, tColor := tagFor(st.hkToggleReg)
+			sLabel, sColor := tagFor(st.hkShotReg)
+			pLabel, pColor := tagFor(st.hkPinReg)
+
+			ui.Column().Style(s.Gap(10), s.AlignSelf(s.Stretch), s.MinWidth(0)).Children(func() {
+				renderStatusRow("唤起启动器", st.hkToggleStat, tLabel, tColor)
+				renderStatusRow("区域截图", st.hkShotStat, sLabel, sColor)
+				renderStatusRow("剪贴板贴图", st.hkPinStat, pLabel, pColor)
+
+				if st.hkHasError {
+					ui.Text(st.hkError).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+				}
+
+				ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+					mygoui.Button("刷新热键状态", mygoui.ButtonProps{
+						Variant: mygoui.BtnFilled,
+						Size:    mygoui.SizeSmall,
+						OnClick: func() {
+							c.runAsyncStatus(func() {
+								c.refreshPlatformStatus()
+								c.toastSuccess("快捷键状态已刷新")
+							})
+						},
+					})
+				})
+			})
+		})
+	}).Style(s.MinWidth(0))
 }
 
 func (c *controller) handleSaveHotkeys() {
+	c.stateMu.Lock()
 	toggle := normalizeHotkeyText(c.hkToggle)
 	shot := normalizeHotkeyText(c.hkScreenshot)
 	pin := normalizeHotkeyText(c.hkPinClip)
+	c.stateMu.Unlock()
 
 	if errMsg := validateHotkeys(toggle, shot, pin); errMsg != "" {
 		c.toastError(errMsg)
 		return
 	}
-	if _, ok := c.mutateSettings(func(s *settings.AppSettings) {
-		s.Hotkeys.ToggleWindow = toggle
-		s.Hotkeys.Screenshot = shot
-		s.Hotkeys.PinClipboard = pin
+	if _, ok := c.mutateSettings(func(cfg *settings.AppSettings) {
+		cfg.Hotkeys.ToggleWindow = toggle
+		cfg.Hotkeys.Screenshot = shot
+		cfg.Hotkeys.PinClipboard = pin
 	}); !ok {
 		return
 	}
-	c.refreshPlatformStatus()
-	c.invalidate()
-	st := c.snapshotStatus()
-	if st.hkHasError {
-		c.toastError("快捷键已保存，但注册存在冲突：" + st.hkError)
-		return
-	}
 	c.toastSuccess("快捷键已保存并应用")
+	c.runAsyncStatus(func() {
+		c.refreshPlatformStatus()
+		st := c.snapshotStatus()
+		if st.hkHasError {
+			c.toastError("快捷键已保存，但注册存在冲突：" + st.hkError)
+		}
+	})
 }
 
 func (c *controller) handleRetryHotkeys() {
 	if c.deps.Platform != nil {
-		shell := c.deps.Platform.RetryHotkeyRegistration()
-		c.applyShellStatus(shell)
-		c.invalidate()
-		if shell.LastError != "" {
-			c.toastError("重试注册失败：" + shell.LastError)
-		} else {
-			c.toastSuccess("全局快捷键重试注册完成")
-		}
+		c.runAsyncStatus(func() {
+			sh := c.deps.Platform.RetryHotkeyRegistration()
+			c.applyShellStatus(sh)
+			if sh.LastError != "" {
+				c.toastError("重试注册失败：" + sh.LastError)
+			} else {
+				c.toastSuccess("全局快捷键重试注册完成")
+			}
+		})
 		return
 	}
 
@@ -501,8 +637,7 @@ func (c *controller) handleRetryHotkeys() {
 		current := c.deps.Settings.GetSettings()
 		_ = c.deps.Settings.UpdateSettings(current)
 	}
-	c.refreshPlatformStatus()
-	c.invalidate()
+	c.runAsyncStatus(c.refreshPlatformStatus)
 	c.toastSuccess("已重新触发快捷键注册")
 }
 
@@ -517,12 +652,59 @@ func normalizeHotkeyText(raw string) string {
 	return strings.Join(cleaned, "+")
 }
 
+func parseSettingHotkeyToUI(raw string) ui.KeyShortcut {
+	norm := normalizeHotkeyText(raw)
+	if norm == "" {
+		return ui.KeyShortcut{}
+	}
+	parts := strings.Split(norm, "+")
+	mapped := make([]string, 0, len(parts))
+	for _, p := range parts {
+		switch p {
+		case "win", "meta", "cmd", "command", "super":
+			mapped = append(mapped, "Super")
+		case "ctrl", "control":
+			mapped = append(mapped, "Ctrl")
+		case "alt", "option":
+			mapped = append(mapped, "Alt")
+		case "shift":
+			mapped = append(mapped, "Shift")
+		default:
+			mapped = append(mapped, p)
+		}
+	}
+	ks, err := ui.ParseKeyShortcut(strings.Join(mapped, "+"))
+	if err != nil {
+		return ui.KeyShortcut{}
+	}
+	return ks
+}
+
+func shortcutToSettingString(ks ui.KeyShortcut) string {
+	if ks.IsZero() {
+		return ""
+	}
+	return normalizeHotkeyText(ks.Accelerator())
+}
+
 func validateHotkeys(toggle, shot, pin string) string {
 	if toggle == "" || shot == "" || pin == "" {
-		return "快捷键不能为空，请填写如 alt+q 的组合键"
+		return "快捷键不能为空，请录制如 Alt+Q 的组合键"
 	}
 	if toggle == shot || toggle == pin || shot == pin {
 		return "三个全局快捷键不能重复"
+	}
+	for _, item := range []struct {
+		label string
+		combo string
+	}{
+		{"唤起启动器", toggle},
+		{"区域截图", shot},
+		{"剪贴板贴图", pin},
+	} {
+		if _, err := shell.ParseHotkey(item.combo); err != nil {
+			return fmt.Sprintf("%s快捷键无效：%v", item.label, err)
+		}
 	}
 	return ""
 }
@@ -531,82 +713,92 @@ func validateHotkeys(toggle, shot, pin string) string {
 // Section 3: 插件
 // ============================================================================
 
-func (c *controller) renderPluginsSection(ctx *ui.Context, tk *theme.Tokens, _ auxState) {
-	if len(c.pluginRows) == 0 {
-		mygoui.SectionCard(ctx, "内置插件管理", "当前未加载到可用插件清单。", func() {
-			ui.Text(ctx, "请确认插件服务已正确挂载。").FontSize(12.5).TextColor(tk.TextSecondary)
-		}).MinWidth(0)
-		return
-	}
+func (c *controller) renderPluginsSection(vs *viewSignals, syncOnUI func()) {
+	ui.Dynamic(func() {
+		rows := vs.pluginRows.Get()
+		if len(rows) == 0 {
+			mygoui.SectionCard("内置插件管理", "当前未加载到可用插件清单。", func() {
+				ui.Text("请确认插件服务已正确挂载。").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+			}).Style(s.MinWidth(0))
+			return
+		}
 
-	mygoui.SectionCard(ctx, "内置插件管理", "按需启用或停用启动器内置插件与工具入口。", func() {
-		ui.Row(ctx).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch).MinWidth(0).Shrink(0).Children(func() {
-			ui.Text(ctx, "启停插件会立即影响启动器搜索补全与命令执行。").
-				FontSize(12).TextColor(tk.TextSecondary).Grow(1).Basis(0).MinWidth(0)
-			display.Tag(ctx, c.pluginSummary, display.TagProps{
-				Variant: display.TagFilled,
-				Color:   display.TagInfo,
-				Size:    theme.Small,
-			}).Shrink(0)
-		})
+		mygoui.SectionCard("内置插件管理", "按需启用或停用启动器内置插件与工具入口。", func() {
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch), s.MinWidth(0), s.NoShrink(true)).Children(func() {
+				ui.Text("启停插件会立即影响启动器搜索补全与命令执行。").Style(
+					s.FontSize(12),
+					s.TextColor(s.Palette.TextMuted),
+					s.Grow(1),
+					s.Basis(0),
+					s.MinWidth(0),
+				)
+				ui.Dynamic(func() {
+					mygoui.Tag(vs.pluginSummary.Get(), mygoui.TagInfo)
+				})
+			})
 
-		for i := range c.pluginRows {
-			row := &c.pluginRows[i]
-			ui.Row(ctx.Key("plugin-"+row.manifest.ID)).
-				Padding(10, 12).
-				Gap(12).
-				AlignItems(ui.Center).
-				Radius(tk.BorderRadius).
-				Background(tk.FillQuaternary).
-				Border(1, tk.BorderSecondary).
-				AlignSelf(ui.Stretch).
-				MinWidth(0).
-				Shrink(0).
-				Children(func() {
-					ui.Column(ctx).Gap(4).Grow(1).Basis(0).MinWidth(0).Children(func() {
-						ui.Text(ctx, mygoui.SingleLineText(row.manifest.Name)).
-							FontSize(13).FontWeight(600).TextColor(tk.Text).SingleLine()
+			for _, entry := range rows {
+				row := entry
+				enabledSig := ui.NewSignal(row.enabled)
+				ui.Row().Style(
+					s.Padding(10, 12),
+					s.Gap(12),
+					s.Align(s.Center),
+					s.Radius(6),
+					s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.025), s.RGBA(255, 255, 255, 0.03))),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Border.Alpha(0.7)),
+					s.AlignSelf(s.Stretch),
+					s.MinWidth(0),
+					s.NoShrink(true),
+				).Children(func() {
+					ui.Column().Style(s.Gap(4), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+						ui.Text(mygoui.SingleLineText(row.manifest.Name)).Style(
+							s.FontSize(13),
+							s.FontWeight(s.Semibold),
+							s.TextColor(s.Palette.Text),
+							s.NoWrap(true),
+						)
 						if desc := mygoui.SingleLineText(row.manifest.Description); desc != "" {
-							ui.Text(ctx, desc).FontSize(12).TextColor(tk.TextSecondary)
+							ui.Text(desc).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 						}
 						if len(row.manifest.Keywords) > 0 || strings.TrimSpace(row.manifest.CommandSchema.Usage) != "" {
-							ui.Row(ctx).Gap(6).AlignItems(ui.Center).Wrap().MinWidth(0).Children(func() {
+							ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true), s.MinWidth(0)).Children(func() {
 								for _, kw := range row.manifest.Keywords {
 									if trimmed := strings.TrimSpace(kw); trimmed != "" {
-										display.Tag(ctx.Key("kw-"+trimmed), trimmed, display.TagProps{
-											Variant: display.TagOutlined,
-											Color:   display.TagBlue,
-											Size:    theme.Small,
-										})
+										mygoui.Tag(trimmed, mygoui.TagBlue)
 									}
 								}
 								if usage := strings.TrimSpace(row.manifest.CommandSchema.Usage); usage != "" {
-									ui.Text(ctx, "用法："+mygoui.SingleLineText(usage)).
-										FontSize(11.5).TextColor(tk.TextTertiary).SingleLine()
+									ui.Text("用法：" + mygoui.SingleLineText(usage)).Style(
+										s.FontSize(11.5),
+										s.TextColor(s.Palette.TextMuted),
+										s.NoWrap(true),
+									)
 								}
 							})
 						}
 					})
 
-					prev := row.enabled
-					choice.Switch(ctx, &row.enabled, choice.SwitchProps{}).Label(row.manifest.Name).Shrink(0)
-					if row.enabled != prev {
-						c.setPluginEnabled(row.manifest.ID, row.manifest.Name, row.enabled)
-					}
+					ui.Switch(enabledSig, "").Label(row.manifest.Name).Style(s.NoShrink(true)).OnChange(func() {
+						c.setPluginEnabled(row.manifest.ID, row.manifest.Name, enabledSig.Peek())
+						syncOnUI()
+					})
 				})
-		}
-	}).MinWidth(0)
+			}
+		}).Style(s.MinWidth(0))
+	})
 }
 
 func (c *controller) setPluginEnabled(id string, name string, on bool) {
 	key := strings.ToLower(strings.TrimSpace(id))
-	updated, ok := c.mutateSettings(func(s *settings.AppSettings) {
-		cloned := make(map[string]bool, len(s.Plugins.Enabled)+1)
-		for k, v := range s.Plugins.Enabled {
+	updated, ok := c.mutateSettings(func(cfg *settings.AppSettings) {
+		cloned := make(map[string]bool, len(cfg.Plugins.Enabled)+1)
+		for k, v := range cfg.Plugins.Enabled {
 			cloned[k] = v
 		}
 		cloned[key] = on
-		s.Plugins.Enabled = cloned
+		cfg.Plugins.Enabled = cloned
 	})
 	if !ok {
 		return

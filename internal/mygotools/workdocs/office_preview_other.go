@@ -4,6 +4,7 @@ package workdocsui
 
 import (
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -21,11 +22,10 @@ func (h *officePreviewHost) State() officePreviewState {
 	return officePreviewState{Supported: false}
 }
 
-func (h *officePreviewHost) Render(c *ui.Context, _ officePreviewRequest) officePreviewState {
-	if c != nil {
-		ui.Box(c).Fill()
-	}
-	return officePreviewState{Supported: false}
+func (h *officePreviewHost) EnsureTarget(_ officePreviewRequest) {}
+
+func (h *officePreviewHost) MountStage() {
+	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill))
 }
 
 func (h *officePreviewHost) Reload() {}

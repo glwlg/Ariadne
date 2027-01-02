@@ -3,7 +3,6 @@
 package workdocs
 
 import (
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -13,6 +12,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// workspaceWatcher watches a Windows workspace root via a single ReadDirectoryChangesW
+// handle. Unlike mygo.WatchFiles (whose initial snapshot uses os.Root.Lstat -> NtCreateFile
+// with FILE_GENERIC_READ and triggers OneDrive Files On-Demand cloud downloads),
+// ReadDirectoryChangesW NEVER opens or stats individual files and is 100% cloud-placeholder safe.
 type workspaceWatcher struct {
 	wsID      string
 	rootPath  string
@@ -61,7 +64,7 @@ func (w *workspaceWatcher) Stop() {
 func (w *workspaceWatcher) run(s *Service) {
 	defer close(w.doneCh)
 
-	rootPtr, err := windows.UTF16PtrFromString(w.rootPath)
+	rootPtr, err := windows.UTF16PtrFromString(winLongPath(w.rootPath))
 	if err != nil {
 		return
 	}
@@ -141,7 +144,7 @@ func (w *workspaceWatcher) run(s *Service) {
 			if nameLen > 0 {
 				nameSlice := unsafe.Slice(&info.FileName, nameLen)
 				rel := normalizeRelPath(syscall.UTF16ToString(nameSlice))
-				if rel != "" && !isIgnoredWatchRel(rel) {
+				if rel != "" && !isIgnoredWatchRel(rel) && !s.isPathExcluded(w.wsID, rel) {
 					s.queueWatchPath(w.wsID, rel)
 				}
 			}
@@ -151,22 +154,4 @@ func (w *workspaceWatcher) run(s *Service) {
 			offset += info.NextEntryOffset
 		}
 	}
-}
-
-func isIgnoredWatchRel(rel string) bool {
-	parts := strings.Split(rel, "/")
-	for i, part := range parts {
-		if i < len(parts)-1 && shouldSkipIndexDir(part) {
-			return true
-		}
-	}
-	base := filepath.Base(rel)
-	if strings.HasPrefix(base, "~$") || strings.HasPrefix(base, ".") {
-		return true
-	}
-	lower := strings.ToLower(base)
-	if strings.HasSuffix(lower, ".tmp") || strings.HasSuffix(lower, ".part") || strings.HasSuffix(lower, ".crdownload") || lower == "desktop.ini" || lower == "thumbs.db" {
-		return true
-	}
-	return false
 }

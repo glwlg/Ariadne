@@ -242,6 +242,7 @@ func (s *Service) migrateMovedDoc(ws Workspace, oldDoc Document, newRel, newFull
 	s.docs[newID] = next
 	s.recountWorkspaceDocsLocked()
 	s.mu.Unlock()
+	s.invalidateHitDocsCache()
 
 	_ = s.withDB(func(conn *sqlite.Conn) error {
 		if oldDoc.ID != newID {
@@ -292,6 +293,7 @@ func (s *Service) DeleteDocumentToRecycleBin(docID string) error {
 	delete(s.docs, docID)
 	s.recountWorkspaceDocsLocked()
 	s.mu.Unlock()
+	s.invalidateHitDocsCache()
 	_ = s.withDB(func(conn *sqlite.Conn) error {
 		return sqlitex.Execute(conn, `DELETE FROM wd_documents WHERE id = ?1;`, &sqlitex.ExecOptions{Args: []any{docID}})
 	})
@@ -363,7 +365,9 @@ func (s *Service) BatchOCRDirectory(workspaceID, dirRel string) (processed int, 
 		if workspaceID != "" && d.WorkspaceID != workspaceID {
 			continue
 		}
-		if d.Kind != KindImage || d.CloudOnly || d.OCRIndexed {
+		isImageTarget := d.Kind == KindImage
+		isScannedPDFTarget := d.Kind == KindPDF && strings.TrimSpace(d.ExtractedText) == ""
+		if (!isImageTarget && !isScannedPDFTarget) || d.CloudOnly || d.OCRIndexed {
 			continue
 		}
 		if normDir != "" && d.DirRel != normDir && !strings.HasPrefix(d.DirRel, normDir+"/") {
@@ -577,6 +581,7 @@ func (s *Service) ExcludeDirectory(workspaceID, relPath string) error {
 	}
 	s.recountWorkspaceDocsLocked()
 	s.mu.Unlock()
+	s.invalidateHitDocsCache()
 
 	if err := s.persistConfigValue("excluded_dirs", excludedSnap); err != nil {
 		return err
@@ -775,6 +780,7 @@ func (s *Service) MoveFolder(workspaceID, srcDirRel, targetParentRel string) (st
 	}
 	s.recountWorkspaceDocsLocked()
 	s.mu.Unlock()
+	s.invalidateHitDocsCache()
 
 	_ = s.withDB(func(conn *sqlite.Conn) error {
 		return appdb.Immediate(conn, func() error {

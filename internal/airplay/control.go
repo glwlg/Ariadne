@@ -26,10 +26,11 @@ type ControlStatus struct {
 }
 
 type controlProcess struct {
-	cmd     *exec.Cmd
-	done    chan struct{}
-	started time.Time
-	err     error
+	cmd      *exec.Cmd
+	done     chan struct{}
+	started  time.Time
+	stopping bool
+	err      error
 }
 
 func (s *Service) controlStatus(installed bool) ControlStatus {
@@ -43,10 +44,14 @@ func (s *Service) controlStatus(installed bool) ControlStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.controlProcess != nil {
-		if time.Since(s.controlProcess.started) < 5*time.Second && errors.Is(err, os.ErrNotExist) {
-			return ControlStatus{Phase: "starting", Running: true, ProcessID: s.controlProcess.cmd.Process.Pid}
+		pid := 0
+		if s.controlProcess.cmd != nil && s.controlProcess.cmd.Process != nil {
+			pid = s.controlProcess.cmd.Process.Pid
 		}
-		return ControlStatus{Phase: "unavailable", Running: true, ProcessID: s.controlProcess.cmd.Process.Pid,
+		if time.Since(s.controlProcess.started) < 5*time.Second && errors.Is(err, os.ErrNotExist) {
+			return ControlStatus{Phase: "starting", Running: true, ProcessID: pid}
+		}
+		return ControlStatus{Phase: "unavailable", Running: true, ProcessID: pid,
 			LastError: "无法读取手机控制状态：" + err.Error()}
 	}
 	if s.controlError != "" {
@@ -69,6 +74,9 @@ func (s *Service) OpenControl() contracts.ActionResult {
 }
 
 func (s *Service) startControlLocked(background bool) contracts.ActionResult {
+	if s.unsupportedPlatform {
+		return contracts.ActionResult{Message: unsupportedPlatformMsg}
+	}
 	if background {
 		s.mu.Lock()
 		running := s.controlProcess != nil
@@ -94,7 +102,11 @@ func (s *Service) startControlLocked(background bool) contracts.ActionResult {
 		s.mu.Lock()
 		s.controlError = "打开手机控制失败：" + err.Error()
 		s.mu.Unlock()
+		s.notifyStatusChange()
 		return contracts.ActionResult{Message: "打开手机控制失败：" + err.Error()}
+	}
+	if cmd.Process != nil {
+		_ = s.job.Assign(cmd.Process.Pid)
 	}
 	p := &controlProcess{cmd: cmd, done: make(chan struct{}), started: time.Now()}
 	s.mu.Lock()
@@ -103,18 +115,21 @@ func (s *Service) startControlLocked(background bool) contracts.ActionResult {
 		s.controlError = ""
 	}
 	s.mu.Unlock()
+	s.notifyStatusChange()
+
 	go func() {
 		err := cmd.Wait()
 		s.mu.Lock()
 		p.err = err
 		if s.controlProcess == p {
 			s.controlProcess = nil
-			if err != nil {
+			if !p.stopping && err != nil {
 				s.controlError = "手机控制组件已退出：" + err.Error()
 			}
 		}
 		close(p.done)
 		s.mu.Unlock()
+		s.notifyStatusChange()
 	}()
 	// A second invocation activates the existing control window and exits normally.
 	select {
@@ -125,6 +140,26 @@ func (s *Service) startControlLocked(background bool) contracts.ActionResult {
 	case <-time.After(300 * time.Millisecond):
 	}
 	return contracts.ActionResult{OK: true, Message: "手机控制已启动，已连接的手机会自动恢复控制；关闭控制窗口后仍可操作投屏。"}
+}
+
+func (s *Service) stopControlLocked() error {
+	s.mu.Lock()
+	p := s.controlProcess
+	if p == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	p.stopping = true
+	s.controlError = ""
+	s.mu.Unlock()
+
+	if err := gracefulStopProcess(p.cmd, p.done, defaultGracefulStopDelay); err != nil {
+		s.mu.Lock()
+		p.stopping = false
+		s.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 func (s *Service) Diagnostics() (string, error) {

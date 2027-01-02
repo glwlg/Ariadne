@@ -2,19 +2,95 @@ package mygolauncher
 
 import (
 	"strings"
+	"sync"
 	"unicode"
 
+	"fancun/internal/mygoui"
 	"fancun/internal/pinyin"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
+
+const highlightSpanCacheLimit = 512
+
+type highlightCacheKey struct {
+	title    string
+	query    string
+	useToken bool
+	dark     bool
+	normal   s.Color
+	accent   s.Color
+}
+
+type highlightSpanCache struct {
+	mu    sync.RWMutex
+	items map[highlightCacheKey][]ui.Span
+	order []highlightCacheKey
+}
+
+var defaultHighlightCache = &highlightSpanCache{
+	items: make(map[highlightCacheKey][]ui.Span, 64),
+}
+
+func (c *highlightSpanCache) get(key highlightCacheKey) ([]ui.Span, bool) {
+	c.mu.RLock()
+	spans, ok := c.items[key]
+	c.mu.RUnlock()
+	return spans, ok
+}
+
+func (c *highlightSpanCache) set(key highlightCacheKey, spans []ui.Span) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.items[key]; exists {
+		c.items[key] = spans
+		return
+	}
+	if len(c.order) >= highlightSpanCacheLimit {
+		evict := c.order[0]
+		c.order = c.order[1:]
+		delete(c.items, evict)
+	}
+	c.order = append(c.order, key)
+	c.items[key] = spans
+}
 
 // highlightTitleSpans splits title into normal and highlighted spans matching any
 // space-separated query token via case-insensitive literal match OR CJK pinyin-initial match.
-// Returns nil when no characters matched (caller can render plain ui.Text).
-func highlightTitleSpans(title string, query string, tk *theme.Tokens) []ui.Span {
-	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
+// Results are cached in a bounded thread-safe cache. Returns nil when no characters matched.
+func highlightTitleSpans(title string, query string, tk *mygoui.ThemeTokens) []ui.Span {
+	trimmedQuery := strings.ToLower(strings.TrimSpace(query))
+	if trimmedQuery == "" || title == "" {
+		return nil
+	}
+
+	normalColor := s.Palette.Text
+	accentColor := s.Palette.Accent
+	key := highlightCacheKey{
+		title: title,
+		query: trimmedQuery,
+	}
+	if tk != nil {
+		normalColor = tk.Text
+		accentColor = tk.Primary
+		key.useToken = true
+		key.dark = tk.Dark
+		key.normal = normalColor
+		key.accent = accentColor
+	}
+
+	if cached, ok := defaultHighlightCache.get(key); ok {
+		return cached
+	}
+
+	spans := computeHighlightTitleSpans(title, trimmedQuery, normalColor, accentColor)
+	defaultHighlightCache.set(key, spans)
+	return spans
+}
+
+func computeHighlightTitleSpans(title string, normalizedQuery string, normalColor, accentColor s.Color) []ui.Span {
+	tokens := strings.Fields(normalizedQuery)
 	if len(tokens) == 0 || title == "" {
 		return nil
 	}
@@ -96,12 +172,8 @@ func highlightTitleSpans(title string, query string, tk *theme.Tokens) []ui.Span
 		return nil
 	}
 
-	normalColor := ui.Hex("#111827")
-	accentColor := ui.Hex("#2563EB")
-	if tk != nil {
-		normalColor = tk.Text
-		accentColor = tk.Primary
-	}
+	normalStyle := s.Of(s.TextColor(normalColor), s.FontWeight(s.Semibold))
+	accentStyle := s.Of(s.TextColor(accentColor), s.FontWeight(s.Bold))
 
 	spans := make([]ui.Span, 0, 8)
 	start := 0
@@ -111,16 +183,13 @@ func highlightTitleSpans(title string, query string, tk *theme.Tokens) []ui.Span
 		for end < len(runes) && marked[end] == isHit {
 			end++
 		}
-		col := normalColor
-		weight := 600
+		attr := normalStyle
 		if isHit {
-			col = accentColor
-			weight = 700
+			attr = accentStyle
 		}
 		spans = append(spans, ui.Span{
-			Text:   string(runes[start:end]),
-			Color:  col,
-			Weight: weight,
+			Text:  string(runes[start:end]),
+			Style: attr,
 		})
 		start = end
 	}

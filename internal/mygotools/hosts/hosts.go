@@ -8,17 +8,12 @@ import (
 
 	hostsservice "fancun/internal/hosts"
 	"fancun/internal/mygoui"
+	"fancun/internal/mygoui/lucide"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/choice"
-	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/feedback"
-	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/layout"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
+	"github.com/egoist/mygo/ui/editor"
 )
 
 const armedTimeout = 5 * time.Second
@@ -29,74 +24,176 @@ type Deps struct {
 	CopyText func(string) bool
 }
 
-// NewView constructs the MyGo + Lobe UI view for the Hosts Manager window.
+// NewView constructs the retained mygo 1.0 UI view for the Hosts Manager window.
 func NewView(deps Deps) (content mygo.Content, bindWindow func(*mygo.Window), refresh func(), cleanup func()) {
 	ctrl := newController(deps)
 	return ui.View(ctrl.render), ctrl.bindWindow, ctrl.reload, ctrl.cleanup
 }
 
-type renderSnapshot struct {
-	status        hostsservice.Status
-	profiles      []hostsservice.Profile
-	selectedID    string
-	selected      hostsservice.Profile
-	hasSelection  bool
-	busy          bool
-	busyOp        string
-	deleteArmedID string
-	applyArmed    bool
-	rollbackArmed bool
-	showPreview   bool
-	lastPreview   *hostsservice.ApplyPreview
-	previewSum    string
-	previewDetail string
+type diagSummary struct {
+	Errors   int
+	Warnings int
+	Summary  string
 }
 
 type controller struct {
 	deps   Deps
 	toasts mygoui.ToastQueue
 
-	mu            sync.Mutex
-	win           *mygo.Window
-	closed        bool
-	status        hostsservice.Status
-	profiles      []hostsservice.Profile
-	selectedID    string
-	draftTitle    string
-	draftURL      string
-	draftContent  string
-	draftEnabled  bool
-	draftSyncGen  uint64
-	busy          bool
-	busyOp        string
-	deleteArmedID string
-	applyArmed    bool
-	rollbackArmed bool
-	showPreview   bool
-	lastPreview   *hostsservice.ApplyPreview
-	previewSum    string
-	previewDetail string
+	mu     sync.Mutex
+	win    *mygo.Window
+	ctx    *ui.Context
+	closed bool
 
-	deleteTimer   *time.Timer
-	applyTimer    *time.Timer
-	rollbackTimer *time.Timer
+	deleteTimer        *time.Timer
+	applyTimer         *time.Timer
+	rollbackTimer      *time.Timer
+	backupRollbackTm   *time.Timer
+	edSyncing          bool
+	lastPreviewDetail  string
+	lastPreviewSummary string
 
-	// UI-thread-only state bound to MyGo widgets.
-	uiSearch     string
-	uiTitle      string
-	uiURL        string
-	uiContent    string
-	uiEnabled    bool
-	uiSyncGen    uint64
-	uiRowEnabled map[string]*bool
+	// Reactive signals (mutated only on UI thread or before mount)
+	statusSig              *ui.Signal[hostsservice.Status]
+	profilesSig            *ui.Signal[[]hostsservice.Profile]
+	backupsSig             *ui.Signal[[]hostsservice.Backup]
+	selectedIDSig          *ui.Signal[string]
+	searchSig              *ui.Signal[string]
+	sidebarWidthSig        *ui.Signal[float32]
+	draftTitleSig          *ui.Signal[string]
+	draftURLSig            *ui.Signal[string]
+	draftContentSig        *ui.Signal[string]
+	draftEnabledSig        *ui.Signal[bool]
+	dirtySig               *ui.Signal[bool]
+	diagSig                *ui.Signal[diagSummary]
+	busySig                *ui.Signal[bool]
+	busyOpSig              *ui.Signal[string]
+	deleteArmedIDSig       *ui.Signal[string]
+	applyArmedSig          *ui.Signal[bool]
+	rollbackArmedSig       *ui.Signal[bool]
+	showPreviewSig         *ui.Signal[bool]
+	previewSig             *ui.Signal[*hostsservice.ApplyPreview]
+	diffLayoutSig          *ui.Signal[editor.DiffLayout]
+	diffExpandedSig        *ui.Signal[bool]
+	showBackupsSig         *ui.Signal[bool]
+	selectedBackupIDSig    *ui.Signal[int64]
+	backupRollbackArmedSig *ui.Signal[int64]
+	unsavedDialogOpenSig   *ui.Signal[bool]
+	pendingSelectIDSig     *ui.Signal[string]
+
+	// Code editor & native diff viewers
+	edBuf          *editor.Buffer
+	edState        *editor.State
+	previewOldBuf  *editor.Buffer
+	previewNewBuf  *editor.Buffer
+	previewDiff    *editor.DiffState
+	backupOldBuf   *editor.Buffer
+	backupNewBuf   *editor.Buffer
+	backupDiff     *editor.DiffState
+	edOffEdit      func()
 }
 
 func newController(deps Deps) *controller {
-	c := &controller{
-		deps:         deps,
-		uiRowEnabled: make(map[string]*bool),
+	edBuf := editor.NewBuffer("")
+	edBuf.SetLanguage(hostsLanguage())
+	edState := &editor.State{
+		Buffer:          edBuf,
+		Font:            editor.Font{Family: mygoui.MonoFont, Size: 12.5},
+		LineHeight:      1.55,
+		LineNumbers:     editor.LineNumbersOn,
+		GutterDigits:    3,
+		NoFolding:       true,
+		NoIndentGuides:  true,
+		NoStickyScroll:  true,
+		NoScrollPastEnd: true,
+		Placeholder:     "127.0.0.1 example.local",
+		Label:           "Hosts 内容编辑器",
 	}
-	c.reload()
+
+	previewOldBuf := editor.NewBuffer("")
+	previewOldBuf.SetLanguage(hostsLanguage())
+	previewNewBuf := editor.NewBuffer("")
+	previewNewBuf.SetLanguage(hostsLanguage())
+	previewDiff := &editor.DiffState{
+		Old:          previewOldBuf,
+		New:          previewNewBuf,
+		Layout:       editor.DiffSplit,
+		Inline:       editor.DiffInlineWordAlt,
+		ContextLines: 3,
+		Font:         editor.Font{Family: mygoui.MonoFont, Size: 12},
+		LineHeight:   1.5,
+	}
+
+	backupOldBuf := editor.NewBuffer("")
+	backupOldBuf.SetLanguage(hostsLanguage())
+	backupNewBuf := editor.NewBuffer("")
+	backupNewBuf.SetLanguage(hostsLanguage())
+	backupDiff := &editor.DiffState{
+		Old:          backupOldBuf,
+		New:          backupNewBuf,
+		Layout:       editor.DiffSplit,
+		Inline:       editor.DiffInlineWordAlt,
+		ContextLines: 3,
+		Font:         editor.Font{Family: mygoui.MonoFont, Size: 12},
+		LineHeight:   1.5,
+	}
+
+	c := &controller{
+		deps:                   deps,
+		statusSig:              ui.NewSignalFunc(hostsservice.Status{}, nil),
+		profilesSig:            ui.NewSignalFunc([]hostsservice.Profile(nil), nil),
+		backupsSig:             ui.NewSignalFunc([]hostsservice.Backup(nil), nil),
+		selectedIDSig:          ui.NewSignal(""),
+		searchSig:              ui.NewSignal(""),
+		sidebarWidthSig:        ui.NewSignal[float32](284),
+		draftTitleSig:          ui.NewSignal(""),
+		draftURLSig:            ui.NewSignal(""),
+		draftContentSig:        ui.NewSignal(""),
+		draftEnabledSig:        ui.NewSignal(false),
+		dirtySig:               ui.NewSignal(false),
+		diagSig:                ui.NewSignal(diagSummary{Summary: "语法正常"}),
+		busySig:                ui.NewSignal(false),
+		busyOpSig:              ui.NewSignal(""),
+		deleteArmedIDSig:       ui.NewSignal(""),
+		applyArmedSig:          ui.NewSignal(false),
+		rollbackArmedSig:       ui.NewSignal(false),
+		showPreviewSig:         ui.NewSignal(false),
+		previewSig:             ui.NewSignalFunc[*hostsservice.ApplyPreview](nil, nil),
+		diffLayoutSig:          ui.NewSignal(editor.DiffSplit),
+		diffExpandedSig:        ui.NewSignal(false),
+		showBackupsSig:         ui.NewSignal(false),
+		selectedBackupIDSig:    ui.NewSignal[int64](0),
+		backupRollbackArmedSig: ui.NewSignal[int64](0),
+		unsavedDialogOpenSig:   ui.NewSignal(false),
+		pendingSelectIDSig:     ui.NewSignal(""),
+		edBuf:                  edBuf,
+		edState:                edState,
+		previewOldBuf:          previewOldBuf,
+		previewNewBuf:          previewNewBuf,
+		previewDiff:            previewDiff,
+		backupOldBuf:           backupOldBuf,
+		backupNewBuf:           backupNewBuf,
+		backupDiff:             backupDiff,
+	}
+
+	c.edOffEdit = edBuf.OnEdit(func(_, next editor.Snapshot, _ []editor.Change) {
+		c.mu.Lock()
+		syncing := c.edSyncing
+		c.mu.Unlock()
+		if syncing {
+			return
+		}
+		text := next.String()
+		c.postUI(func() {
+			if c.draftContentSig.Peek() == text {
+				return
+			}
+			c.draftContentSig.Set(text)
+			c.onDraftChangedUI()
+		})
+	})
+
+	c.reloadSync()
 	return c
 }
 
@@ -115,7 +212,10 @@ func (c *controller) cleanup() {
 	c.mu.Lock()
 	c.closed = true
 	c.win = nil
-	for _, t := range []*time.Timer{c.deleteTimer, c.applyTimer, c.rollbackTimer} {
+	c.ctx = nil
+	offEdit := c.edOffEdit
+	c.edOffEdit = nil
+	for _, t := range []*time.Timer{c.deleteTimer, c.applyTimer, c.rollbackTimer, c.backupRollbackTm} {
 		if t != nil {
 			t.Stop()
 		}
@@ -123,10 +223,11 @@ func (c *controller) cleanup() {
 	c.deleteTimer = nil
 	c.applyTimer = nil
 	c.rollbackTimer = nil
-	c.deleteArmedID = ""
-	c.applyArmed = false
-	c.rollbackArmed = false
+	c.backupRollbackTm = nil
 	c.mu.Unlock()
+	if offEdit != nil {
+		offEdit()
+	}
 }
 
 func (c *controller) window() *mygo.Window {
@@ -138,97 +239,305 @@ func (c *controller) window() *mygo.Window {
 	return c.win
 }
 
-func (c *controller) invalidate() {
-	mygoui.Invalidate(c.window())
+func (c *controller) postUI(fn func()) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	ctx := c.ctx
+	c.mu.Unlock()
+	if ctx != nil {
+		ctx.Post(fn)
+		return
+	}
+	fn()
 }
 
-func (c *controller) notifyInfo(msg string) {
-	c.toasts.Info(c.window(), msg)
-}
-
-func (c *controller) notifySuccess(msg string) {
-	c.toasts.Success(c.window(), msg)
-}
-
-func (c *controller) notifyWarning(msg string) {
-	c.toasts.Warning(c.window(), msg)
-}
-
-func (c *controller) notifyError(msg string) {
-	c.toasts.Error(c.window(), msg)
-}
+func (c *controller) notifyInfo(msg string)    { c.toasts.Info(c.window(), msg) }
+func (c *controller) notifySuccess(msg string) { c.toasts.Success(c.window(), msg) }
+func (c *controller) notifyWarning(msg string) { c.toasts.Warning(c.window(), msg) }
+func (c *controller) notifyError(msg string)   { c.toasts.Error(c.window(), msg) }
 
 func (c *controller) reload() {
-	c.clearArmedFlags()
+	c.postUI(func() {
+		c.reloadSync()
+	})
+}
+
+func (c *controller) reloadSync() {
+	c.clearArmedFlagsUI()
 	if c.deps.Hosts == nil {
-		c.mu.Lock()
-		c.status = hostsservice.Status{}
-		c.profiles = nil
-		c.selectedID = ""
-		c.syncDraftLocked(hostsservice.Profile{}, false)
-		c.mu.Unlock()
-		c.invalidate()
+		c.statusSig.Set(hostsservice.Status{})
+		c.profilesSig.Set(nil)
+		c.backupsSig.Set(nil)
+		c.selectedIDSig.Set("")
+		c.syncDraftToProfileUI(hostsservice.Profile{}, false)
 		return
 	}
 	status := c.deps.Hosts.Status()
-	c.applyStatus(status, "")
+	backups := c.deps.Hosts.ListBackups()
+	c.applyStatusUI(status, "", backups)
 }
 
-func (c *controller) applyStatus(status hostsservice.Status, preferredID string) {
-	c.mu.Lock()
-	c.status = status
-	c.profiles = append([]hostsservice.Profile(nil), status.Profiles...)
+func (c *controller) applyStatusUI(status hostsservice.Status, preferredID string, backups []hostsservice.Backup) {
+	profiles := append([]hostsservice.Profile(nil), status.Profiles...)
 	targetID := strings.TrimSpace(preferredID)
 	if targetID == "" {
-		targetID = c.selectedID
+		targetID = c.selectedIDSig.Peek()
 	}
 	var chosen hostsservice.Profile
 	found := false
-	for _, p := range c.profiles {
+	for _, p := range profiles {
 		if p.ID == targetID {
 			chosen = p
 			found = true
 			break
 		}
 	}
-	if !found && len(c.profiles) > 0 {
-		chosen = c.profiles[0]
+	if !found && len(profiles) > 0 {
+		chosen = profiles[0]
 		found = true
 	}
+
+	c.statusSig.Set(status)
+	c.profilesSig.Set(profiles)
+	c.backupsSig.Set(backups)
 	if found {
-		c.selectedID = chosen.ID
+		c.selectedIDSig.Set(chosen.ID)
 	} else {
-		c.selectedID = ""
+		c.selectedIDSig.Set("")
 	}
-	c.syncDraftLocked(chosen, found)
-	c.mu.Unlock()
-	c.invalidate()
+	c.syncDraftToProfileUI(chosen, found)
+	if c.showBackupsSig.Peek() {
+		c.syncSelectedBackupDiffUI()
+	}
 }
 
-func (c *controller) syncDraftLocked(p hostsservice.Profile, ok bool) {
+func (c *controller) syncDraftToProfileUI(p hostsservice.Profile, ok bool) {
 	if !ok {
-		c.draftTitle = ""
-		c.draftURL = ""
-		c.draftContent = ""
-		c.draftEnabled = false
-	} else {
-		c.draftTitle = p.Title
-		c.draftURL = p.URL
-		c.draftContent = p.Content
-		c.draftEnabled = p.Enabled
+		c.draftTitleSig.Set("")
+		c.draftURLSig.Set("")
+		c.draftContentSig.Set("")
+		c.draftEnabledSig.Set(false)
+		c.resetEditorBufferUI("", true)
+		c.dirtySig.Set(false)
+		c.updateDiagnosticsUI()
+		return
 	}
-	c.draftSyncGen++
+	c.draftTitleSig.Set(p.Title)
+	c.draftURLSig.Set(p.URL)
+	c.draftContentSig.Set(p.Content)
+	c.draftEnabledSig.Set(p.Enabled)
+	c.resetEditorBufferUI(p.Content, p.System || c.busySig.Peek())
+	c.dirtySig.Set(false)
+	c.updateDiagnosticsUI()
+}
+
+func (c *controller) resetEditorBufferUI(content string, readOnly bool) {
+	c.mu.Lock()
+	c.edSyncing = true
+	c.mu.Unlock()
+	c.edBuf.Reset(content)
+	c.edBuf.MarkSaved()
+	c.mu.Lock()
+	c.edSyncing = false
+	c.mu.Unlock()
+
+	c.edState.ReadOnly = readOnly
+	c.edState.Refresh()
+}
+
+func (c *controller) selectedProfileUI() (hostsservice.Profile, bool) {
+	id := c.selectedIDSig.Peek()
+	for _, p := range c.profilesSig.Peek() {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return hostsservice.Profile{}, false
+}
+
+func (c *controller) currentSelectedID() string {
+	return c.selectedIDSig.Peek()
+}
+
+func (c *controller) currentDraft() (hostsservice.Profile, bool) {
+	sel, ok := c.selectedProfileUI()
+	if !ok {
+		return hostsservice.Profile{}, false
+	}
+	draft := sel
+	if !draft.System {
+		draft.Title = strings.TrimSpace(c.draftTitleSig.Peek())
+		draft.URL = strings.TrimSpace(c.draftURLSig.Peek())
+		draft.Content = c.draftContentSig.Peek()
+		draft.Enabled = c.draftEnabledSig.Peek()
+		if draft.URL != "" {
+			draft.Type = "remote"
+		} else {
+			draft.Type = "local"
+		}
+	}
+	return draft, true
+}
+
+func (c *controller) isDraftModified() bool {
+	sel, ok := c.selectedProfileUI()
+	if !ok || sel.System {
+		return false
+	}
+	draft, _ := c.currentDraft()
+	return draft.Title != sel.Title ||
+		draft.URL != sel.URL ||
+		draft.Content != sel.Content ||
+		draft.Type != sel.Type ||
+		draft.Enabled != sel.Enabled
+}
+
+func (c *controller) onDraftChangedUI() {
+	c.dirtySig.Set(c.isDraftModified())
+	c.disarmApplyUI()
+	c.disarmRollbackUI()
+	c.updateDiagnosticsUI()
+}
+
+func (c *controller) setDraftTitle(v string) {
+	if c.draftTitleSig.Peek() == v {
+		return
+	}
+	c.draftTitleSig.Set(v)
+	c.onDraftChangedUI()
+}
+
+func (c *controller) setDraftURL(v string) {
+	if c.draftURLSig.Peek() == v {
+		return
+	}
+	c.draftURLSig.Set(v)
+	c.onDraftChangedUI()
+}
+
+func (c *controller) setDraftContent(v string) {
+	if c.draftContentSig.Peek() == v {
+		return
+	}
+	c.draftContentSig.Set(v)
+	sel, _ := c.selectedProfileUI()
+	c.resetEditorBufferUI(v, sel.System || c.busySig.Peek())
+	c.onDraftChangedUI()
+}
+
+func (c *controller) updateDiagnosticsUI() {
+	sel, ok := c.selectedProfileUI()
+	if !ok {
+		c.edState.SetDiagnostics(c.edBuf.Version(), nil)
+		c.diagSig.Set(diagSummary{Summary: "无内容"})
+		return
+	}
+	content := c.draftContentSig.Peek()
+	var peers []hostsservice.Profile
+	if !sel.System {
+		for _, p := range c.profilesSig.Peek() {
+			if p.ID == sel.ID {
+				continue
+			}
+			if p.System {
+				// Only compare against non-managed base lines of system hosts so active profile isn't compared against itself.
+				base := stripSystemManagedForPeers(p.Content)
+				if strings.TrimSpace(base) != "" {
+					peers = append(peers, hostsservice.Profile{ID: p.ID, Title: p.Title, Content: base})
+				}
+				continue
+			}
+			if p.Enabled {
+				peers = append(peers, p)
+			}
+		}
+	}
+	rawDiags := hostsservice.DiagnoseProfile(content, peers)
+	edDiags := make([]editor.Diagnostic, 0, len(rawDiags))
+	errCount := 0
+	warnCount := 0
+	lineCount := c.edBuf.LineCount()
+	for _, d := range rawDiags {
+		if d.Line < 0 || d.Line >= lineCount {
+			continue
+		}
+		sev := editor.SeverityWarning
+		if d.Severity == hostsservice.DiagnosticError {
+			sev = editor.SeverityError
+			errCount++
+		} else {
+			warnCount++
+		}
+		startOff := c.edBuf.Offset(editor.Pos{Line: d.Line, Col: d.StartCol})
+		endOff := c.edBuf.Offset(editor.Pos{Line: d.Line, Col: d.EndCol})
+		if endOff <= startOff {
+			endOff = startOff + 1
+		}
+		edDiags = append(edDiags, editor.Diagnostic{
+			Start:    startOff,
+			End:      endOff,
+			Severity: sev,
+			Message:  d.Message,
+			Source:   "hosts",
+		})
+	}
+	c.edState.SetDiagnostics(c.edBuf.Version(), edDiags)
+	summary := "语法正常"
+	switch {
+	case errCount > 0 && warnCount > 0:
+		summary = fmt.Sprintf("%d 处语法错误 · %d 处告警", errCount, warnCount)
+	case errCount > 0:
+		summary = fmt.Sprintf("%d 处语法错误", errCount)
+	case warnCount > 0:
+		summary = fmt.Sprintf("%d 处冲突/告警", warnCount)
+	}
+	c.diagSig.Set(diagSummary{Errors: errCount, Warnings: warnCount, Summary: summary})
+}
+
+func stripSystemManagedForPeers(content string) string {
+	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n"), "\n")
+	var out []string
+	inManaged := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == markerFancunStart || trimmed == markerLegacyStart {
+			inManaged = true
+			continue
+		}
+		if trimmed == markerFancunEnd || trimmed == markerLegacyEnd {
+			inManaged = false
+			continue
+		}
+		if !inManaged {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// requestSelectProfile warns before discarding unsaved edits when switching profiles.
+func (c *controller) requestSelectProfile(id string) {
+	if id == "" || id == c.selectedIDSig.Peek() {
+		return
+	}
+	if c.isDraftModified() {
+		c.pendingSelectIDSig.Set(id)
+		c.unsavedDialogOpenSig.Set(true)
+		return
+	}
+	c.selectProfile(id)
 }
 
 func (c *controller) selectProfile(id string) {
-	c.mu.Lock()
-	if id == "" || id == c.selectedID {
-		c.mu.Unlock()
+	if id == "" || id == c.selectedIDSig.Peek() {
 		return
 	}
 	var chosen hostsservice.Profile
 	found := false
-	for _, p := range c.profiles {
+	for _, p := range c.profilesSig.Peek() {
 		if p.ID == id {
 			chosen = p
 			found = true
@@ -236,107 +545,42 @@ func (c *controller) selectProfile(id string) {
 		}
 	}
 	if !found {
-		c.mu.Unlock()
 		return
 	}
-	c.selectedID = chosen.ID
-	c.syncDraftLocked(chosen, true)
-	c.mu.Unlock()
-
-	c.clearArmedFlags()
-	c.invalidate()
-}
-
-func (c *controller) syncDraftFromUI() {
-	c.mu.Lock()
-	changed := c.draftTitle != c.uiTitle || c.draftURL != c.uiURL || c.draftContent != c.uiContent
-	c.draftTitle = c.uiTitle
-	c.draftURL = c.uiURL
-	c.draftContent = c.uiContent
-	c.mu.Unlock()
-	if changed {
-		c.disarmApply()
-		c.disarmRollback()
-	}
-}
-
-func (c *controller) setDraftTitle(v string) {
-	c.mu.Lock()
-	changed := c.draftTitle != v
-	c.draftTitle = v
-	c.draftSyncGen++
-	c.mu.Unlock()
-	if changed {
-		c.disarmApply()
-		c.disarmRollback()
-		c.invalidate()
-	}
-}
-
-func (c *controller) setDraftURL(v string) {
-	c.mu.Lock()
-	changed := c.draftURL != v
-	c.draftURL = v
-	c.draftSyncGen++
-	c.mu.Unlock()
-	if changed {
-		c.disarmApply()
-		c.disarmRollback()
-		c.invalidate()
-	}
-}
-
-func (c *controller) setDraftContent(v string) {
-	c.mu.Lock()
-	changed := c.draftContent != v
-	c.draftContent = v
-	c.draftSyncGen++
-	c.mu.Unlock()
-	if changed {
-		c.disarmApply()
-		c.disarmRollback()
-		c.invalidate()
-	}
+	c.selectedIDSig.Set(chosen.ID)
+	c.syncDraftToProfileUI(chosen, true)
+	c.clearArmedFlagsUI()
 }
 
 func (c *controller) handleEnabledToggled(next bool) {
-	c.mu.Lock()
-	sel, ok := c.selectedProfileLocked()
-	busy := c.busy
-	c.mu.Unlock()
-	if !ok || sel.System || busy || c.deps.Hosts == nil {
+	sel, ok := c.selectedProfileUI()
+	if !ok || sel.System || c.busySig.Peek() || c.deps.Hosts == nil {
 		return
 	}
 	c.toggleProfileEnabled(sel.ID, next)
 }
 
 func (c *controller) toggleProfileEnabled(id string, next bool) {
-	if c.deps.Hosts == nil || id == "" {
-		return
-	}
-	c.mu.Lock()
-	if c.busy {
-		c.mu.Unlock()
+	if c.deps.Hosts == nil || id == "" || c.busySig.Peek() {
 		return
 	}
 	var target hostsservice.Profile
 	found := false
-	for _, p := range c.profiles {
+	for _, p := range c.profilesSig.Peek() {
 		if p.ID == id {
 			target = p
 			found = true
 			break
 		}
 	}
-	isSelected := c.selectedID == id
-	c.mu.Unlock()
 	if !found || target.System || target.Enabled == next {
 		return
 	}
 
-	c.disarmApply()
-	c.disarmRollback()
+	c.disarmApplyUI()
+	c.disarmRollbackUI()
 
+	isSelected := c.selectedIDSig.Peek() == id
 	var status hostsservice.Status
 	label := target.Title
 	if isSelected {
@@ -352,12 +596,13 @@ func (c *controller) toggleProfileEnabled(id string, next bool) {
 		status = c.deps.Hosts.SetEnabled(id, next)
 	}
 
+	backups := c.deps.Hosts.ListBackups()
 	if status.LastSaveError != "" {
 		c.notifyError("切换状态失败: " + status.LastSaveError)
-		c.applyStatus(status, c.currentSelectedID())
+		c.applyStatusUI(status, c.selectedIDSig.Peek(), backups)
 		return
 	}
-	c.applyStatus(status, c.currentSelectedID())
+	c.applyStatusUI(status, c.selectedIDSig.Peek(), backups)
 	if next {
 		c.notifySuccess("已启用配置：" + label)
 	} else {
@@ -366,17 +611,15 @@ func (c *controller) toggleProfileEnabled(id string, next bool) {
 }
 
 func (c *controller) createProfile() {
-	if c.deps.Hosts == nil {
+	if c.deps.Hosts == nil || c.busySig.Peek() {
 		return
 	}
-	c.clearArmedFlags()
+	c.clearArmedFlagsUI()
 
-	c.mu.Lock()
-	before := make(map[string]bool, len(c.profiles))
-	for _, p := range c.profiles {
+	before := make(map[string]bool)
+	for _, p := range c.profilesSig.Peek() {
 		before[p.ID] = true
 	}
-	c.mu.Unlock()
 
 	status := c.deps.Hosts.NewProfile()
 	if status.LastSaveError != "" {
@@ -391,45 +634,8 @@ func (c *controller) createProfile() {
 			break
 		}
 	}
-	c.applyStatus(status, createdID)
+	c.applyStatusUI(status, createdID, c.deps.Hosts.ListBackups())
 	c.notifySuccess("已新建 Hosts 配置")
-}
-
-func (c *controller) currentDraft() (hostsservice.Profile, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	sel, ok := c.selectedProfileLocked()
-	if !ok {
-		return hostsservice.Profile{}, false
-	}
-	draft := sel
-	if !draft.System {
-		draft.Title = strings.TrimSpace(c.draftTitle)
-		draft.URL = strings.TrimSpace(c.draftURL)
-		draft.Content = c.draftContent
-		draft.Enabled = c.draftEnabled
-		if draft.URL != "" {
-			draft.Type = "remote"
-		} else {
-			draft.Type = "local"
-		}
-	}
-	return draft, true
-}
-
-func (c *controller) isDraftModified() bool {
-	c.mu.Lock()
-	sel, ok := c.selectedProfileLocked()
-	c.mu.Unlock()
-	if !ok || sel.System {
-		return false
-	}
-	draft, _ := c.currentDraft()
-	return draft.Title != sel.Title ||
-		draft.URL != sel.URL ||
-		draft.Content != sel.Content ||
-		draft.Type != sel.Type ||
-		draft.Enabled != sel.Enabled
 }
 
 func (c *controller) saveDraft() bool {
@@ -449,45 +655,40 @@ func (c *controller) saveDraft() bool {
 		c.notifyError("保存失败: " + status.LastSaveError)
 		return false
 	}
-	c.applyStatus(status, draft.ID)
+	c.applyStatusUI(status, draft.ID, c.deps.Hosts.ListBackups())
 	c.notifySuccess("已保存配置：" + draft.Title)
 	return true
 }
 
 func (c *controller) deleteSelected() {
-	if c.deps.Hosts == nil {
+	if c.deps.Hosts == nil || c.busySig.Peek() {
 		return
 	}
-	c.mu.Lock()
-	sel, ok := c.selectedProfileLocked()
-	armedID := c.deleteArmedID
-	busy := c.busy
-	c.mu.Unlock()
-	if !ok || sel.System || busy {
+	sel, ok := c.selectedProfileUI()
+	if !ok || sel.System {
 		return
 	}
+	c.disarmApplyUI()
+	c.disarmRollbackUI()
 
-	c.disarmApply()
-	c.disarmRollback()
-
-	if armedID != sel.ID {
-		c.armDelete(sel.ID)
+	if c.deleteArmedIDSig.Peek() != sel.ID {
+		c.armDeleteUI(sel.ID)
 		c.notifyWarning("再次点击“确认删除”以移除配置：" + sel.Title)
 		return
 	}
-	c.disarmDelete()
+	c.disarmDeleteUI()
 
 	status := c.deps.Hosts.Remove(sel.ID)
 	if status.LastSaveError != "" {
 		c.notifyError("删除失败: " + status.LastSaveError)
 		return
 	}
-	c.applyStatus(status, "")
+	c.applyStatusUI(status, "", c.deps.Hosts.ListBackups())
 	c.notifySuccess("已删除配置：" + sel.Title)
 }
 
 func (c *controller) fetchRemoteAsync() {
-	if c.deps.Hosts == nil {
+	if c.deps.Hosts == nil || c.busySig.Peek() {
 		return
 	}
 	draft, ok := c.currentDraft()
@@ -502,17 +703,19 @@ func (c *controller) fetchRemoteAsync() {
 		return
 	}
 
-	c.setBusy(true, "fetch")
+	c.setBusyUI(true, "fetch")
 	go func(id string) {
 		status := c.deps.Hosts.FetchRemote(id)
-		c.setBusy(false, "fetch")
-		if status.LastRemoteError != "" {
-			c.applyStatus(status, id)
-			c.notifyError("拉取远程失败: " + status.LastRemoteError)
-			return
-		}
-		c.applyStatus(status, id)
-		c.notifySuccess("已拉取远程 Hosts 内容")
+		backups := c.deps.Hosts.ListBackups()
+		c.postUI(func() {
+			c.setBusyUI(false, "fetch")
+			c.applyStatusUI(status, id, backups)
+			if status.LastRemoteError != "" {
+				c.notifyError("拉取远程失败: " + status.LastRemoteError)
+				return
+			}
+			c.notifySuccess("已拉取远程 Hosts 内容")
+		})
 	}(draft.ID)
 }
 
@@ -520,14 +723,14 @@ func (c *controller) previewApply() bool {
 	if c.deps.Hosts == nil {
 		return false
 	}
-	c.disarmRollback()
+	c.disarmRollbackUI()
 	if c.isDraftModified() {
 		if !c.saveDraft() {
 			return false
 		}
 	}
 	preview := c.deps.Hosts.PreviewApply()
-	c.showPreviewResult(preview)
+	c.showPreviewResultUI(preview)
 	if preview.LastPreviewError != "" {
 		c.notifyError("生成预览失败: " + preview.LastPreviewError)
 		return false
@@ -541,89 +744,97 @@ func (c *controller) previewApply() bool {
 }
 
 func (c *controller) applyHosts() {
-	if c.deps.Hosts == nil {
+	if c.deps.Hosts == nil || c.busySig.Peek() {
 		return
 	}
-	c.disarmRollback()
+	c.disarmRollbackUI()
 	if c.isDraftModified() {
 		if !c.saveDraft() {
 			return
 		}
 	}
-
-	c.mu.Lock()
-	armed := c.applyArmed
-	busy := c.busy
-	c.mu.Unlock()
-	if busy {
-		return
-	}
-
-	if !armed {
+	if !c.applyArmedSig.Peek() {
 		preview := c.deps.Hosts.PreviewApply()
-		c.showPreviewResult(preview)
-		c.armApply()
+		c.showPreviewResultUI(preview)
+		c.armApplyUI()
 		c.notifyWarning("请检查生效预览，再次点击“确认写入系统 Hosts”以写入")
 		return
 	}
 
-	c.disarmApply()
-	c.setBusy(true, "apply")
+	c.disarmApplyUI()
+	c.setBusyUI(true, "apply")
+	selectedID := c.selectedIDSig.Peek()
 	go func() {
-		c.applyConfirmedSync()
+		res := c.deps.Hosts.ApplyEnabledProfiles(true)
+		status := c.deps.Hosts.Status()
+		backups := c.deps.Hosts.ListBackups()
+		c.postUI(func() {
+			c.finishApplyUI(res, status, backups, selectedID)
+		})
 	}()
 }
 
 func (c *controller) applyConfirmedSync() {
-	defer c.setBusy(false, "apply")
+	c.setBusyUI(true, "apply")
+	selectedID := c.selectedIDSig.Peek()
 	res := c.deps.Hosts.ApplyEnabledProfiles(true)
-	c.showPreviewResult(res.Preview)
+	status := c.deps.Hosts.Status()
+	backups := c.deps.Hosts.ListBackups()
+	c.finishApplyUI(res, status, backups, selectedID)
+}
+
+func (c *controller) finishApplyUI(res hostsservice.ApplyResult, status hostsservice.Status, backups []hostsservice.Backup, selectedID string) {
+	c.setBusyUI(false, "apply")
+	c.showPreviewResultUI(res.Preview)
+	c.applyStatusUI(status, selectedID, backups)
 	if res.OK {
-		c.applyStatus(c.deps.Hosts.Status(), c.currentSelectedID())
 		c.notifySuccess(res.Message)
 	} else {
 		msg := res.LastApplyError
 		if msg == "" {
 			msg = res.Message
 		}
-		c.applyStatus(c.deps.Hosts.Status(), c.currentSelectedID())
 		c.notifyError("写入失败: " + msg)
 	}
 }
 
 func (c *controller) rollbackHosts() {
-	if c.deps.Hosts == nil {
+	if c.deps.Hosts == nil || c.busySig.Peek() || !c.statusSig.Peek().CanRollback {
 		return
 	}
-	c.disarmApply()
-
-	c.mu.Lock()
-	armed := c.rollbackArmed
-	canRollback := c.status.CanRollback
-	busy := c.busy
-	c.mu.Unlock()
-	if busy || !canRollback {
-		return
-	}
-
-	if !armed {
-		c.armRollback()
+	c.disarmApplyUI()
+	if !c.rollbackArmedSig.Peek() {
+		c.armRollbackUI()
 		c.notifyWarning("再次点击“确认回滚备份”以恢复上次备份的系统 Hosts")
 		return
 	}
 
-	c.disarmRollback()
-	c.setBusy(true, "rollback")
+	c.disarmRollbackUI()
+	c.setBusyUI(true, "rollback")
+	selectedID := c.selectedIDSig.Peek()
 	go func() {
-		c.rollbackConfirmedSync()
+		res := c.deps.Hosts.RollbackHosts()
+		status := c.deps.Hosts.Status()
+		backups := c.deps.Hosts.ListBackups()
+		c.postUI(func() {
+			c.finishRollbackUI(res, status, backups, selectedID)
+		})
 	}()
 }
 
 func (c *controller) rollbackConfirmedSync() {
-	defer c.setBusy(false, "rollback")
+	c.setBusyUI(true, "rollback")
+	selectedID := c.selectedIDSig.Peek()
 	res := c.deps.Hosts.RollbackHosts()
-	c.showPreviewResult(res.Preview)
-	c.applyStatus(c.deps.Hosts.Status(), c.currentSelectedID())
+	status := c.deps.Hosts.Status()
+	backups := c.deps.Hosts.ListBackups()
+	c.finishRollbackUI(res, status, backups, selectedID)
+}
+
+func (c *controller) finishRollbackUI(res hostsservice.ApplyResult, status hostsservice.Status, backups []hostsservice.Backup, selectedID string) {
+	c.setBusyUI(false, "rollback")
+	c.showPreviewResultUI(res.Preview)
+	c.applyStatusUI(status, selectedID, backups)
 	if res.OK {
 		c.notifySuccess(res.Message)
 	} else {
@@ -635,24 +846,142 @@ func (c *controller) rollbackConfirmedSync() {
 	}
 }
 
-func (c *controller) showPreviewResult(preview hostsservice.ApplyPreview) {
-	p := preview
-	sum := formatPreviewSummary(preview)
-	detail := formatPreviewDetail(preview)
-	c.mu.Lock()
-	c.lastPreview = &p
-	c.previewSum = sum
-	c.previewDetail = detail
-	c.showPreview = true
-	c.mu.Unlock()
-	c.invalidate()
+func (c *controller) openBackupHistory() {
+	if c.deps.Hosts == nil {
+		return
+	}
+	backups := c.deps.Hosts.ListBackups()
+	c.backupsSig.Set(backups)
+	c.disarmBackupRollbackUI()
+	if len(backups) > 0 {
+		curID := c.selectedBackupIDSig.Peek()
+		valid := false
+		for _, b := range backups {
+			if b.ID == curID {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			c.selectedBackupIDSig.Set(backups[0].ID)
+		}
+	} else {
+		c.selectedBackupIDSig.Set(0)
+	}
+	c.syncSelectedBackupDiffUI()
+	c.showBackupsSig.Set(true)
 }
 
-func (c *controller) hidePreview() {
+func (c *controller) selectBackupUI(id int64) {
+	c.selectedBackupIDSig.Set(id)
+	c.disarmBackupRollbackUI()
+	c.syncSelectedBackupDiffUI()
+}
+
+func (c *controller) selectedBackupUI() (hostsservice.Backup, bool) {
+	id := c.selectedBackupIDSig.Peek()
+	for _, b := range c.backupsSig.Peek() {
+		if b.ID == id {
+			return b, true
+		}
+	}
+	return hostsservice.Backup{}, false
+}
+
+func (c *controller) syncSelectedBackupDiffUI() {
+	current := ""
+	for _, p := range c.profilesSig.Peek() {
+		if p.System {
+			current = p.Content
+			break
+		}
+	}
+	b, ok := c.selectedBackupUI()
+	c.backupOldBuf.Reset(current)
+	if ok {
+		c.backupNewBuf.Reset(b.Content)
+	} else {
+		c.backupNewBuf.Reset(current)
+	}
+	c.backupDiff.Layout = c.diffLayoutSig.Peek()
+	c.backupDiff.Refresh()
+}
+
+func (c *controller) rollbackToSelectedBackup() {
+	if c.deps.Hosts == nil || c.busySig.Peek() {
+		return
+	}
+	b, ok := c.selectedBackupUI()
+	if !ok {
+		return
+	}
+	if c.backupRollbackArmedSig.Peek() != b.ID {
+		c.armBackupRollbackUI(b.ID)
+		c.notifyWarning("再次点击“确认恢复此备份”以恢复 " + b.CreatedAtText)
+		return
+	}
+	c.disarmBackupRollbackUI()
+	c.setBusyUI(true, "rollback")
+	selectedID := c.selectedIDSig.Peek()
+	backupID := b.ID
+	go func() {
+		res := c.deps.Hosts.RollbackToBackup(backupID)
+		status := c.deps.Hosts.Status()
+		backups := c.deps.Hosts.ListBackups()
+		c.postUI(func() {
+			c.showBackupsSig.Set(false)
+			c.finishRollbackUI(res, status, backups, selectedID)
+		})
+	}()
+}
+
+func (c *controller) rollbackToBackupSync(id int64) {
+	c.setBusyUI(true, "rollback")
+	selectedID := c.selectedIDSig.Peek()
+	res := c.deps.Hosts.RollbackToBackup(id)
+	status := c.deps.Hosts.Status()
+	backups := c.deps.Hosts.ListBackups()
+	c.showBackupsSig.Set(false)
+	c.finishRollbackUI(res, status, backups, selectedID)
+}
+
+func (c *controller) setDiffLayoutUI(layout editor.DiffLayout) {
+	c.diffLayoutSig.Set(layout)
+	c.previewDiff.Layout = layout
+	c.previewDiff.Refresh()
+	c.backupDiff.Layout = layout
+	c.backupDiff.Refresh()
+}
+
+func (c *controller) toggleDiffExpandedUI() {
+	next := !c.diffExpandedSig.Peek()
+	c.diffExpandedSig.Set(next)
+	if next {
+		c.previewDiff.ExpandAll()
+		c.backupDiff.ExpandAll()
+	} else {
+		c.previewDiff.CollapseAll()
+		c.backupDiff.CollapseAll()
+	}
+}
+
+func (c *controller) showPreviewResultUI(preview hostsservice.ApplyPreview) {
+	p := preview
 	c.mu.Lock()
-	c.showPreview = false
+	c.lastPreviewSummary = formatPreviewSummary(preview)
+	c.lastPreviewDetail = formatPreviewDetail(preview)
 	c.mu.Unlock()
-	c.invalidate()
+
+	c.previewOldBuf.Reset(preview.CurrentContent)
+	c.previewNewBuf.Reset(preview.FinalContent)
+	c.previewDiff.Layout = c.diffLayoutSig.Peek()
+	c.previewDiff.Refresh()
+	c.previewSig.Set(&p)
+	c.showPreviewSig.Set(true)
+}
+
+func (c *controller) hidePreviewUI() {
+	c.showPreviewSig.Set(false)
 }
 
 func (c *controller) copyPreview() {
@@ -660,7 +989,7 @@ func (c *controller) copyPreview() {
 		return
 	}
 	c.mu.Lock()
-	detail := strings.TrimSpace(c.previewDetail)
+	detail := strings.TrimSpace(c.lastPreviewDetail)
 	c.mu.Unlock()
 	if detail == "" {
 		return
@@ -672,34 +1001,19 @@ func (c *controller) copyPreview() {
 	}
 }
 
-func (c *controller) setBusy(busy bool, op string) {
-	c.mu.Lock()
-	c.busy = busy
+func (c *controller) setBusyUI(busy bool, op string) {
+	c.busySig.Set(busy)
 	if busy {
-		c.busyOp = op
-	} else if c.busyOp == op {
-		c.busyOp = ""
+		c.busyOpSig.Set(op)
+	} else if c.busyOpSig.Peek() == op {
+		c.busyOpSig.Set("")
 	}
-	c.mu.Unlock()
-	c.invalidate()
+	sel, ok := c.selectedProfileUI()
+	c.edState.ReadOnly = !ok || sel.System || busy
+	c.edState.Refresh()
 }
 
-func (c *controller) selectedProfileLocked() (hostsservice.Profile, bool) {
-	for _, p := range c.profiles {
-		if p.ID == c.selectedID {
-			return p, true
-		}
-	}
-	return hostsservice.Profile{}, false
-}
-
-func (c *controller) currentSelectedID() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.selectedID
-}
-
-func (c *controller) armDelete(id string) {
+func (c *controller) armDeleteUI(id string) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -708,29 +1022,24 @@ func (c *controller) armDelete(id string) {
 	if c.deleteTimer != nil {
 		c.deleteTimer.Stop()
 	}
-	c.deleteArmedID = id
 	c.deleteTimer = time.AfterFunc(armedTimeout, func() {
-		c.disarmDelete()
+		c.postUI(c.disarmDeleteUI)
 	})
 	c.mu.Unlock()
-	c.invalidate()
+	c.deleteArmedIDSig.Set(id)
 }
 
-func (c *controller) disarmDelete() {
+func (c *controller) disarmDeleteUI() {
 	c.mu.Lock()
 	if c.deleteTimer != nil {
 		c.deleteTimer.Stop()
 		c.deleteTimer = nil
 	}
-	changed := c.deleteArmedID != ""
-	c.deleteArmedID = ""
 	c.mu.Unlock()
-	if changed {
-		c.invalidate()
-	}
+	c.deleteArmedIDSig.Set("")
 }
 
-func (c *controller) armApply() {
+func (c *controller) armApplyUI() {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -739,29 +1048,24 @@ func (c *controller) armApply() {
 	if c.applyTimer != nil {
 		c.applyTimer.Stop()
 	}
-	c.applyArmed = true
 	c.applyTimer = time.AfterFunc(armedTimeout, func() {
-		c.disarmApply()
+		c.postUI(c.disarmApplyUI)
 	})
 	c.mu.Unlock()
-	c.invalidate()
+	c.applyArmedSig.Set(true)
 }
 
-func (c *controller) disarmApply() {
+func (c *controller) disarmApplyUI() {
 	c.mu.Lock()
 	if c.applyTimer != nil {
 		c.applyTimer.Stop()
 		c.applyTimer = nil
 	}
-	changed := c.applyArmed
-	c.applyArmed = false
 	c.mu.Unlock()
-	if changed {
-		c.invalidate()
-	}
+	c.applyArmedSig.Set(false)
 }
 
-func (c *controller) armRollback() {
+func (c *controller) armRollbackUI() {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -770,640 +1074,1187 @@ func (c *controller) armRollback() {
 	if c.rollbackTimer != nil {
 		c.rollbackTimer.Stop()
 	}
-	c.rollbackArmed = true
 	c.rollbackTimer = time.AfterFunc(armedTimeout, func() {
-		c.disarmRollback()
+		c.postUI(c.disarmRollbackUI)
 	})
 	c.mu.Unlock()
-	c.invalidate()
+	c.rollbackArmedSig.Set(true)
 }
 
-func (c *controller) disarmRollback() {
+func (c *controller) disarmRollbackUI() {
 	c.mu.Lock()
 	if c.rollbackTimer != nil {
 		c.rollbackTimer.Stop()
 		c.rollbackTimer = nil
 	}
-	changed := c.rollbackArmed
-	c.rollbackArmed = false
 	c.mu.Unlock()
-	if changed {
-		c.invalidate()
-	}
+	c.rollbackArmedSig.Set(false)
 }
 
-func (c *controller) clearArmedFlags() {
-	c.disarmDelete()
-	c.disarmApply()
-	c.disarmRollback()
-}
-
-func (c *controller) snapshotAndSyncUI() renderSnapshot {
+func (c *controller) armBackupRollbackUI(id int64) {
 	c.mu.Lock()
-	if c.uiSyncGen != c.draftSyncGen {
-		c.uiTitle = c.draftTitle
-		c.uiURL = c.draftURL
-		c.uiContent = c.draftContent
-		c.uiEnabled = c.draftEnabled
-		c.uiSyncGen = c.draftSyncGen
-	} else {
-		draftChanged := false
-		if c.uiTitle != c.draftTitle {
-			c.draftTitle = c.uiTitle
-			draftChanged = true
-		}
-		if c.uiURL != c.draftURL {
-			c.draftURL = c.uiURL
-			draftChanged = true
-		}
-		if c.uiContent != c.draftContent {
-			c.draftContent = c.uiContent
-			draftChanged = true
-		}
-		if draftChanged {
-			if c.applyTimer != nil {
-				c.applyTimer.Stop()
-				c.applyTimer = nil
-			}
-			c.applyArmed = false
-			if c.rollbackTimer != nil {
-				c.rollbackTimer.Stop()
-				c.rollbackTimer = nil
-			}
-			c.rollbackArmed = false
-		}
+	if c.closed {
+		c.mu.Unlock()
+		return
 	}
+	if c.backupRollbackTm != nil {
+		c.backupRollbackTm.Stop()
+	}
+	c.backupRollbackTm = time.AfterFunc(armedTimeout, func() {
+		c.postUI(c.disarmBackupRollbackUI)
+	})
+	c.mu.Unlock()
+	c.backupRollbackArmedSig.Set(id)
+}
 
-	sel, hasSel := c.selectedProfileLocked()
-	var prevCopy *hostsservice.ApplyPreview
-	if c.lastPreview != nil {
-		cp := *c.lastPreview
-		prevCopy = &cp
-	}
-	snap := renderSnapshot{
-		status:        c.status,
-		profiles:      append([]hostsservice.Profile(nil), c.profiles...),
-		selectedID:    c.selectedID,
-		selected:      sel,
-		hasSelection:  hasSel,
-		busy:          c.busy,
-		busyOp:        c.busyOp,
-		deleteArmedID: c.deleteArmedID,
-		applyArmed:    c.applyArmed,
-		rollbackArmed: c.rollbackArmed,
-		showPreview:   c.showPreview,
-		lastPreview:   prevCopy,
-		previewSum:    c.previewSum,
-		previewDetail: c.previewDetail,
+func (c *controller) disarmBackupRollbackUI() {
+	c.mu.Lock()
+	if c.backupRollbackTm != nil {
+		c.backupRollbackTm.Stop()
+		c.backupRollbackTm = nil
 	}
 	c.mu.Unlock()
-
-	// Refresh per-row switch states on the UI thread.
-	seen := make(map[string]bool, len(snap.profiles))
-	for _, p := range snap.profiles {
-		seen[p.ID] = true
-		if ptr, ok := c.uiRowEnabled[p.ID]; ok {
-			*ptr = p.Enabled
-		} else {
-			v := p.Enabled
-			c.uiRowEnabled[p.ID] = &v
-		}
-	}
-	for id := range c.uiRowEnabled {
-		if !seen[id] {
-			delete(c.uiRowEnabled, id)
-		}
-	}
-	return snap
+	c.backupRollbackArmedSig.Set(0)
 }
 
-func (c *controller) render(ctx *ui.Context) {
-	mygoui.ApplyPreset(ctx, mygoui.PresetSlate)
-	tk := mygoui.Tokens(ctx)
-	snap := c.snapshotAndSyncUI()
+func (c *controller) clearArmedFlagsUI() {
+	c.disarmDeleteUI()
+	c.disarmApplyUI()
+	c.disarmRollbackUI()
+	c.disarmBackupRollbackUI()
+}
 
-	conflicts := 0
-	if snap.lastPreview != nil {
-		conflicts = len(snap.lastPreview.Conflicts)
-	}
-	subtitle := fmt.Sprintf("%d 个方案启用 · 无冲突", snap.status.EnabledCount)
-	if conflicts > 0 {
-		subtitle = fmt.Sprintf("%d 个方案启用 · %d 处冲突", snap.status.EnabledCount, conflicts)
-	}
-
-	applyLabel := "应用到系统 Hosts"
-	if snap.busy && snap.busyOp == "apply" {
-		applyLabel = "写入中..."
-	} else if snap.applyArmed {
-		applyLabel = "确认写入系统 Hosts"
-	}
-
-	rollbackLabel := "回滚备份"
-	if snap.busy && snap.busyOp == "rollback" {
-		rollbackLabel = "回滚中..."
-	} else if snap.rollbackArmed {
-		rollbackLabel = "确认回滚备份"
-	}
-
-	ui.Column(ctx).Fill().Background(tk.BgLayout).Children(func() {
-		// Top Page Header
-		mygoui.PageHeader(ctx, "Hosts 管理中心", subtitle, func() {
-			if action.Button(ctx, "预览差异", action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).Disabled(snap.busy).Clicked() {
-				c.previewApply()
-			}
-
-			rbBtn := action.Button(ctx, rollbackLabel, action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).Disabled(snap.busy || !snap.status.CanRollback)
-			if snap.rollbackArmed {
-				rbBtn.Background(tk.Error).Border(1, tk.Error).TextColor(tk.White)
-			}
-			if rbBtn.Clicked() {
-				c.rollbackHosts()
-			}
-
-			applyBtn := action.Button(ctx, applyLabel, action.ButtonProps{
-				Variant: action.Primary,
-				Size:    theme.Small,
-			}).Disabled(snap.busy)
-			if snap.applyArmed {
-				applyBtn.Background(tk.Warning).Border(1, tk.Warning).TextColor(tk.White)
-			}
-			if applyBtn.Clicked() {
-				c.applyHosts()
-			}
-
-			if action.Button(ctx, "刷新", action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).Disabled(snap.busy).Clicked() {
-				c.reload()
-				c.notifyInfo("已刷新 Hosts 配置")
-			}
-		})
-
-		mygoui.ShimmerBar(ctx, "hosts-busy", snap.busy, tk.Primary)
-
-		// Main Split Workspace
-		ui.Row(ctx).Grow(1).MinHeight(0).MinWidth(0).AlignItems(ui.Stretch).Children(func() {
-			c.renderSidebar(ctx, tk, snap)
-			mygoui.DividerV(ctx)
-			c.renderEditorPane(ctx, tk, snap)
-		})
-
-		mygoui.DividerH(ctx)
-
-		// Footer: Hosts File Path & Backup Status
-		c.renderFooter(ctx, tk, snap)
-
-		// Floating Toasts
-		c.toasts.FlushAndRender(ctx)
+func (c *controller) render() {
+	mygoui.ApplyPreset(mygoui.PresetSlate)
+	c.toasts.Bind()
+	ui.ToastViewport(func(v ui.Element) {
+		v.Style(s.AlignSelf(s.End), s.MarginTop(s.AutoMargin), s.MarginRight(16), s.MarginBottom(16))
 	})
+
+	ctx := ui.Current()
+	c.mu.Lock()
+	c.ctx = ctx
+	c.mu.Unlock()
+	ui.OnCleanup(func() {
+		c.mu.Lock()
+		if c.ctx == ctx {
+			c.ctx = nil
+		}
+		c.mu.Unlock()
+	})
+
+	subtitleMemo := ui.NewMemo(func() string {
+		st := c.statusSig.Get()
+		prev := c.previewSig.Get()
+		conflicts := 0
+		if prev != nil {
+			conflicts = len(prev.Conflicts)
+		}
+		if conflicts > 0 {
+			return fmt.Sprintf("%d 个方案启用 · %d 处冲突", st.EnabledCount, conflicts)
+		}
+		return fmt.Sprintf("%d 个方案启用 · 无冲突", st.EnabledCount)
+	})
+
+	busyLabelMemo := ui.NewMemo(func() string {
+		switch c.busyOpSig.Get() {
+		case "fetch":
+			return "拉取远程 Hosts 中..."
+		case "apply":
+			return "管理员提权写入 & 刷新 DNS..."
+		case "rollback":
+			return "回滚备份 & 刷新 DNS..."
+		default:
+			return "处理中..."
+		}
+	})
+
+	applyLabelMemo := ui.NewMemo(func() string {
+		if c.busySig.Get() && c.busyOpSig.Get() == "apply" {
+			return "写入中..."
+		}
+		if c.applyArmedSig.Get() {
+			return "确认写入系统 Hosts"
+		}
+		return "应用到系统 Hosts"
+	})
+
+	rollbackLabelMemo := ui.NewMemo(func() string {
+		if c.busySig.Get() && c.busyOpSig.Get() == "rollback" {
+			return "回滚中..."
+		}
+		if c.rollbackArmedSig.Get() {
+			return "确认回滚备份"
+		}
+		return "回滚备份"
+	})
+
+	rollbackDisabledMemo := ui.NewMemo(func() bool {
+		return c.busySig.Get() || !c.statusSig.Get().CanRollback
+	})
+
+	backupBtnLabelMemo := ui.NewMemo(func() string {
+		n := len(c.backupsSig.Get())
+		if n > 0 {
+			return fmt.Sprintf("备份历史 (%d)", n)
+		}
+		return "备份历史"
+	})
+
+	unsavedMsgMemo := ui.NewMemo(func() string {
+		title := strings.TrimSpace(c.draftTitleSig.Get())
+		if title == "" {
+			title = "当前配置"
+		}
+		return fmt.Sprintf("配置「%s」存在未保存的更改，切换前是否保存？", title)
+	})
+
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(s.Palette.Background),
+	).Children(func() {
+		// Top Page Header
+		ui.Row().Style(
+			s.Padding(12, 18),
+			s.Gap(12),
+			s.Align(s.Center),
+			s.Background(s.Palette.Surface),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Text("Hosts 管理中心").Style(
+					s.FontSize(16),
+					s.FontWeight(s.Bold),
+					s.TextColor(s.Palette.Text),
+					s.NoWrap(true),
+				)
+				ui.Text(subtitleMemo).Style(
+					s.FontSize(12),
+					s.TextColor(s.Palette.TextMuted),
+					s.NoWrap(true),
+					s.Ellipsis("…"),
+				)
+			})
+
+			ui.Row().Style(s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Show(c.busySig, func() {
+					ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Padding(3, 8), s.Radius(6), s.Background(s.Palette.Accent.Alpha(0.10))).Children(func() {
+						mygoui.Spinner(13, s.Palette.Accent)
+						ui.Text(busyLabelMemo).Style(s.FontSize(11.5), s.TextColor(s.Palette.Accent), s.NoWrap(true))
+					})
+				})
+
+				reactiveButton(ui.NewMemo(func() string { return "预览差异" }), btnStyleDefault, c.busySig.Get, nil, s.Attr{}, func() {
+					c.previewApply()
+				})
+
+				reactiveButton(backupBtnLabelMemo, btnStyleDefault, c.busySig.Get, nil, s.Attr{}, func() {
+					c.openBackupHistory()
+				})
+
+				reactiveButton(rollbackLabelMemo, btnStyleDefault, rollbackDisabledMemo.Get, c.rollbackArmedSig.Get, btnStyleDangerArmed, func() {
+					c.rollbackHosts()
+				})
+
+				reactiveButton(applyLabelMemo, btnStylePrimary, c.busySig.Get, c.applyArmedSig.Get, btnStyleWarningArmed, func() {
+					c.applyHosts()
+				})
+
+				reactiveButton(ui.NewMemo(func() string { return "刷新" }), btnStyleDefault, c.busySig.Get, nil, s.Attr{}, func() {
+					c.reloadSync()
+					c.notifyInfo("已刷新 Hosts 配置")
+				})
+			})
+		})
+
+		mygoui.ShimmerBar(c.busySig, s.Palette.Accent)
+
+		// Resizable Split Workspace (Sidebar + Main Editor/Diff)
+		ui.Split(c.sidebarWidthSig, c.renderSidebar, c.renderEditorPane).
+			Limits(ui.SplitLimits{FirstMin: 220, FirstMax: 440, SecondMin: 420}).
+			Reset(284).
+			Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+
+		mygoui.DividerH()
+		c.renderFooter()
+	})
+
+	// Unsaved Edits Switch Warning Dialog
+	ui.AlertDialog(c.unsavedDialogOpenSig, "存在未保存的修改", unsavedMsgMemo,
+		ui.AlertButton{
+			Label: "取消",
+			OnClick: func() {
+				c.pendingSelectIDSig.Set("")
+			},
+		},
+		ui.AlertButton{
+			Label:       "放弃修改并切换",
+			Destructive: true,
+			OnClick: func() {
+				target := c.pendingSelectIDSig.Peek()
+				c.pendingSelectIDSig.Set("")
+				c.selectProfile(target)
+			},
+		},
+		ui.AlertButton{
+			Label: "保存并切换",
+			OnClick: func() {
+				target := c.pendingSelectIDSig.Peek()
+				c.pendingSelectIDSig.Set("")
+				if c.saveDraft() {
+					c.selectProfile(target)
+				}
+			},
+		},
+	)
+
+	// Backup History Modal with Native DiffView
+	c.renderBackupHistoryDialog()
 }
 
-func (c *controller) renderSidebar(ctx *ui.Context, tk *theme.Tokens, snap renderSnapshot) {
-	filtered := filterProfiles(snap.profiles, c.uiSearch)
-	nonSystemTotal := 0
-	for _, p := range snap.profiles {
-		if !p.System {
-			nonSystemTotal++
-		}
-	}
+func (c *controller) renderSidebar() {
+	filteredMemo := ui.NewMemoFunc(func() []hostsservice.Profile {
+		return filterProfiles(c.profilesSig.Get(), c.searchSig.Get())
+	}, nil)
 
-	countText := fmt.Sprintf("已启用 %d / %d", snap.status.EnabledCount, nonSystemTotal)
-	if strings.TrimSpace(c.uiSearch) != "" {
-		countText = fmt.Sprintf("匹配 %d · 已启用 %d / %d", len(filtered), snap.status.EnabledCount, nonSystemTotal)
-	}
+	hasFilteredMemo := ui.NewMemo(func() bool {
+		return len(filteredMemo.Get()) > 0
+	})
 
-	ui.Column(ctx).Width(284).Shrink(0).FillHeight().Background(tk.BgLayout).Clip().Children(func() {
-		// Sidebar Header
-		ui.Row(ctx).Padding(12, 12, 8, 12).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-			ui.Icon(ctx, lucide.Server()).FontSize(15).TextColor(tk.Primary).Shrink(0)
-			ui.Text(ctx, "Hosts 配置").FontSize(13.5).FontWeight(600).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
-			if action.Button(ctx, "新建配置", action.ButtonProps{
-				Variant: action.Primary,
-				Size:    theme.Small,
-			}).Disabled(snap.busy).Clicked() {
-				c.createProfile()
+	countTextMemo := ui.NewMemo(func() string {
+		profiles := c.profilesSig.Get()
+		nonSystem := 0
+		for _, p := range profiles {
+			if !p.System {
+				nonSystem++
 			}
+		}
+		enabled := c.statusSig.Get().EnabledCount
+		q := strings.TrimSpace(c.searchSig.Get())
+		if q != "" {
+			return fmt.Sprintf("匹配 %d · 已启用 %d / %d", len(filteredMemo.Get()), enabled, nonSystem)
+		}
+		return fmt.Sprintf("已启用 %d / %d", enabled, nonSystem)
+	})
+
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(s.Palette.Background),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		// Sidebar Header
+		ui.Row().Style(
+			s.Padding(12, 12, 8, 12),
+			s.Gap(8),
+			s.Align(s.Center),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.Icon(lucide.Server()).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+			ui.Text("Hosts 配置").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(0), s.NoWrap(true))
+			reactiveButton(ui.NewMemo(func() string { return "新建配置" }), btnStylePrimary, c.busySig.Get, nil, s.Attr{}, func() {
+				c.createProfile()
+			})
 		})
 
 		// Search Filter
-		ui.Column(ctx).Padding(0, 12, 10, 12).Shrink(0).Children(func() {
-			field.SearchBar(ctx.Key("hosts-search"), &c.uiSearch, field.SearchBarProps{
-				Placeholder: "搜索配置名称、URL 或规则...",
-				Size:        theme.Small,
-			})
+		ui.Box().Style(s.Padding(0, 12, 10, 12), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+			ui.SearchField(c.searchSig).
+				Placeholder("搜索配置名称、URL 或规则...").
+				Style(s.Width(s.Fill), s.FontSize(12))
 		})
 
-		mygoui.DividerH(ctx)
+		mygoui.DividerH()
 
 		// Scrollable Profile List
-		layout.ScrollArea(ctx, layout.ScrollAreaProps{Direction: layout.Vertical}, func() {
-			ui.Column(ctx).Padding(8).Gap(6).FillWidth().Children(func() {
-				if len(filtered) == 0 {
-					display.Empty(ctx, display.EmptyProps{
-						Icon:        lucide.Server(),
-						Title:       "无匹配配置",
-						Description: "尝试清空搜索词或新建一个 Hosts 配置",
+		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.Column().Style(s.Padding(8), s.Gap(6), s.Width(s.Fill)).Children(func() {
+				ui.Show(hasFilteredMemo, func() {
+					ui.For(filteredMemo, func(p hostsservice.Profile) string { return p.ID }, func(initial hostsservice.Profile) {
+						c.renderProfileRow(initial)
 					})
-					return
-				}
-				for _, p := range filtered {
-					c.renderProfileRow(ctx, tk, p, p.ID == snap.selectedID, snap.busy)
-				}
+				}, func() {
+					mygoui.EmptyState(lucide.Server(), "无匹配配置", "尝试清空搜索词或新建一个 Hosts 配置", nil)
+				})
 			})
-		}).Grow(1).MinHeight(0).FillWidth()
+		})
 
-		mygoui.DividerH(ctx)
+		mygoui.DividerH()
 
 		// Sidebar Footer Count
-		ui.Row(ctx).Padding(8, 12).AlignItems(ui.Center).Background(tk.BgContainer).Shrink(0).Children(func() {
-			ui.Text(ctx, countText).FontSize(11.5).TextColor(tk.TextSecondary).Grow(1).MinWidth(0).SingleLine()
+		ui.Row().Style(s.Padding(8, 12), s.Align(s.Center), s.Background(s.Palette.Surface), s.NoShrink(true)).Children(func() {
+			ui.Text(countTextMemo).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MinWidth(0), s.NoWrap(true))
 		})
 	})
 }
 
-func (c *controller) renderProfileRow(ctx *ui.Context, tk *theme.Tokens, p hostsservice.Profile, selected bool, busy bool) {
-	row := ui.Row(ctx.Key("hosts-row-"+p.ID)).
-		Padding(8, 10, 8, 8).
-		Gap(8).
-		AlignItems(ui.Center).
-		Radius(8).
-		FillWidth()
+func (c *controller) renderProfileRow(initial hostsservice.Profile) {
+	id := initial.ID
+	isSystem := initial.System
 
-	switch {
-	case selected:
-		row.Background(tk.PrimaryFillQuaternary).Border(1, tk.PrimaryBorder)
-	case row.Hovered():
-		row.Background(tk.BgContainer).Border(1, tk.Border)
-	default:
-		row.Background(tk.BgContainer).Border(1, tk.BorderSecondary)
-	}
-
-	row.Children(func() {
-		if selected {
-			mygoui.AccentPill(ctx, tk.Primary, 22)
-		} else {
-			ui.Box(ctx).Width(3).Height(22).Shrink(0)
+	profileMemo := ui.NewMemoFunc(func() hostsservice.Profile {
+		for _, p := range c.profilesSig.Get() {
+			if p.ID == id {
+				return p
+			}
 		}
-		// Left clickable area for selecting this profile
-		infoCol := ui.Column(ctx.Key("hosts-select-"+p.ID)).
-			Gap(4).
-			Grow(1).
-			MinWidth(0).
-			Cursor(ui.CursorPointer)
-		infoCol.Children(func() {
-			ui.Text(ctx, mygoui.SingleLineText(p.Title)).
-				FontSize(13).
-				FontWeight(600).
-				TextColor(tk.Text).
-				SingleLine()
+		return initial
+	}, nil)
 
-			ui.Row(ctx).Gap(6).AlignItems(ui.Center).MinWidth(0).Children(func() {
-				isRemote := p.Type == "remote" || strings.TrimSpace(p.URL) != ""
-				switch {
-				case p.System:
-					display.Tag(ctx, "只读", display.TagProps{
-						Variant: display.TagFilled,
-						Color:   display.TagGray,
-						Size:    theme.Small,
-					}).Shrink(0)
-				case isRemote:
-					display.Tag(ctx, "远程", display.TagProps{
-						Variant: display.TagFilled,
-						Color:   display.TagInfo,
-						Size:    theme.Small,
-					}).Shrink(0)
-				default:
-					display.Tag(ctx, "本地", display.TagProps{
-						Variant: display.TagFilled,
-						Color:   display.TagGray,
-						Size:    theme.Small,
-					}).Shrink(0)
-				}
-				ui.Text(ctx, mygoui.SingleLineText(profileRowSubtitle(p))).
-					FontSize(11).
-					TextColor(tk.TextSecondary).
-					Grow(1).
-					MinWidth(0).
-					SingleLine()
-			})
-		})
-		if infoCol.Clicked() {
-			c.selectProfile(p.ID)
-		}
+	selectedMemo := ui.NewMemo(func() bool {
+		return c.selectedIDSig.Get() == id
+	})
 
-		// Right enable/disable toggle or system badge
+	isDirtyRowMemo := ui.NewMemo(func() bool {
+		return c.selectedIDSig.Get() == id && c.dirtySig.Get()
+	})
+
+	titleMemo := ui.NewMemo(func() string {
+		return mygoui.SingleLineText(profileMemo.Get().Title)
+	})
+
+	subtitleMemo := ui.NewMemo(func() string {
+		return mygoui.SingleLineText(profileRowSubtitle(profileMemo.Get()))
+	})
+
+	kindLabelMemo := ui.NewMemo(func() string {
+		p := profileMemo.Get()
 		if p.System {
-			display.Tag(ctx, "系统", display.TagProps{
-				Variant: display.TagOutlined,
-				Color:   display.TagWarning,
-				Size:    theme.Small,
-			}).Shrink(0)
+			return "只读"
+		}
+		if p.Type == "remote" || strings.TrimSpace(p.URL) != "" {
+			return "远程"
+		}
+		return "本地"
+	})
+
+	isRemoteMemo := ui.NewMemo(func() bool {
+		p := profileMemo.Get()
+		return !p.System && (p.Type == "remote" || strings.TrimSpace(p.URL) != "")
+	})
+
+	ui.Row().Style(
+		s.Padding(8, 10, 8, 8),
+		s.Gap(8),
+		s.Align(s.Center),
+		s.Radius(8),
+		s.Width(s.Fill),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+		s.When(selectedMemo,
+			s.Background(s.Palette.Accent.Alpha(0.08)),
+			s.BorderColor(s.Palette.Accent.Alpha(0.45)),
+		),
+	).Children(func() {
+		ui.Box().Style(
+			s.Width(3),
+			s.Height(22),
+			s.Radius(2),
+			s.NoShrink(true),
+			s.Background(s.Transparent),
+			s.When(selectedMemo, s.Background(s.Palette.Accent)),
+		)
+
+		ui.ButtonBase().OnClick(func() {
+			c.requestSelectProfile(id)
+		}).Style(
+			s.Direction(s.Vertical),
+			s.Align(s.Start),
+			s.Gap(4),
+			s.Grow(1),
+			s.MinWidth(0),
+			s.Background(s.Transparent),
+			s.Cursor(s.CursorPointer),
+		).Children(func() {
+			ui.Row().Style(s.Gap(5), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+				ui.Text(titleMemo).Style(
+					s.FontSize(13),
+					s.FontWeight(s.Semibold),
+					s.TextColor(s.Palette.Text),
+					s.NoWrap(true),
+					s.Ellipsis("…"),
+					s.Grow(1),
+					s.MinWidth(0),
+				)
+				ui.Show(isDirtyRowMemo, func() {
+					ui.Box().Style(s.Width(6), s.Height(6), s.Radius(3), s.Background(s.Palette.Warning), s.NoShrink(true))
+				})
+			})
+
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Width(s.Fill), s.MinWidth(0)).Children(func() {
+				ui.Row().Style(
+					s.Padding(1, 5),
+					s.Radius(4),
+					s.BorderWidth(1),
+					s.NoShrink(true),
+					s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.07))),
+					s.BorderColor(s.Palette.Border),
+					s.When(isRemoteMemo,
+						s.Background(s.Palette.Accent.Alpha(0.12)),
+						s.BorderColor(s.Palette.Accent.Alpha(0.32)),
+					),
+				).Children(func() {
+					ui.Text(kindLabelMemo).Style(
+						s.FontSize(10.5),
+						s.FontWeight(s.Medium),
+						s.TextColor(s.Palette.TextMuted),
+						s.When(isRemoteMemo, s.TextColor(s.Palette.Accent)),
+						s.NoWrap(true),
+					)
+				})
+
+				ui.Text(subtitleMemo).Style(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+					s.Grow(1),
+					s.MinWidth(0),
+					s.NoWrap(true),
+					s.Ellipsis("…"),
+				)
+			})
+		})
+
+		if isSystem {
+			mygoui.Tag("系统", mygoui.TagWarning)
 		} else {
-			swPtr := c.uiRowEnabled[p.ID]
-			if swPtr == nil {
-				v := p.Enabled
-				swPtr = &v
-				c.uiRowEnabled[p.ID] = swPtr
-			}
-			sw := choice.Switch(ctx.Key("hosts-row-sw-"+p.ID), swPtr, choice.SwitchProps{
-				Size: theme.Small,
-			}).Disabled(busy).Shrink(0)
-			if sw.Changed() {
-				c.toggleProfileEnabled(p.ID, *swPtr)
-			}
+			rowEnabledSig := ui.NewSignal(initial.Enabled)
+			enabledMemo := ui.NewMemo(func() bool {
+				return profileMemo.Get().Enabled
+			})
+			ui.Watch(enabledMemo.Get, func(on, _ bool) {
+				rowEnabledSig.Set(on)
+			})
+			ui.Switch(rowEnabledSig, "").
+				Disabled(c.busySig).
+				OnChange(func() {
+					c.toggleProfileEnabled(id, rowEnabledSig.Peek())
+				}).
+				Style(s.NoShrink(true))
 		}
 	})
 }
 
-func (c *controller) renderEditorPane(ctx *ui.Context, tk *theme.Tokens, snap renderSnapshot) {
-	ui.Column(ctx).Grow(1).Basis(0).MinWidth(0).FillHeight().Background(tk.BgContainer).Clip().Children(func() {
-		if !snap.hasSelection {
-			ui.Column(ctx).Fill().AlignItems(ui.Center).Justify(ui.Center).Padding(24).Children(func() {
-				display.Empty(ctx, display.EmptyProps{
-					Icon:        lucide.Server(),
-					Title:       "请选择或新建一个 Hosts 配置",
-					Description: "支持本地编辑、远程 URL 拉取、冲突检测、生效差异预览与一键回滚",
-					Action: func() {
-						if action.Button(ctx, "新建配置", action.ButtonProps{
-							Variant: action.Primary,
-							Size:    theme.Middle,
-						}).Clicked() {
-							c.createProfile()
-						}
-					},
-				})
-			})
-			return
+func (c *controller) renderEditorPane() {
+	hasSelectionMemo := ui.NewMemo(func() bool {
+		id := c.selectedIDSig.Get()
+		for _, p := range c.profilesSig.Get() {
+			if p.ID == id {
+				return true
+			}
 		}
+		return false
+	})
 
-		sel := snap.selected
-		editable := !sel.System && !snap.busy
-		hasURL := strings.TrimSpace(c.uiURL) != ""
-		deleteArmed := snap.deleteArmedID == sel.ID
-
-		deleteLabel := "删除"
-		if deleteArmed {
-			deleteLabel = "确认删除"
+	selectedMemo := ui.NewMemoFunc(func() hostsservice.Profile {
+		id := c.selectedIDSig.Get()
+		for _, p := range c.profilesSig.Get() {
+			if p.ID == id {
+				return p
+			}
 		}
-		fetchLabel := "拉取远程"
-		if snap.busy && snap.busyOp == "fetch" {
-			fetchLabel = "拉取中..."
-		}
+		return hostsservice.Profile{}
+	}, nil)
 
-		// Build live draft copy for accurate metadata preview
-		draftMeta := sel
+	isSystemMemo := ui.NewMemo(func() bool {
+		return selectedMemo.Get().System
+	})
+
+	notEditableMemo := ui.NewMemo(func() bool {
+		return selectedMemo.Get().System || c.busySig.Get()
+	})
+
+	canFetchRemoteMemo := ui.NewMemo(func() bool {
+		return !selectedMemo.Get().System && strings.TrimSpace(c.draftURLSig.Get()) != ""
+	})
+
+	fetchingRemoteMemo := ui.NewMemo(func() bool {
+		return c.busySig.Get() && c.busyOpSig.Get() == "fetch"
+	})
+
+	fetchLabelMemo := ui.NewMemo(func() string {
+		if fetchingRemoteMemo.Get() {
+			return "拉取中..."
+		}
+		return "拉取远程"
+	})
+
+	deleteArmedMemo := ui.NewMemo(func() bool {
+		id := c.selectedIDSig.Get()
+		return id != "" && c.deleteArmedIDSig.Get() == id
+	})
+
+	deleteLabelMemo := ui.NewMemo(func() string {
+		if deleteArmedMemo.Get() {
+			return "确认删除"
+		}
+		return "删除"
+	})
+
+	metaTextMemo := ui.NewMemo(func() string {
+		sel := selectedMemo.Get()
+		meta := sel
 		if !sel.System {
-			draftMeta.Title = c.uiTitle
-			draftMeta.URL = c.uiURL
-			draftMeta.Content = c.uiContent
-			if hasURL {
-				draftMeta.Type = "remote"
+			meta.Title = c.draftTitleSig.Get()
+			meta.URL = c.draftURLSig.Get()
+			meta.Content = c.draftContentSig.Get()
+			if strings.TrimSpace(meta.URL) != "" {
+				meta.Type = "remote"
 			} else {
-				draftMeta.Type = "local"
+				meta.Type = "local"
 			}
 		}
+		return mygoui.SingleLineText(formatProfileMeta(meta))
+	})
 
-		layout.ScrollArea(ctx, layout.ScrollAreaProps{Direction: layout.Vertical}, func() {
-			ui.Column(ctx).Padding(16, 20).Gap(12).FillWidth().Children(func() {
-				// Top Row: Title + System Badge + Enabled Switch + Save + Delete
-				ui.Row(ctx).Gap(12).AlignItems(ui.End).FillWidth().Children(func() {
-					ui.Column(ctx).Gap(4).Grow(1).Basis(0).MinWidth(0).Children(func() {
-						ui.Text(ctx, "配置名称").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
-						titleIn := field.Input(ctx.Key("hosts-title-"+sel.ID), &c.uiTitle, field.InputProps{
-							Placeholder: "例如：开发环境 / 测试集群",
-							Size:        theme.Middle,
-						}).ReadOnly(!editable)
-						if titleIn.Changed() {
-							c.syncDraftFromUI()
-						}
+	diagTextMemo := ui.NewMemo(func() string {
+		return c.diagSig.Get().Summary
+	})
+
+	diagHasErrMemo := ui.NewMemo(func() bool {
+		return c.diagSig.Get().Errors > 0
+	})
+
+	diagHasWarnMemo := ui.NewMemo(func() bool {
+		d := c.diagSig.Get()
+		return d.Errors == 0 && d.Warnings > 0
+	})
+
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(s.Palette.Surface),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		ui.Show(hasSelectionMemo, func() {
+			ui.Column().Style(
+				s.Padding(14, 18),
+				s.Gap(10),
+				s.Width(s.Fill),
+				s.Grow(1),
+				s.MinHeight(0),
+			).Children(func() {
+				// Row 1: Title + System Badge + Dirty Badge + Switch + Save + Delete
+				ui.Row().Style(s.Gap(12), s.Align(s.End), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+					ui.Column().Style(s.Gap(4), s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+						ui.Text("配置名称").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+						ui.TextInput(c.draftTitleSig).
+							Placeholder("例如：开发环境 / 测试集群").
+							ReadOnly(notEditableMemo).
+							OnChange(c.onDraftChangedUI).
+							Style(s.Width(s.Fill), s.FontSize(13))
 					})
 
-					ui.Row(ctx).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-						if sel.System {
-							display.Tag(ctx, "系统只读", display.TagProps{
-								Variant: display.TagFilled,
-								Color:   display.TagWarning,
-								Size:    theme.Middle,
-							}).Shrink(0)
-						}
-
-						ui.Row(ctx).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-							ui.Text(ctx, "启用").FontSize(12.5).FontWeight(500).TextColor(tk.Text).SingleLine()
-							sw := choice.Switch(ctx.Key("hosts-ed-sw-"+sel.ID), &c.uiEnabled, choice.SwitchProps{
-								Size: theme.Middle,
-							}).Disabled(!editable)
-							if sw.Changed() {
-								c.handleEnabledToggled(c.uiEnabled)
-							}
+					ui.Row().Style(s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+						ui.Show(isSystemMemo, func() {
+							mygoui.Tag("系统只读", mygoui.TagWarning)
+						})
+						ui.Show(c.dirtySig, func() {
+							mygoui.Tag("未保存", mygoui.TagWarning)
 						})
 
-						if action.Button(ctx, "保存", action.ButtonProps{
-							Variant: action.Primary,
-							Size:    theme.Small,
-						}).Disabled(!editable).Clicked() {
+						ui.Switch(c.draftEnabledSig, "启用").
+							Disabled(notEditableMemo).
+							OnChange(func() {
+								c.handleEnabledToggled(c.draftEnabledSig.Peek())
+							}).
+							Style(s.NoShrink(true))
+
+						reactiveButton(ui.NewMemo(func() string { return "保存" }), btnStylePrimary, notEditableMemo.Get, nil, s.Attr{}, func() {
 							c.saveDraft()
-						}
-
-						delBtn := action.Button(ctx, deleteLabel, action.ButtonProps{
-							Variant: action.Default,
-							Size:    theme.Small,
-						}).Disabled(!editable)
-						if deleteArmed {
-							delBtn.Background(tk.Error).Border(1, tk.Error).TextColor(tk.White)
-						} else if editable {
-							delBtn.TextColor(tk.ErrorText).Border(1, tk.ErrorBorder)
-						}
-						if delBtn.Clicked() {
-							c.deleteSelected()
-						}
-					})
-				})
-
-				// Remote URL Row
-				ui.Column(ctx).Gap(4).FillWidth().Children(func() {
-					ui.Text(ctx, "远程 Hosts URL（可选，留空为本地配置）").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
-					ui.Row(ctx).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-						ui.Column(ctx).Grow(1).Basis(0).MinWidth(0).Children(func() {
-							urlIn := field.Input(ctx.Key("hosts-url-"+sel.ID), &c.uiURL, field.InputProps{
-								Placeholder: "https://example.com/hosts.txt",
-								Size:        theme.Middle,
-							}).ReadOnly(!editable)
-							if urlIn.Changed() {
-								c.syncDraftFromUI()
-							}
 						})
-						if !sel.System && hasURL {
-							if action.Button(ctx, fetchLabel, action.ButtonProps{
-								Variant: action.Default,
-								Size:    theme.Small,
-							}).Disabled(!editable).Shrink(0).Clicked() {
-								c.fetchRemoteAsync()
-							}
-						}
+
+						reactiveButton(deleteLabelMemo, btnStyleDangerSubtle, notEditableMemo.Get, deleteArmedMemo.Get, btnStyleDangerArmed, func() {
+							c.deleteSelected()
+						})
 					})
 				})
 
-				// Metadata Summary Line
-				ui.Text(ctx, mygoui.SingleLineText(formatProfileMeta(draftMeta))).
-					FontSize(11.5).
-					TextColor(tk.TextSecondary).
-					SingleLine()
+				// Row 2: Remote URL Input + Fetch Button
+				ui.Column().Style(s.Gap(4), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+					ui.Text("远程 Hosts URL（可选，留空为本地配置）").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+					ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+						ui.TextInput(c.draftURLSig).
+							Placeholder("https://example.com/hosts.txt").
+							ReadOnly(notEditableMemo).
+							OnChange(c.onDraftChangedUI).
+							Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.FontSize(12.5))
 
-				// Monospace Hosts Content TextArea
-				ui.Column(ctx).Gap(4).FillWidth().Children(func() {
-					ui.Text(ctx, "Hosts 内容").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
-					area := field.TextArea(ctx.Key("hosts-content-"+sel.ID), &c.uiContent, field.TextAreaProps{
-						Placeholder: "127.0.0.1 example.local",
-						MinRows:     10,
-						MaxRows:     22,
-					}).Font("monospace").FontSize(12.5).ReadOnly(!editable)
-					if area.Changed() {
-						c.syncDraftFromUI()
-					}
+						ui.Show(canFetchRemoteMemo, func() {
+							ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+								ui.Show(fetchingRemoteMemo, func() {
+									mygoui.Spinner(13, s.Palette.Accent)
+								})
+								reactiveButton(fetchLabelMemo, btnStyleDefault, notEditableMemo.Get, nil, s.Attr{}, func() {
+									c.fetchRemoteAsync()
+								})
+							})
+						})
+					})
 				})
 
-				// Merged Preview / Diff Panel
-				if snap.showPreview {
-					c.renderPreviewSection(ctx, tk, snap)
-				}
+				// Row 3: Metadata + Live Syntax/Conflict Diagnostic Pill
+				ui.Row().Style(s.Gap(10), s.Align(s.Center), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+					ui.Text(metaTextMemo).Style(
+						s.FontSize(11.5),
+						s.TextColor(s.Palette.TextMuted),
+						s.Grow(1),
+						s.MinWidth(0),
+						s.NoWrap(true),
+						s.Ellipsis("…"),
+					)
+
+					ui.Row().Style(
+						s.Padding(2, 8),
+						s.Gap(5),
+						s.Radius(5),
+						s.BorderWidth(1),
+						s.Align(s.Center),
+						s.NoShrink(true),
+						s.Background(s.LightDark(s.RGB(0xEC, 0xFD, 0xF5), s.RGB(0x0F, 0x29, 0x20))),
+						s.BorderColor(s.LightDark(s.RGB(0xA7, 0xF3, 0xD0), s.RGB(0x16, 0x65, 0x34))),
+						s.When(diagHasWarnMemo,
+							s.Background(s.LightDark(s.RGB(0xFF, 0xFB, 0xEB), s.RGB(0x2D, 0x23, 0x0E))),
+							s.BorderColor(s.LightDark(s.RGB(0xFD, 0xE6, 0x8A), s.RGB(0x85, 0x4D, 0x0E))),
+						),
+						s.When(diagHasErrMemo,
+							s.Background(s.LightDark(s.RGB(0xFE, 0xF2, 0xF2), s.RGB(0x2E, 0x16, 0x16))),
+							s.BorderColor(s.LightDark(s.RGB(0xFE, 0xCA, 0xCA), s.RGB(0x99, 0x1B, 0x1B))),
+						),
+					).Children(func() {
+						ui.Text(diagTextMemo).Style(
+							s.FontSize(11),
+							s.FontWeight(s.Medium),
+							s.TextColor(s.Palette.Success),
+							s.When(diagHasWarnMemo, s.TextColor(s.Palette.Warning)),
+							s.When(diagHasErrMemo, s.TextColor(s.Palette.Danger)),
+							s.NoWrap(true),
+						)
+					})
+				})
+
+				// Row 4: Native Syntax-Highlighted Hosts Code Editor with Live Wavy Diagnostics
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(140),
+					s.Radius(8),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Border),
+					s.Background(s.Palette.Background),
+					s.Overflow(s.Clip),
+				).Children(func() {
+					editor.View(c.edState).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0))
+				})
+
+				// Row 5: Collapsible Apply Preview / Native DiffView Panel
+				ui.Show(c.showPreviewSig, func() {
+					c.renderPreviewSection()
+				})
 			})
-		}).Grow(1).MinHeight(0).FillWidth()
+		}, func() {
+			mygoui.EmptyState(
+				lucide.Server(),
+				"请选择或新建一个 Hosts 配置",
+				"支持本地编辑、远程 URL 拉取、实时语法/冲突波浪线校验、DiffView 预览与历史备份恢复",
+				func() {
+					mygoui.Button("新建配置", mygoui.ButtonProps{
+						Variant: mygoui.BtnPrimary,
+						OnClick: c.createProfile,
+					})
+				},
+			)
+		})
 	})
 }
 
-func (c *controller) renderPreviewSection(ctx *ui.Context, tk *theme.Tokens, snap renderSnapshot) {
-	conflictCount := 0
-	if snap.lastPreview != nil {
-		conflictCount = len(snap.lastPreview.Conflicts)
-	}
+func (c *controller) renderPreviewSection() {
+	conflictCountMemo := ui.NewMemo(func() int {
+		p := c.previewSig.Get()
+		if p == nil {
+			return 0
+		}
+		return len(p.Conflicts)
+	})
+	hasConflictsMemo := ui.NewMemo(func() bool {
+		return conflictCountMemo.Get() > 0
+	})
+	conflictBadgeTextMemo := ui.NewMemo(func() string {
+		if n := conflictCountMemo.Get(); n > 0 {
+			return fmt.Sprintf("%d 处冲突", n)
+		}
+		return "无冲突"
+	})
+	summaryMemo := ui.NewMemo(func() string {
+		p := c.previewSig.Get()
+		if p == nil {
+			return ""
+		}
+		return mygoui.SingleLineText(formatPreviewSummary(*p))
+	})
+	conflictDescMemo := ui.NewMemo(func() string {
+		p := c.previewSig.Get()
+		if p == nil || len(p.Conflicts) == 0 {
+			return ""
+		}
+		var lines []string
+		for _, cf := range p.Conflicts {
+			fam := ""
+			if cf.Family != "" {
+				fam = "[" + strings.ToUpper(cf.Family) + "] "
+			}
+			lines = append(lines, fmt.Sprintf("%s%s -> %s", fam, cf.Host, strings.Join(cf.IPs, ", ")))
+		}
+		return strings.Join(lines, "；")
+	})
+	isSplitMemo := ui.NewMemo(func() bool {
+		return c.diffLayoutSig.Get() == editor.DiffSplit
+	})
+	isUnifiedMemo := ui.NewMemo(func() bool {
+		return c.diffLayoutSig.Get() == editor.DiffUnified
+	})
+	expandLabelMemo := ui.NewMemo(func() string {
+		if c.diffExpandedSig.Get() {
+			return "折叠未变更"
+		}
+		return "展开全部"
+	})
 
-	ui.Column(ctx).
-		Padding(12, 14).
-		Gap(10).
-		Radius(tk.BorderRadiusLG).
-		Background(tk.BgLayout).
-		Border(1, tk.BorderSecondary).
-		FillWidth().
-		Shrink(0).
-		Children(func() {
-			ui.Row(ctx).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-				ui.Icon(ctx, lucide.FileCode()).FontSize(15).TextColor(tk.Primary).Shrink(0)
-				ui.Text(ctx, "生效预览 / 差异对比").FontSize(13).FontWeight(600).TextColor(tk.Text).Shrink(0).SingleLine()
-				if conflictCount > 0 {
-					display.Tag(ctx, fmt.Sprintf("%d 处冲突", conflictCount), display.TagProps{
-						Variant: display.TagFilled,
-						Color:   display.TagWarning,
-						Size:    theme.Small,
-					}).Shrink(0)
-				} else {
-					display.Tag(ctx, "无冲突", display.TagProps{
-						Variant: display.TagFilled,
-						Color:   display.TagSuccess,
-						Size:    theme.Small,
-					}).Shrink(0)
-				}
-				ui.Text(ctx, mygoui.SingleLineText(snap.previewSum)).
-					FontSize(11.5).
-					TextColor(tk.TextSecondary).
-					Grow(1).
-					MinWidth(0).
-					SingleLine()
+	ui.Column().Style(
+		s.Padding(10, 12),
+		s.Gap(8),
+		s.Radius(10),
+		s.Background(s.Palette.Background),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Width(s.Fill),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+			ui.Icon(lucide.FileDiff()).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+			ui.Text("生效预览 / 差异对比").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoShrink(true), s.NoWrap(true))
 
-				if c.deps.CopyText != nil && strings.TrimSpace(snap.previewDetail) != "" {
-					if action.Button(ctx, "复制预览", action.ButtonProps{
-						Variant: action.Default,
-						Size:    theme.Small,
-					}).Shrink(0).Clicked() {
-						c.copyPreview()
-					}
-				}
-				if action.Button(ctx, "收起", action.ButtonProps{
-					Variant: action.Filled,
-					Size:    theme.Small,
-				}).Shrink(0).Clicked() {
-					c.hidePreview()
-				}
+			ui.Row().Style(
+				s.Padding(2, 7),
+				s.Radius(5),
+				s.BorderWidth(1),
+				s.NoShrink(true),
+				s.Background(s.LightDark(s.RGB(0xEC, 0xFD, 0xF5), s.RGB(0x0F, 0x29, 0x20))),
+				s.BorderColor(s.LightDark(s.RGB(0xA7, 0xF3, 0xD0), s.RGB(0x16, 0x65, 0x34))),
+				s.When(hasConflictsMemo,
+					s.Background(s.LightDark(s.RGB(0xFF, 0xFB, 0xEB), s.RGB(0x2D, 0x23, 0x0E))),
+					s.BorderColor(s.LightDark(s.RGB(0xFD, 0xE6, 0x8A), s.RGB(0x85, 0x4D, 0x0E))),
+				),
+			).Children(func() {
+				ui.Text(conflictBadgeTextMemo).Style(
+					s.FontSize(11),
+					s.FontWeight(s.Medium),
+					s.TextColor(s.Palette.Success),
+					s.When(hasConflictsMemo, s.TextColor(s.Palette.Warning)),
+					s.NoWrap(true),
+				)
 			})
 
-			if snap.lastPreview != nil && len(snap.lastPreview.Conflicts) > 0 {
-				var lines []string
-				for _, cf := range snap.lastPreview.Conflicts {
-					lines = append(lines, fmt.Sprintf("%s -> %s", cf.Host, strings.Join(cf.IPs, ", ")))
-				}
-				feedback.Alert(ctx, "检测到域名 IP 冲突，应用前请确认优先级", feedback.AlertProps{
-					Type:        feedback.Warning,
-					Variant:     feedback.Soft,
-					Description: strings.Join(lines, "；"),
+			ui.Text(summaryMemo).Style(
+				s.FontSize(11.5),
+				s.TextColor(s.Palette.TextMuted),
+				s.Grow(1),
+				s.MinWidth(0),
+				s.NoWrap(true),
+				s.Ellipsis("…"),
+			)
+
+			// DiffSplit / DiffUnified toggle
+			reactiveButton(ui.NewMemo(func() string { return "分栏对比" }), btnStyleDefault, nil, isSplitMemo.Get, btnStylePrimary, func() {
+				c.setDiffLayoutUI(editor.DiffSplit)
+			})
+			reactiveButton(ui.NewMemo(func() string { return "统一视图" }), btnStyleDefault, nil, isUnifiedMemo.Get, btnStylePrimary, func() {
+				c.setDiffLayoutUI(editor.DiffUnified)
+			})
+			reactiveButton(expandLabelMemo, btnStyleDefault, nil, nil, s.Attr{}, func() {
+				c.toggleDiffExpandedUI()
+			})
+
+			if c.deps.CopyText != nil {
+				reactiveButton(ui.NewMemo(func() string { return "复制预览" }), btnStyleDefault, nil, nil, s.Attr{}, func() {
+					c.copyPreview()
 				})
 			}
-
-			layout.ScrollArea(ctx, layout.ScrollAreaProps{Direction: layout.Vertical}, func() {
-				ui.Column(ctx).Padding(8, 10).FillWidth().Children(func() {
-					ui.Text(ctx, snap.previewDetail).
-						Font("monospace").
-						FontSize(11.5).
-						TextColor(tk.Text)
-				})
-			}).Height(168).FillWidth().Radius(tk.BorderRadius).Background(tk.BgContainer).Border(1, tk.BorderSecondary)
+			reactiveButton(ui.NewMemo(func() string { return "收起" }), btnStyleFilled, nil, nil, s.Attr{}, func() {
+				c.hidePreviewUI()
+			})
 		})
+
+		ui.Show(hasConflictsMemo, func() {
+			ui.Column().Style(
+				s.Padding(8, 10),
+				s.Gap(3),
+				s.Radius(8),
+				s.Background(s.LightDark(s.RGB(0xFF, 0xFB, 0xEB), s.RGB(0x2D, 0x23, 0x0E))),
+				s.BorderWidth(1),
+				s.BorderColor(s.LightDark(s.RGB(0xFD, 0xE6, 0x8A), s.RGB(0x85, 0x4D, 0x0E))),
+				s.Width(s.Fill),
+			).Children(func() {
+				ui.Text("检测到域名 IP 冲突，应用前请确认优先级").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Warning))
+				ui.Text(conflictDescMemo).Style(s.FontSize(11.5), s.TextColor(s.Palette.Text))
+			})
+		})
+
+		ui.Box().Style(
+			s.Width(s.Fill),
+			s.Height(220),
+			s.Radius(6),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border),
+			s.Overflow(s.Clip),
+		).Children(func() {
+			editor.DiffView(c.previewDiff).Style(s.Width(s.Fill), s.Height(s.Fill))
+		})
+	})
 }
 
-func (c *controller) renderFooter(ctx *ui.Context, tk *theme.Tokens, snap renderSnapshot) {
-	hostsPath := snap.status.HostsPath
-	if hostsPath == "" {
-		hostsPath = "系统 Hosts"
-	}
-	backupText := "尚无本次运行备份"
-	if snap.status.LastBackupAt != "" {
-		backupText = "最近备份：" + snap.status.LastBackupAt
-	}
-
-	ui.Row(ctx).
-		Padding(8, 20).
-		Gap(12).
-		AlignItems(ui.Center).
-		Background(tk.BgContainer).
-		Shrink(0).
-		Children(func() {
-			ui.Text(ctx, mygoui.SingleLineText(hostsPath)).
-				Font("monospace").
-				FontSize(11.5).
-				TextColor(tk.TextSecondary).
-				Grow(1).
-				MinWidth(0).
-				SingleLine()
-
-			backupColor := display.TagGray
-			if snap.status.CanRollback {
-				backupColor = display.TagSuccess
+func (c *controller) renderBackupHistoryDialog() {
+	hasBackupsMemo := ui.NewMemo(func() bool {
+		return len(c.backupsSig.Get()) > 0
+	})
+	isSplitMemo := ui.NewMemo(func() bool {
+		return c.diffLayoutSig.Get() == editor.DiffSplit
+	})
+	isUnifiedMemo := ui.NewMemo(func() bool {
+		return c.diffLayoutSig.Get() == editor.DiffUnified
+	})
+	selectedBackupMetaMemo := ui.NewMemo(func() string {
+		id := c.selectedBackupIDSig.Get()
+		for _, b := range c.backupsSig.Get() {
+			if b.ID == id {
+				return fmt.Sprintf("备份 #%d · %s · %s · %s", b.ID, b.CreatedAtText, backupReasonLabel(b.Reason), mygoui.FormatBytes(int64(len(b.Content))))
 			}
-			display.Tag(ctx, backupText, display.TagProps{
-				Variant: display.TagFilled,
-				Color:   backupColor,
-				Size:    theme.Small,
-			}).Shrink(0)
+		}
+		return "请选择一条历史备份以对比差异"
+	})
+	restoreDisabledMemo := ui.NewMemo(func() bool {
+		return c.busySig.Get() || c.selectedBackupIDSig.Get() <= 0
+	})
+	restoreArmedMemo := ui.NewMemo(func() bool {
+		id := c.selectedBackupIDSig.Get()
+		return id > 0 && c.backupRollbackArmedSig.Get() == id
+	})
+	restoreLabelMemo := ui.NewMemo(func() string {
+		if restoreArmedMemo.Get() {
+			return "确认恢复此备份"
+		}
+		return "恢复此备份"
+	})
 
-			if snap.status.VirtualizedExists {
-				display.Tag(ctx, "检测到虚拟化 Hosts", display.TagProps{
-					Variant: display.TagFilled,
-					Color:   display.TagWarning,
-					Size:    theme.Small,
-				}).Shrink(0)
-			}
+	ui.Dialog(c.showBackupsSig, func(panel ui.Element) {
+		panel.Style(
+			s.Width(860),
+			s.MaxWidth(960),
+			s.Padding(16),
+			s.Gap(12),
+			s.Radius(12),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border),
+		)
 
-			ui.Text(ctx, "写入前自动备份 · 二次确认管理员权限生效").
-				FontSize(11).
-				TextColor(tk.TextTertiary).
-				Shrink(0).
-				SingleLine()
+		// Dialog Header
+		ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+			ui.Icon(lucide.History()).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+			ui.Text("系统 Hosts 备份历史（最近 20 次）").Style(
+				s.FontSize(14.5),
+				s.FontWeight(s.Bold),
+				s.TextColor(s.Palette.Text),
+				s.Grow(1),
+				s.MinWidth(0),
+				s.NoWrap(true),
+			)
+			reactiveButton(ui.NewMemo(func() string { return "分栏对比" }), btnStyleDefault, nil, isSplitMemo.Get, btnStylePrimary, func() {
+				c.setDiffLayoutUI(editor.DiffSplit)
+			})
+			reactiveButton(ui.NewMemo(func() string { return "统一视图" }), btnStyleDefault, nil, isUnifiedMemo.Get, btnStylePrimary, func() {
+				c.setDiffLayoutUI(editor.DiffUnified)
+			})
+			reactiveButton(ui.NewMemo(func() string { return "关闭" }), btnStyleFilled, nil, nil, s.Attr{}, func() {
+				c.showBackupsSig.Set(false)
+			})
 		})
+
+		mygoui.DividerH()
+
+		ui.Show(hasBackupsMemo, func() {
+			ui.Row().Style(s.Gap(12), s.Width(s.Fill), s.Height(390)).Children(func() {
+				// Backup List
+				ui.ScrollView().Style(
+					s.Width(226),
+					s.Height(s.Fill),
+					s.NoShrink(true),
+					s.Radius(8),
+					s.Background(s.Palette.Background),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Border),
+				).Children(func() {
+					ui.Column().Style(s.Padding(6), s.Gap(4), s.Width(s.Fill)).Children(func() {
+						ui.For(c.backupsSig, func(b hostsservice.Backup) int64 { return b.ID }, func(b hostsservice.Backup) {
+							bID := b.ID
+							selected := ui.NewMemo(func() bool {
+								return c.selectedBackupIDSig.Get() == bID
+							})
+							ui.ButtonBase().OnClick(func() {
+								c.selectBackupUI(bID)
+							}).Style(
+								s.Direction(s.Vertical),
+								s.Align(s.Start),
+								s.Gap(3),
+								s.Padding(8, 10),
+								s.Radius(6),
+								s.Width(s.Fill),
+								s.Background(s.Palette.Surface),
+								s.BorderWidth(1),
+								s.BorderColor(s.Palette.Border),
+								s.Cursor(s.CursorPointer),
+								s.Hover(s.Background(s.Palette.SurfaceHover)),
+								s.When(selected,
+									s.Background(s.Palette.Accent.Alpha(0.10)),
+									s.BorderColor(s.Palette.Accent.Alpha(0.5)),
+								),
+							).Children(func() {
+								ui.Text(fmt.Sprintf("#%d · %s", b.ID, mygoui.FormatTimestamp(b.CreatedAt))).Style(
+									s.FontSize(12),
+									s.FontWeight(s.Semibold),
+									s.TextColor(s.Palette.Text),
+									s.NoWrap(true),
+								)
+								ui.Text(fmt.Sprintf("%s · %s", backupReasonLabel(b.Reason), mygoui.FormatBytes(int64(len(b.Content))))).Style(
+									s.FontSize(11),
+									s.TextColor(s.Palette.TextMuted),
+									s.NoWrap(true),
+								)
+							})
+						})
+					})
+				})
+
+				// Backup DiffView (Current -> Backup)
+				ui.Column().Style(
+					s.Grow(1),
+					s.MinWidth(0),
+					s.Height(s.Fill),
+					s.Gap(6),
+				).Children(func() {
+					ui.Text("对比：当前系统 Hosts（左/旧）→ 选中备份（右/新）").Style(
+						s.FontSize(11.5),
+						s.TextColor(s.Palette.TextMuted),
+						s.NoShrink(true),
+					)
+					ui.Box().Style(
+						s.Width(s.Fill),
+						s.Grow(1),
+						s.MinHeight(0),
+						s.Radius(8),
+						s.Background(s.Palette.Background),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Border),
+						s.Overflow(s.Clip),
+					).Children(func() {
+						editor.DiffView(c.backupDiff).Style(s.Width(s.Fill), s.Height(s.Fill))
+					})
+				})
+			})
+		}, func() {
+			ui.Box().Style(s.Width(s.Fill), s.Height(220)).Children(func() {
+				mygoui.EmptyState(lucide.History(), "暂无系统 Hosts 备份记录", "每次成功应用到系统 Hosts 前会自动生成快照（最多保留 20 条）", nil)
+			})
+		})
+
+		mygoui.DividerH()
+
+		ui.Row().Style(s.Gap(10), s.Align(s.Center), s.Width(s.Fill), s.NoShrink(true)).Children(func() {
+			ui.Text(selectedBackupMetaMemo).Style(
+				s.FontSize(11.5),
+				s.TextColor(s.Palette.TextMuted),
+				s.Grow(1),
+				s.MinWidth(0),
+				s.NoWrap(true),
+				s.Ellipsis("…"),
+			)
+			reactiveButton(restoreLabelMemo, btnStylePrimary, restoreDisabledMemo.Get, restoreArmedMemo.Get, btnStyleDangerArmed, func() {
+				c.rollbackToSelectedBackup()
+			})
+		})
+	})
+}
+
+func (c *controller) renderFooter() {
+	hostsPathMemo := ui.NewMemo(func() string {
+		p := c.statusSig.Get().HostsPath
+		if p == "" {
+			return "系统 Hosts"
+		}
+		return mygoui.SingleLineText(p)
+	})
+	backupTextMemo := ui.NewMemo(func() string {
+		st := c.statusSig.Get()
+		if st.LastBackupAt != "" {
+			return fmt.Sprintf("最近备份：%s（共 %d 条）", st.LastBackupAt, st.BackupCount)
+		}
+		return "尚无历史备份"
+	})
+	canRollbackMemo := ui.NewMemo(func() bool {
+		return c.statusSig.Get().CanRollback
+	})
+	virtualizedMemo := ui.NewMemo(func() bool {
+		return c.statusSig.Get().VirtualizedExists
+	})
+
+	ui.Row().Style(
+		s.Padding(8, 18),
+		s.Gap(10),
+		s.Align(s.Center),
+		s.Background(s.Palette.Surface),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Text(hostsPathMemo).Style(
+			s.Font(mygoui.MonoFont),
+			s.FontSize(11.5),
+			s.TextColor(s.Palette.TextMuted),
+			s.Grow(1),
+			s.MinWidth(0),
+			s.NoWrap(true),
+			s.Ellipsis("…"),
+		)
+
+		ui.Row().Style(
+			s.Padding(2, 7),
+			s.Radius(5),
+			s.BorderWidth(1),
+			s.NoShrink(true),
+			s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.07))),
+			s.BorderColor(s.Palette.Border),
+			s.When(canRollbackMemo,
+				s.Background(s.LightDark(s.RGB(0xEC, 0xFD, 0xF5), s.RGB(0x0F, 0x29, 0x20))),
+				s.BorderColor(s.LightDark(s.RGB(0xA7, 0xF3, 0xD0), s.RGB(0x16, 0x65, 0x34))),
+			),
+		).Children(func() {
+			ui.Text(backupTextMemo).Style(
+				s.FontSize(11),
+				s.FontWeight(s.Medium),
+				s.TextColor(s.Palette.TextMuted),
+				s.When(canRollbackMemo, s.TextColor(s.Palette.Success)),
+				s.NoWrap(true),
+			)
+		})
+
+		ui.Show(virtualizedMemo, func() {
+			mygoui.Tag("检测到虚拟化 Hosts", mygoui.TagWarning)
+		})
+
+		ui.Text("写入前自动备份 · SHA-256 提权校验并刷新 DNS").Style(
+			s.FontSize(11),
+			s.TextColor(s.Palette.TextMuted),
+			s.NoShrink(true),
+			s.NoWrap(true),
+		)
+	})
+}
+
+var (
+	btnStyleDefault = s.Of(
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.TextColor(s.Palette.Text),
+		s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)),
+		s.Pressed(s.Background(s.Palette.SurfacePressed)),
+	)
+	btnStylePrimary = s.Of(
+		s.Background(s.Palette.Accent),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Accent),
+		s.TextColor(s.Palette.AccentText),
+		s.Hover(s.Background(s.Palette.AccentHover)),
+		s.Pressed(s.Background(s.Palette.AccentPressed)),
+	)
+	btnStyleFilled = s.Of(
+		s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.05), s.RGBA(255, 255, 255, 0.08))),
+		s.BorderWidth(1),
+		s.BorderColor(s.Transparent),
+		s.TextColor(s.Palette.Text),
+		s.Hover(s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.09), s.RGBA(255, 255, 255, 0.13)))),
+		s.Pressed(s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.13), s.RGBA(255, 255, 255, 0.18)))),
+	)
+	btnStyleDangerSubtle = s.Of(
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.LightDark(s.RGB(0xFE, 0xCA, 0xCA), s.RGB(0x99, 0x1B, 0x1B))),
+		s.TextColor(s.Palette.Danger),
+		s.Hover(s.Background(s.LightDark(s.RGB(0xFE, 0xF2, 0xF2), s.RGB(0x2E, 0x16, 0x16)))),
+	)
+	btnStyleDangerArmed = s.Of(
+		s.Background(s.Palette.Danger),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Danger),
+		s.TextColor(s.RGB(255, 255, 255)),
+		s.Hover(s.Opacity(0.9)),
+	)
+	btnStyleWarningArmed = s.Of(
+		s.Background(s.Palette.Warning),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Warning),
+		s.TextColor(s.RGB(255, 255, 255)),
+		s.Hover(s.Opacity(0.9)),
+	)
+)
+
+func reactiveButton[V ui.StringValue](
+	label V,
+	base s.Attr,
+	disabled func() bool,
+	armed func() bool,
+	armedStyle s.Attr,
+	onClick func(),
+) ui.Element {
+	attrs := []s.Attr{
+		s.Padding(4, 10),
+		s.Gap(5),
+		s.Radius(6),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.FontSize(12),
+		s.FontWeight(s.Medium),
+		s.NoShrink(true),
+		s.Cursor(s.CursorPointer),
+		base,
+	}
+	if armed != nil {
+		attrs = append(attrs, s.When(armed, armedStyle))
+	}
+	btn := ui.ButtonBase()
+	if disabled != nil {
+		btn.Disabled(disabled)
+	}
+	if onClick != nil {
+		btn.OnClick(onClick)
+	}
+	btn.Style(attrs...).Children(func() {
+		ui.Text(label).Style(s.NoWrap(true))
+	})
+	return btn
+}
+
+func backupReasonLabel(reason string) string {
+	switch reason {
+	case "pre_apply":
+		return "应用前自动备份"
+	default:
+		if strings.TrimSpace(reason) == "" {
+			return "系统备份"
+		}
+		return reason
+	}
 }
 
 func filterProfiles(profiles []hostsservice.Profile, query string) []hostsservice.Profile {

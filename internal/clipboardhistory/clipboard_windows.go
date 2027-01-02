@@ -6,12 +6,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"image"
-	"image/draw"
 	"image/png"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -24,9 +21,6 @@ const (
 	cfDIB         = 8
 	cfUnicodeText = 13
 	cfDIBV5       = 17
-
-	biRGB       = 0
-	biBitFields = 3
 
 	gmemMoveable = 0x0002
 
@@ -368,7 +362,7 @@ func readUnicodeTextFromOpenClipboard() (string, error) {
 	for end < len(data) && data[end] != 0 {
 		end++
 	}
-	return strings.TrimSpace(windows.UTF16ToString(data[:end])), nil
+	return windows.UTF16ToString(data[:end]), nil
 }
 
 func copyClipboardData(format uintptr) ([]byte, error) {
@@ -522,125 +516,4 @@ func writeClipboardWithRetry(operation func() error) error {
 		return nil
 	}
 	return lastErr
-}
-
-func dibToPNG(dib []byte) ([]byte, error) {
-	img, err := dibToImage(dib)
-	if err != nil {
-		return nil, err
-	}
-	var out bytes.Buffer
-	encoder := png.Encoder{CompressionLevel: png.BestCompression}
-	if err := encoder.Encode(&out, img); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
-}
-
-func dibToImage(dib []byte) (*image.RGBA, error) {
-	if len(dib) < 40 {
-		return nil, fmt.Errorf("剪贴板图片数据太短")
-	}
-	headerSize := int(binary.LittleEndian.Uint32(dib[0:4]))
-	if headerSize < 40 || headerSize > len(dib) {
-		return nil, fmt.Errorf("不支持的剪贴板图片头")
-	}
-	width := int(int32(binary.LittleEndian.Uint32(dib[4:8])))
-	rawHeight := int(int32(binary.LittleEndian.Uint32(dib[8:12])))
-	if width <= 0 || rawHeight == 0 {
-		return nil, fmt.Errorf("剪贴板图片尺寸无效")
-	}
-	topDown := rawHeight < 0
-	height := rawHeight
-	if height < 0 {
-		height = -height
-	}
-	bpp := int(binary.LittleEndian.Uint16(dib[14:16]))
-	compression := binary.LittleEndian.Uint32(dib[16:20])
-	if bpp != 24 && bpp != 32 {
-		return nil, fmt.Errorf("暂不支持 %d-bit 剪贴板图片", bpp)
-	}
-	if compression != biRGB && compression != biBitFields {
-		return nil, fmt.Errorf("暂不支持压缩剪贴板图片")
-	}
-
-	offset := headerSize
-	if headerSize == 40 && compression == biBitFields {
-		offset += 12
-	}
-	if offset >= len(dib) {
-		return nil, fmt.Errorf("剪贴板图片像素数据缺失")
-	}
-	stride := ((width*bpp + 31) / 32) * 4
-	if offset+stride*height > len(dib) {
-		return nil, fmt.Errorf("剪贴板图片像素数据不完整")
-	}
-
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	hasAlpha := false
-	step := bpp / 8
-	for y := 0; y < height; y++ {
-		sourceY := y
-		if !topDown {
-			sourceY = height - 1 - y
-		}
-		row := dib[offset+sourceY*stride : offset+(sourceY+1)*stride]
-		dstRow := img.Pix[y*img.Stride : y*img.Stride+width*4]
-		for x := 0; x < width; x++ {
-			srcOff := x * step
-			dstOff := x * 4
-			dstRow[dstOff] = row[srcOff+2]
-			dstRow[dstOff+1] = row[srcOff+1]
-			dstRow[dstOff+2] = row[srcOff]
-			if bpp == 32 {
-				a := row[srcOff+3]
-				if a != 0 {
-					hasAlpha = true
-				}
-				dstRow[dstOff+3] = a
-			} else {
-				dstRow[dstOff+3] = 255
-			}
-		}
-	}
-	if bpp == 32 && !hasAlpha {
-		for i := 3; i < len(img.Pix); i += 4 {
-			img.Pix[i] = 255
-		}
-	}
-	return img, nil
-}
-
-func imageToDIB(src image.Image) []byte {
-	bounds := src.Bounds()
-	width := bounds.Dx()
-	height := bounds.Dy()
-	rgba := image.NewRGBA(image.Rect(0, 0, width, height))
-	draw.Draw(rgba, rgba.Bounds(), src, bounds.Min, draw.Src)
-
-	stride := width * 4
-	pixelBytes := stride * height
-	dib := make([]byte, 40+pixelBytes)
-	binary.LittleEndian.PutUint32(dib[0:4], 40)
-	binary.LittleEndian.PutUint32(dib[4:8], uint32(width))
-	binary.LittleEndian.PutUint32(dib[8:12], uint32(height))
-	binary.LittleEndian.PutUint16(dib[12:14], 1)
-	binary.LittleEndian.PutUint16(dib[14:16], 32)
-	binary.LittleEndian.PutUint32(dib[16:20], biRGB)
-	binary.LittleEndian.PutUint32(dib[20:24], uint32(pixelBytes))
-
-	offset := 40
-	for y := 0; y < height; y++ {
-		sourceY := height - 1 - y
-		srcRow := rgba.Pix[sourceY*rgba.Stride : sourceY*rgba.Stride+width*4]
-		dstRow := dib[offset+y*stride : offset+(y+1)*stride]
-		for x := 0; x < width; x++ {
-			i := x * 4
-			dstRow[i] = srcRow[i+2]
-			dstRow[i+1] = srcRow[i+1]
-			dstRow[i+2] = srcRow[i]
-			dstRow[i+3] = srcRow[i+3]
-		}
-	}
-	return dib
 }

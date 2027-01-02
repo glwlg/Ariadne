@@ -12,8 +12,9 @@ import (
 )
 
 var (
-	reToken         = regexp.MustCompile(`⟪([A-Z]+)_(\d{3,})(?:_(\d{2,}))?⟫`)
-	reAnyToken      = regexp.MustCompile(`⟪([^⟪⟫\r\n]{1,48})⟫`)
+	reToken            = regexp.MustCompile(`⟪([A-Z]+)_(\d{3,})(?:_(\d{2,}))?⟫`)
+	reSemanticNumbered = regexp.MustCompile(`^⟪([^⟪⟫\r\n]+?)_(\d{2,})⟫$`)
+	reAnyToken         = regexp.MustCompile(`⟪([^⟪⟫\r\n]{1,48})⟫`)
 	reTolerantToken = regexp.MustCompile(`⟪([^⟪⟫\r\n]{1,48})⟫|<<([^<>\r\n]{1,48})>>|【([^【】\r\n]{1,48})】`)
 	rePhoneCN       = regexp.MustCompile(`(?:^|[^0-9])(1[3-9]\d{9})(?:$|[^0-9])`)
 	reIDCardCN    = regexp.MustCompile(`(?:^|[^0-9A-Za-z])([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx])(?:$|[^0-9A-Za-z])`)
@@ -78,20 +79,88 @@ func ParseTokenParts(token string) (prefix string, baseSeq int, aliasSeq int, ok
 	return m[1], base, alias, true
 }
 
-// TokenGroupBase returns the shared entity group key (e.g. "ORG_001") for both
-// a group lead token (`⟪ORG_001⟫`) and its alias tokens (`⟪ORG_001_001⟫`).
-func TokenGroupBase(token string) string {
-	m := reToken.FindStringSubmatch(token)
-	if len(m) != 4 {
-		return ""
+// ParseSemanticTokenParts splits numbered semantic tokens like `⟪集团总部_001⟫` (seq=1, root)
+// or `⟪集团总部_002⟫` (seq=2, group alias). Returns ok=false for coded tokens (`⟪ORG_001⟫`).
+func ParseSemanticTokenParts(token string) (base string, seq int, ok bool) {
+	if reToken.MatchString(token) {
+		return "", 0, false
 	}
-	return m[1] + "_" + m[2]
+	m := reSemanticNumbered.FindStringSubmatch(token)
+	if len(m) != 3 {
+		return "", 0, false
+	}
+	b := strings.TrimSpace(m[1])
+	n, err := strconv.Atoi(m[2])
+	if b == "" || err != nil || n <= 0 {
+		return "", 0, false
+	}
+	return b, n, true
+}
+
+// TokenGroupBase returns the shared entity group key for both coded tokens
+// (`⟪ORG_001⟫` / `⟪ORG_001_001⟫` -> `"ORG_001"`) and numbered semantic tokens
+// (`⟪集团总部_001⟫` / `⟪集团总部_002⟫` -> `"集团总部"`).
+func TokenGroupBase(token string) string {
+	if m := reToken.FindStringSubmatch(token); len(m) == 4 {
+		return m[1] + "_" + m[2]
+	}
+	if base, _, ok := ParseSemanticTokenParts(token); ok {
+		return base
+	}
+	return ""
 }
 
 // TokenIsGroupAlias reports whether token is a sub-alias inside a sensitive word group.
+// For coded groups, `_001`/`_002` suffixes after `ORG_001` are aliases.
+// For numbered semantic groups, `_001` is the root and `_002`/`_003`... are aliases.
 func TokenIsGroupAlias(token string) bool {
-	_, _, aliasSeq, ok := ParseTokenParts(token)
-	return ok && aliasSeq > 0
+	if _, _, aliasSeq, ok := ParseTokenParts(token); ok {
+		return aliasSeq > 0
+	}
+	if _, seq, ok := ParseSemanticTokenParts(token); ok {
+		return seq > 1
+	}
+	return false
+}
+
+// TokenGroupSortSeq returns the within-group sort order (0 for root, 1+ for child aliases).
+func TokenGroupSortSeq(token string) int {
+	if _, _, aliasSeq, ok := ParseTokenParts(token); ok {
+		return aliasSeq
+	}
+	if _, seq, ok := ParseSemanticTokenParts(token); ok {
+		if seq <= 1 {
+			return 0
+		}
+		return seq
+	}
+	return 0
+}
+
+func isCodedGroupBase(base string) bool {
+	return reToken.MatchString("⟪" + base + "⟫")
+}
+
+func groupRootTokenForBase(base string) string {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return ""
+	}
+	if isCodedGroupBase(base) {
+		return "⟪" + base + "⟫"
+	}
+	return fmt.Sprintf("⟪%s_001⟫", base)
+}
+
+func groupAliasTokenForBase(base string, childIdx1Based int) string {
+	base = strings.TrimSpace(base)
+	if childIdx1Based < 1 {
+		childIdx1Based = 1
+	}
+	if isCodedGroupBase(base) {
+		return fmt.Sprintf("⟪%s_%03d⟫", base, childIdx1Based)
+	}
+	return fmt.Sprintf("⟪%s_%03d⟫", base, childIdx1Based+1)
 }
 
 // CategoryForTokenPrefix maps a token prefix ("ORG", "PERSON", ...) back to its category.
@@ -131,8 +200,9 @@ func tokenMatchesCategory(token string, cat RedactionCategory) bool {
 	return prefix == CategoryTokenPrefix(cat)
 }
 
-// FormatSemanticToken normalizes a user-supplied semantic alias (e.g. "集团总部", "子公司A",
-// "⟪人员_P01⟫") into a canonical delimited token ("⟪集团总部⟫"). Returns "" when empty/invalid.
+// FormatSemanticToken normalizes a user-supplied semantic alias (e.g. "集团总部", "子公司A")
+// into a canonical numbered delimited token ("⟪集团总部_001⟫"). If the input already carries
+// a numeric suffix (e.g. "集团总部_002") it is preserved cleanly without double-numbering.
 func FormatSemanticToken(alias string) string {
 	s := strings.TrimSpace(alias)
 	for _, pair := range [][2]string{{"⟪", "⟫"}, {"<<", ">>"}, {"【", "】"}, {"[", "]"}} {
@@ -146,10 +216,14 @@ func FormatSemanticToken(alias string) string {
 		return ""
 	}
 	runes := []rune(s)
-	if len(runes) > 48 {
-		s = string(runes[:48])
+	if len(runes) > 44 {
+		s = string(runes[:44])
 	}
-	return "⟪" + s + "⟫"
+	cand := "⟪" + s + "⟫"
+	if reToken.MatchString(cand) || reSemanticNumbered.MatchString(cand) {
+		return cand
+	}
+	return "⟪" + s + "_001⟫"
 }
 
 // IsSemanticToken reports whether token is a valid delimited semantic alias (e.g. ⟪集团总部⟫)
@@ -203,16 +277,28 @@ func nextTokenForEntries(entries []RedactionEntry, cat RedactionCategory) string
 func nextAliasTokenForGroup(entries []RedactionEntry, base string) string {
 	base = strings.TrimSpace(base)
 	used := make(map[string]struct{}, len(entries))
-	maxAlias := 0
+	coded := isCodedGroupBase(base)
+	maxSeq := 0
+	if !coded {
+		// Semantic group roots occupy _001, so child aliases start at _002.
+		maxSeq = 1
+	}
 	for _, e := range entries {
 		used[e.Token] = struct{}{}
-		if TokenGroupBase(e.Token) == base {
-			if _, _, aliasSeq, ok := ParseTokenParts(e.Token); ok && aliasSeq > maxAlias {
-				maxAlias = aliasSeq
+		if TokenGroupBase(e.Token) != base {
+			continue
+		}
+		if coded {
+			if _, _, aliasSeq, ok := ParseTokenParts(e.Token); ok && aliasSeq > maxSeq {
+				maxSeq = aliasSeq
+			}
+		} else {
+			if _, seq, ok := ParseSemanticTokenParts(e.Token); ok && seq > maxSeq {
+				maxSeq = seq
 			}
 		}
 	}
-	next := maxAlias + 1
+	next := maxSeq + 1
 	for {
 		cand := fmt.Sprintf("⟪%s_%03d⟫", base, next)
 		if _, exists := used[cand]; !exists {
@@ -244,14 +330,14 @@ func SplitAliasPlaintexts(raw string) []string {
 }
 
 // ExtractSameEntityGroups inspects redacted text and returns sorted groups of >=2 distinct tokens
-// sharing the same base entity prefix (e.g. ["⟪ORG_001⟫", "⟪ORG_001_001⟫", "⟪ORG_001_002⟫"]).
+// sharing the same base entity prefix (e.g. ["⟪ORG_001⟫", "⟪ORG_001_001⟫"] or ["⟪集团总部_001⟫", "⟪集团总部_002⟫"]).
 // Zero plaintext is ever included; this gives LLMs unambiguous entity co-reference cues.
 func ExtractSameEntityGroups(text string) [][]string {
 	if text == "" || !strings.Contains(text, "⟪") {
 		return nil
 	}
 	byBase := make(map[string]map[string]struct{})
-	for _, tok := range reToken.FindAllString(text, -1) {
+	for _, tok := range reAnyToken.FindAllString(text, -1) {
 		base := TokenGroupBase(tok)
 		if base == "" {
 			continue
@@ -278,10 +364,10 @@ func ExtractSameEntityGroups(text string) [][]string {
 			toks = append(toks, tok)
 		}
 		sort.Slice(toks, func(i, j int) bool {
-			_, _, ai, _ := ParseTokenParts(toks[i])
-			_, _, aj, _ := ParseTokenParts(toks[j])
-			if ai != aj {
-				return ai < aj
+			si := TokenGroupSortSeq(toks[i])
+			sj := TokenGroupSortSeq(toks[j])
+			if si != sj {
+				return si < sj
 			}
 			return toks[i] < toks[j]
 		})
@@ -602,8 +688,9 @@ func (r *Redactor) redactText(input string, allowExtra bool, isPath bool) Redact
 		return true
 	}
 
-	// Pass 1: Protect already-redacted tokens so they are never double-matched.
-	for _, loc := range reToken.FindAllStringIndex(input, -1) {
+	// Pass 1: Protect all already-redacted tokens (coded AND semantic, e.g. ⟪集团总部_001⟫)
+	// so Pass 2 dictionary matching never corrupts existing delimited tokens.
+	for _, loc := range reAnyToken.FindAllStringIndex(input, -1) {
 		for i := loc[0]; i < loc[1]; i++ {
 			occupied[i] = true
 		}
@@ -625,10 +712,31 @@ func (r *Redactor) redactText(input string, allowExtra bool, isPath bool) Redact
 		}
 	}
 
-	// Pass 2: Global dictionary entries (longest-first).
+	// Pass 2: Global dictionary entries (longest-first, ASCII case-insensitive for Latin terms).
+	var asciiFolded string
+	asciiFoldBuilt := false
 	for _, entry := range custom {
 		needle := entry.Plaintext
 		if needle == "" {
+			continue
+		}
+		if hasASCIILetter(needle) {
+			if !asciiFoldBuilt {
+				asciiFolded = foldASCIIBytes(input)
+				asciiFoldBuilt = true
+			}
+			foldedNeedle := foldASCIIBytes(needle)
+			offset := 0
+			for {
+				idx := strings.Index(asciiFolded[offset:], foldedNeedle)
+				if idx < 0 {
+					break
+				}
+				s := offset + idx
+				e := s + len(foldedNeedle)
+				claim(s, e, entry)
+				offset = e
+			}
 			continue
 		}
 		offset := 0
@@ -872,6 +980,135 @@ func (r *Redactor) LookupToken(token string) (RedactionEntry, bool) {
 	defer r.mu.RUnlock()
 	e, ok := r.byToken[token]
 	return e, ok
+}
+
+func hasASCIILetter(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+			return true
+		}
+	}
+	return false
+}
+
+// foldASCIIBytes lowercases only ASCII A-Z bytes, preserving exact 1-to-1 byte offsets
+// across arbitrary UTF-8 strings (non-ASCII UTF-8 bytes all have high bit >= 0x80).
+func foldASCIIBytes(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
+// DetectAnySensitive performs a read-only check (no runtime token allocation or DB writes)
+// against all built-in sensitive detectors (secrets, emails, private IPs/internal hosts,
+// ID cards, phones) for post-redaction audit verification.
+func (r *Redactor) DetectAnySensitive(input string) (bool, RedactionCategory) {
+	if r == nil || strings.TrimSpace(input) == "" {
+		return false, ""
+	}
+	r.mu.RLock()
+	rules := r.rules
+	r.mu.RUnlock()
+
+	occupied := make([]bool, len(input))
+	for _, loc := range reAnyToken.FindAllStringIndex(input, -1) {
+		for i := loc[0]; i < loc[1]; i++ {
+			occupied[i] = true
+		}
+	}
+
+	var foundCat RedactionCategory
+	probeClaim := func(start, end int, entry RedactionEntry) bool {
+		if start < 0 || end <= start || end > len(input) {
+			return false
+		}
+		if overlaps(occupied, start, end) {
+			return false
+		}
+		if foundCat == "" {
+			foundCat = entry.Category
+			if foundCat == "" {
+				foundCat = CatSecret
+			}
+		}
+		return true
+	}
+
+	// Use a detached ephemeral redactor copy so probing never mutates r.modelByPlain or triggers SQLite writes.
+	probe := &Redactor{
+		rules:        rules,
+		byPlain:      map[string]RedactionEntry{},
+		byToken:      map[string]RedactionEntry{},
+		modelByPlain: map[string]RedactionEntry{},
+		prefixSeq:    map[string]int{},
+	}
+	lines := splitLineSpans(input)
+	if rules.Secret {
+		probe.claimBuiltInSecrets(input, lines, occupied, probeClaim)
+		if foundCat != "" {
+			return true, foundCat
+		}
+		for _, re := range reSecretPatterns {
+			for _, loc := range re.FindAllStringIndex(input, -1) {
+				if !overlaps(occupied, loc[0], loc[1]) {
+					return true, CatSecret
+				}
+			}
+		}
+	}
+	if rules.Email {
+		for _, loc := range reEmail.FindAllStringIndex(input, -1) {
+			if !overlaps(occupied, loc[0], loc[1]) {
+				return true, CatEmail
+			}
+		}
+	}
+	if rules.IP {
+		for _, loc := range reIPv4.FindAllStringSubmatchIndex(input, -1) {
+			s, e := loc[2], loc[3]
+			val := input[s:e]
+			if val == "0.0.0.0" || val == "127.0.0.1" {
+				continue
+			}
+			if !overlaps(occupied, s, e) {
+				return true, CatIP
+			}
+		}
+		probe.claimInternalHosts(input, lines, occupied, probeClaim)
+		if foundCat != "" {
+			return true, foundCat
+		}
+	}
+	if rules.IDCard {
+		for _, loc := range reIDCardCN.FindAllStringSubmatchIndex(input, -1) {
+			if !overlaps(occupied, loc[2], loc[3]) {
+				return true, CatIDCard
+			}
+		}
+	}
+	if rules.Phone {
+		for _, loc := range rePhoneCN.FindAllStringSubmatchIndex(input, -1) {
+			if !overlaps(occupied, loc[2], loc[3]) {
+				return true, CatPhone
+			}
+		}
+	}
+	return false, ""
 }
 
 func overlaps(occupied []bool, start, end int) bool {

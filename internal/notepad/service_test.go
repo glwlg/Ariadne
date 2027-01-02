@@ -384,6 +384,175 @@ func TestSaveCopySaveAllRenameCloseAllAndReopenClosed(t *testing.T) {
 	}
 }
 
+func TestEncodingCRAndMixedEOLAndBinaryLatin1NotGBK(t *testing.T) {
+	// CR-only and Mixed EOL detection
+	if got := DetectEOL("a\rb\rc"); got != EOLCR {
+		t.Fatalf("DetectEOL CR-only = %s, want CR", got)
+	}
+	if got := DetectEOL("a\r\nb\nc"); got != EOLMixed {
+		t.Fatalf("DetectEOL Mixed(CRLF+LF) = %s, want MIXED", got)
+	}
+	if got := DetectEOL("a\rb\nc"); got != EOLMixed {
+		t.Fatalf("DetectEOL Mixed(CR+LF) = %s, want MIXED", got)
+	}
+	crBytes, err := Encode("line1\nline2\nline3", EncodingUTF8, EOLCR)
+	if err != nil || string(crBytes) != "line1\rline2\rline3" {
+		t.Fatalf("Encode EOLCR unexpected: %q err=%v", string(crBytes), err)
+	}
+
+	// Binary PNG header + NUL bytes must NOT be misclassified as GBK
+	pngHeader := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R', 0xFF, 0xFE}
+	_, binEnc, _ := DetectAndDecode(pngHeader)
+	if binEnc == EncodingGBK {
+		t.Fatalf("binary PNG bytes were misclassified as GBK")
+	}
+
+	// Latin-1 / ISO-8859-1 prose must NOT be misclassified as GBK
+	for _, sample := range [][]byte{
+		[]byte("caf\xe9 r\xe9sum\xe9 na\xefve \xa9 2026\n"),
+		[]byte("r\xe9sum\xe9s \xfcber se\xf1or\n"),
+		[]byte("price: \xa310 or \xa520\n"),
+	} {
+		decoded, enc, _ := DetectAndDecode(sample)
+		if enc == EncodingGBK {
+			t.Fatalf("Latin-1 sample %x misclassified as GBK", sample)
+		}
+		if strings.ContainsRune(decoded, '\uFFFD') {
+			t.Fatalf("Latin-1 sample %x decoded with replacement chars: %q", sample, decoded)
+		}
+	}
+
+	// Genuine GBK Chinese text MUST still be detected as GBK
+	gbkRaw, err := Encode("方寸记事本中文编码检测", EncodingGBK, EOLLF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotText, gotEnc, gotEOL := DetectAndDecode(gbkRaw)
+	if gotEnc != EncodingGBK || gotText != "方寸记事本中文编码检测" || gotEOL != EOLCRLF {
+		t.Fatalf("genuine GBK failed: enc=%s text=%q eol=%s", gotEnc, gotText, gotEOL)
+	}
+}
+
+func TestSQLThreeByteOperatorAndLargeLinearPerformance(t *testing.T) {
+	raw := `select payload->>'name', meta#>>'{a,b}', payload->'id' from events where payload->>'kind' = 'click';`
+	formatted, err := FormatSQL(raw)
+	if err != nil {
+		t.Fatalf("FormatSQL failed: %v", err)
+	}
+	if !strings.Contains(formatted, "->>") || !strings.Contains(formatted, "#>>") {
+		t.Fatalf("expected 3-byte JSON operators preserved, got:\n%s", formatted)
+	}
+	if strings.Contains(formatted, "-> >") || strings.Contains(formatted, "#> >") {
+		t.Fatalf("3-byte operator was split into 2+1 bytes:\n%s", formatted)
+	}
+	minified, err := MinifySQL(formatted)
+	if err != nil || !strings.Contains(minified, "->>") || strings.Contains(minified, "-> >") {
+		t.Fatalf("MinifySQL mangled ->>: %q err=%v", minified, err)
+	}
+
+	// Exercise large SQL with thousands of clauses/commas to confirm O(N) builder performance.
+	var sb strings.Builder
+	sb.WriteString("SELECT ")
+	for i := 0; i < 3000; i++ {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString("col_a")
+	}
+	sb.WriteString(" FROM big_table WHERE ")
+	for i := 0; i < 1000; i++ {
+		if i > 0 {
+			sb.WriteString(" AND ")
+		}
+		sb.WriteString("x = 1")
+	}
+	if out, err := FormatSQL(sb.String()); err != nil || len(out) == 0 {
+		t.Fatalf("large FormatSQL failed: err=%v len=%d", err, len(out))
+	}
+}
+
+func TestXMLPreservesNamespacePrefixesAndValidatesTags(t *testing.T) {
+	raw := `<?xml version="1.0" encoding="UTF-8"?><ns:envelope xmlns:ns="http://example.com/ns" ns:ver="2"><ns:item id="1">hello</ns:item></ns:envelope>`
+	formatted, err := FormatXML(raw)
+	if err != nil {
+		t.Fatalf("FormatXML failed: %v", err)
+	}
+	for _, want := range []string{`xmlns:ns="http://example.com/ns"`, `<ns:envelope`, `ns:ver="2"`, `<ns:item id="1">hello</ns:item>`, `</ns:envelope>`} {
+		if !strings.Contains(formatted, want) {
+			t.Fatalf("FormatXML lost namespace token %q:\n%s", want, formatted)
+		}
+	}
+	minified, err := MinifyXML(formatted)
+	if err != nil {
+		t.Fatalf("MinifyXML failed: %v", err)
+	}
+	if !strings.Contains(minified, `<ns:envelope xmlns:ns="http://example.com/ns" ns:ver="2"><ns:item id="1">hello</ns:item></ns:envelope>`) {
+		t.Fatalf("MinifyXML mangled namespaces: %s", minified)
+	}
+	if _, err := FormatXML(`<ns:a></ns:b>`); err == nil {
+		t.Fatal("expected error for mismatched XML closing tag")
+	}
+	if _, err := FormatXML(`<ns:a><ns:b/>`); err == nil {
+		t.Fatal("expected error for unclosed XML tag")
+	}
+}
+
+func TestJSONTreePathEscapesSpecialKeysUnambiguously(t *testing.T) {
+	raw := `{"a.b": 1, "a": {"b": 2}, "x[0]": 3, "x": [4], "": 5}`
+	root, err := ParseJSONTree(raw)
+	if err != nil {
+		t.Fatalf("ParseJSONTree failed: %v", err)
+	}
+	paths := map[string]string{}
+	var walk func(n *JSONNode)
+	walk = func(n *JSONNode) {
+		if prev, dup := paths[n.Path]; dup {
+			t.Fatalf("duplicate JSONNode.Path %q for values %s and %s", n.Path, prev, n.RawValue)
+		}
+		paths[n.Path] = n.RawValue
+		for _, ch := range n.Children {
+			walk(ch)
+		}
+	}
+	walk(root)
+
+	if paths[`$["a.b"]`] != "1" {
+		t.Fatalf("expected $[\"a.b\"] = 1, got paths=%#v", paths)
+	}
+	if paths[`$.a.b`] != "2" {
+		t.Fatalf("expected $.a.b = 2, got paths=%#v", paths)
+	}
+	if paths[`$["x[0]"]`] != "3" || paths[`$.x[0]`] != "4" {
+		t.Fatalf("expected bracket key distinct from array index, got paths=%#v", paths)
+	}
+	if paths[`$[""]`] != "5" {
+		t.Fatalf("expected empty key escaped as $[\"\"], got paths=%#v", paths)
+	}
+}
+
+func TestDefaultWordWrapHonoredOnOpenFile(t *testing.T) {
+	dir := t.TempDir()
+	svc := NewServiceWithPath(filepath.Join(dir, "notepad.json"))
+	defer svc.Close()
+
+	svc.SetDefaultWordWrap(false)
+	t1 := svc.NewTab()
+	if t1.WordWrap {
+		t.Fatal("expected NewTab to honor defaultWordWrap=false")
+	}
+	p := filepath.Join(dir, "nowrap.txt")
+	if err := os.WriteFile(p, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := svc.OpenFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened.WordWrap {
+		t.Fatal("expected OpenFile to honor defaultWordWrap=false")
+	}
+}
+
 func BenchmarkNotepadCoreOperations(b *testing.B) {
 	largeText := strings.Repeat("日志行：访问 https://example.com/api/v1/items?page=1 处理完成 200 OK\n", 2000) // ~140 KB, 2000 lines
 

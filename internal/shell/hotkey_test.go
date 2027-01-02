@@ -2,6 +2,7 @@ package shell
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 )
 
@@ -150,5 +151,67 @@ func TestManagedGlobalHotkeyUsesRegistryLifecycle(t *testing.T) {
 	}
 	if registry.IsRegistered("Ctrl+Shift+F12") {
 		t.Fatal("expected stopped registration to be removed")
+	}
+}
+
+func TestParseHotkeySupportsSuperModifier(t *testing.T) {
+	spec, err := ParseHotkey("Super+Shift+K")
+	if err != nil {
+		t.Fatalf("expected Super modifier to parse: %v", err)
+	}
+	if spec.Modifiers&modWin == 0 || spec.Modifiers&modShift == 0 || spec.KeyName != "K" {
+		t.Fatalf("unexpected Super spec: %#v", spec)
+	}
+	if got := spec.Accelerator(); got != "Shift+Super+K" {
+		t.Fatalf("unexpected canonical accelerator: %q", got)
+	}
+}
+
+func TestEvaluateScreenshotKeyEventRejectsExtraModifiersAndClearsDeadlockOnModifierReleaseFirst(t *testing.T) {
+	spec, err := ParseHotkey("alt+a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var down atomic.Bool
+
+	// Ctrl+Alt+A must NOT fire Alt+A (extra non-required modifier pressed).
+	extra := evaluateScreenshotKeyEvent(spec, &down, 'A', true, false, modAlt|modControl)
+	if extra.Consume || extra.Freeze || down.Load() {
+		t.Fatalf("Ctrl+Alt+A must not match Alt+A, got decision=%#v down=%v", extra, down.Load())
+	}
+
+	// Exact Alt+A fires and consumes.
+	first := evaluateScreenshotKeyEvent(spec, &down, 'A', true, false, modAlt)
+	if !first.Consume || !first.Freeze || !down.Load() {
+		t.Fatalf("Alt+A keydown must freeze and consume, got decision=%#v down=%v", first, down.Load())
+	}
+
+	// Holding Alt+A repeats: consumed without firing again.
+	rep := evaluateScreenshotKeyEvent(spec, &down, 'A', true, false, modAlt)
+	if !rep.Consume || rep.Freeze {
+		t.Fatalf("Alt+A repeat must consume without freezing, got %#v", rep)
+	}
+
+	// User releases Alt BEFORE releasing A (pressedMods == 0 on A keyup):
+	// down MUST be cleared so subsequent Alt+A never deadlocks!
+	relNoMod := evaluateScreenshotKeyEvent(spec, &down, 'A', false, true, 0)
+	if down.Load() {
+		t.Fatal("A keyup after Alt release must clear down state to prevent deadlock")
+	}
+	if !relNoMod.Consume || relNoMod.Freeze {
+		t.Fatalf("A keyup after armed Alt+A should consume release cleanly, got %#v", relNoMod)
+	}
+
+	// Next Alt+A MUST fire again (no deadlock).
+	second := evaluateScreenshotKeyEvent(spec, &down, 'A', true, false, modAlt)
+	if !second.Consume || !second.Freeze {
+		t.Fatalf("second Alt+A press after modifier-first release must fire, got %#v", second)
+	}
+
+	// Unrelated keyup of A when not down and without Alt must NOT be consumed.
+	down.Store(false)
+	unrelatedUp := evaluateScreenshotKeyEvent(spec, &down, 'A', false, true, 0)
+	if unrelatedUp.Consume || unrelatedUp.Freeze {
+		t.Fatalf("unrelated A keyup should not be consumed, got %#v", unrelatedUp)
 	}
 }

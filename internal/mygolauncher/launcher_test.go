@@ -21,6 +21,7 @@ func (p stubProvider) Search(string) []contracts.SearchResult {
 }
 
 func TestControllerSearchSelectionKeyboardAndIME(t *testing.T) {
+	ui.TakeTurn(t)
 	provider := stubProvider{
 		results: []contracts.SearchResult{
 			{
@@ -79,6 +80,7 @@ func TestControllerSearchSelectionKeyboardAndIME(t *testing.T) {
 
 	ctrl.OnShow(false)
 	tt := ui.NewTester(ctrl.render, WindowWidth, ExpandedHeight)
+	t.Cleanup(tt.Close)
 	tt.Frame()
 
 	ctrl.mu.Lock()
@@ -134,7 +136,8 @@ func TestControllerSearchSelectionKeyboardAndIME(t *testing.T) {
 	}
 }
 
-func TestPluginTriggerEnterCompletesKeyword(t *testing.T) {
+func TestPluginTriggerEnterAndTabCompleteKeyword(t *testing.T) {
+	ui.TakeTurn(t)
 	trigger := contracts.SearchResult{
 		ID:       "trig-json",
 		Type:     contracts.ResultPluginTrigger,
@@ -159,20 +162,121 @@ func TestPluginTriggerEnterCompletesKeyword(t *testing.T) {
 	ctrl.OnShow(false)
 
 	tt := ui.NewTester(ctrl.render, WindowWidth, ExpandedHeight)
+	t.Cleanup(tt.Close)
 	tt.Frame()
 
 	if !tt.HasText("json <payload>") || !tt.HasText(`json {"a":1}`) {
 		t.Fatalf("expected command usage and example in preview, got %q", tt.Texts())
 	}
 
-	tt.Key(0, ui.KeyEnter)
+	// Tab completes trigger keyword.
+	tt.Key(0, ui.KeyTab)
 	tt.Frame()
 
 	ctrl.mu.Lock()
 	gotQuery := ctrl.query
 	ctrl.mu.Unlock()
 	if gotQuery != "json " {
+		t.Fatalf("expected plugin trigger Tab to complete query to %q, got %q", "json ", gotQuery)
+	}
+
+	// Re-apply and verify Enter also completes keyword.
+	ctrl.applySearchResponse(ctrl.searchSeq, "js", contracts.SearchResponse{
+		Query:   "js",
+		Results: []contracts.SearchResult{trigger},
+		Elapsed: 2,
+	}, true)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+
+	ctrl.mu.Lock()
+	gotQuery = ctrl.query
+	ctrl.mu.Unlock()
+	if gotQuery != "json " {
 		t.Fatalf("expected plugin trigger Enter to complete query to %q, got %q", "json ", gotQuery)
+	}
+}
+
+func TestPageUpPageDownAndEscapeClearBeforeHide(t *testing.T) {
+	ui.TakeTurn(t)
+	many := make([]contracts.SearchResult, 0, 20)
+	for i := 0; i < 20; i++ {
+		many = append(many, contracts.SearchResult{
+			ID:       fmt.Sprintf("item-%02d", i),
+			Type:     contracts.ResultCommand,
+			Title:    fmt.Sprintf("命令项 %02d", i),
+			Subtitle: fmt.Sprintf("说明 %02d", i),
+		})
+	}
+
+	hiddenCount := 0
+	ctrl := NewController(Deps{
+		OnRequestHide: func() { hiddenCount++ },
+	})
+	ctrl.mu.Lock()
+	ctrl.query = "命令"
+	ctrl.queryDirtyFromCode = true
+	ctrl.mu.Unlock()
+	ctrl.applySearchResponse(0, "命令", contracts.SearchResponse{
+		Query:   "命令",
+		Results: many,
+		Elapsed: 2,
+	}, true)
+	ctrl.OnShow(false)
+
+	tt := ui.NewTester(ctrl.render, WindowWidth, ExpandedHeight)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
+	// PageDown jumps by pageJumpStep.
+	tt.Key(0, ui.KeyPageDown)
+	tt.Frame()
+	ctrl.mu.Lock()
+	afterPgDn := ctrl.selectedID
+	ctrl.mu.Unlock()
+	if afterPgDn != fmt.Sprintf("item-%02d", pageJumpStep) {
+		t.Fatalf("expected PageDown to jump to item-%02d, got %q", pageJumpStep, afterPgDn)
+	}
+
+	// PageUp returns to item-00 (clamped, never wrapping to bottom).
+	tt.Key(0, ui.KeyPageUp)
+	tt.Frame()
+	ctrl.mu.Lock()
+	afterPgUp := ctrl.selectedID
+	ctrl.mu.Unlock()
+	if afterPgUp != "item-00" {
+		t.Fatalf("expected PageUp to return to item-00, got %q", afterPgUp)
+	}
+
+	// Escape #1: clears pending confirmation without clearing query or hiding.
+	ctrl.setPendingConfirmation("danger-key", 5*time.Second)
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	ctrl.mu.Lock()
+	confirmAfter1 := ctrl.pendingConfirmKey
+	queryAfter1 := ctrl.query
+	ctrl.mu.Unlock()
+	if confirmAfter1 != "" || queryAfter1 != "命令" || hiddenCount != 0 {
+		t.Fatalf("first Escape should clear confirmation only: confirm=%q query=%q hidden=%d", confirmAfter1, queryAfter1, hiddenCount)
+	}
+
+	// Escape #2: clears non-empty query without hiding.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	ctrl.mu.Lock()
+	queryAfter2 := ctrl.query
+	ctrl.mu.Unlock()
+	if queryAfter2 != "" || hiddenCount != 0 {
+		t.Fatalf("second Escape should clear query without hiding: query=%q hidden=%d", queryAfter2, hiddenCount)
+	}
+
+	// Escape #3: query is empty, now hides launcher.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if hiddenCount != 1 {
+		t.Fatalf("third Escape with empty query should hide launcher, got hidden=%d", hiddenCount)
 	}
 }
 
@@ -209,7 +313,7 @@ func TestEncodeQRBitmapAndOnHideClearsPreviewBitmaps(t *testing.T) {
 		if _, ok := ctrl.previewBitmaps.Get("qr:https://fancun.local/qr"); ok {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 	}
 	if _, ok := ctrl.previewBitmaps.Get("qr:https://fancun.local/qr"); !ok {
 		t.Fatal("expected QR preview bitmap to populate previewBitmaps cache")
@@ -222,6 +326,7 @@ func TestEncodeQRBitmapAndOnHideClearsPreviewBitmaps(t *testing.T) {
 }
 
 func TestControllerTwoStepConfirmationForClipboardDelete(t *testing.T) {
+	ui.TakeTurn(t)
 	ctrl := NewController(Deps{})
 	action := contracts.PreviewAction{
 		ID:      "clipboard_delete",
@@ -239,6 +344,7 @@ func TestControllerTwoStepConfirmationForClipboardDelete(t *testing.T) {
 	}
 
 	tt := ui.NewTester(ctrl.render, WindowWidth, ExpandedHeight)
+	t.Cleanup(tt.Close)
 	tt.Frame()
 	if !tt.HasText("删除剪贴板记录") {
 		t.Fatalf("expected confirmation banner in footer, got %q", tt.Texts())
@@ -246,6 +352,7 @@ func TestControllerTwoStepConfirmationForClipboardDelete(t *testing.T) {
 }
 
 func TestMultilineResultTitleCollapsesToSingleLineInListAndHeader(t *testing.T) {
+	ui.TakeTurn(t)
 	formattedJSON := "{\n    \"qwe\": 123\n}"
 	res := contracts.SearchResult{
 		ID:       "json-format",
@@ -285,6 +392,7 @@ func TestMultilineResultTitleCollapsesToSingleLineInListAndHeader(t *testing.T) 
 	}
 
 	tt := ui.NewTester(ctrl.render, WindowWidth, ExpandedHeight)
+	t.Cleanup(tt.Close)
 	tt.Frame()
 	if !tt.HasText(wantTitle) {
 		t.Fatalf("expected rendered launcher to contain collapsed title %q, got %q", wantTitle, tt.Texts())
@@ -306,6 +414,7 @@ func TestMultilineResultTitleCollapsesToSingleLineInListAndHeader(t *testing.T) 
 }
 
 func TestTypingDebouncesSearchAndEnterExecutesPrimaryAction(t *testing.T) {
+	ui.TakeTurn(t)
 	openedCh := make(chan string, 1)
 	provider := stubProvider{
 		results: []contracts.SearchResult{
@@ -338,12 +447,13 @@ func TestTypingDebouncesSearchAndEnterExecutesPrimaryAction(t *testing.T) {
 
 	ctrl.OnShow(false)
 	tt := ui.NewTester(ctrl.render, WindowWidth, ExpandedHeight)
+	t.Cleanup(tt.Close)
 	tt.Frame()
 
 	tt.Type("settings")
 	tt.Frame()
 
-	// Wait for debounce (90ms) + SearchWithProgress to populate results.
+	// Wait for fast debounce + SearchWithFileDelay to populate results.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		ctrl.mu.Lock()
@@ -352,7 +462,7 @@ func TestTypingDebouncesSearchAndEnterExecutesPrimaryAction(t *testing.T) {
 		if n > 0 {
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 	tt.Frame()
 	if !tt.HasText("打开设置") {
@@ -385,6 +495,7 @@ func TestTypingDebouncesSearchAndEnterExecutesPrimaryAction(t *testing.T) {
 }
 
 func TestLauncherLeftAndRightPanesAreTopAlignedWithSingleAndManyResults(t *testing.T) {
+	ui.TakeTurn(t)
 	ctrl := NewController(Deps{})
 	single := contracts.SearchResult{
 		ID:       "tool-api",
@@ -405,27 +516,29 @@ func TestLauncherLeftAndRightPanesAreTopAlignedWithSingleAndManyResults(t *testi
 	}, true)
 
 	tt := ui.NewTester(ctrl.render, WindowWidth, ExpandedHeight)
+	t.Cleanup(tt.Close)
 	tt.Frame()
 
 	// Both the left "搜索结果" header and right preview body must sit near the top,
 	// never vertically centered in the 500px body.
-	headerInfo, ok := tt.Access("搜索结果")
+	headerInfo, ok := tt.AccessNamed("搜索结果")
 	if !ok || headerInfo.Bounds.Y >= 130 {
 		t.Fatalf("expected 搜索结果 header near top of left pane (Y < 130), got ok=%v info=%+v", ok, headerInfo)
 	}
-	previewInfo, ok := tt.Access("编辑请求、切换环境变量并查看响应断言结果。")
+	previewInfo, ok := tt.AccessNamed("编辑请求、切换环境变量并查看响应断言结果。")
 	if !ok || previewInfo.Bounds.Y >= 240 {
 		t.Fatalf("expected preview body near top of right pane (Y < 240), got ok=%v info=%+v", ok, previewInfo)
 	}
 
-	// Now populate 30 results and verify the top item ("打开 API 测试") is NOT pushed above the viewport!
-	many := make([]contracts.SearchResult, 0, 30)
+	// Populate 50 results into virtualized ui.List and verify top item stays near top
+	// and dark mode renders cleanly without panicking.
+	many := make([]contracts.SearchResult, 0, 50)
 	many = append(many, single)
-	for i := 1; i < 30; i++ {
+	for i := 1; i < 50; i++ {
 		many = append(many, contracts.SearchResult{
 			ID:       fmt.Sprintf("file-%d", i),
 			Type:     contracts.ResultFile,
-			Title:    "api",
+			Title:    fmt.Sprintf("api-file-%02d", i),
 			Subtitle: fmt.Sprintf(`C:\Users\luwei\workspace\project-%d\api`, i),
 		})
 	}
@@ -436,13 +549,34 @@ func TestLauncherLeftAndRightPanesAreTopAlignedWithSingleAndManyResults(t *testi
 	}, true)
 	tt.Frame()
 
-	firstInfo, ok := tt.Access("打开 API 测试")
+	firstInfo, ok := tt.AccessNamed("打开 API 测试")
 	if !ok || firstInfo.Bounds.Y < 80 || firstInfo.Bounds.Y >= 200 {
-		t.Fatalf("expected first result item to remain visible at top of left pane with 30 results, got ok=%v info=%+v", ok, firstInfo)
+		t.Fatalf("expected first result item to remain visible at top of left pane with 50 results, got ok=%v info=%+v", ok, firstInfo)
+	}
+	// Virtualization check: bottom-most item (49) should NOT be rendered while at scroll top.
+	if tt.HasText("api-file-49") {
+		t.Fatal("expected ui.List virtualization to avoid rendering far-offscreen row 49")
+	}
+
+	// Dark mode switch should render cleanly.
+	tt.SetDark(true)
+	tt.Frame()
+	if !tt.HasText("打开 API 测试") {
+		t.Fatal("expected dark mode launcher to render cleanly")
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked signal reads in launcher view: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects in launcher view: %v", se)
+	}
+	if sw := tt.StoreWrites(); len(sw) > 0 {
+		t.Fatalf("unexpected store writes during launcher render/effects: %v", sw)
 	}
 }
 
 func TestLauncherSecondaryShortcutsOpenParentAndCopyPath(t *testing.T) {
+	ui.TakeTurn(t)
 	copiedCh := make(chan string, 1)
 	fileRes := contracts.SearchResult{
 		ID:       "file-demo",
@@ -475,26 +609,29 @@ func TestLauncherSecondaryShortcutsOpenParentAndCopyPath(t *testing.T) {
 	ctrl.OnShow(false)
 
 	tt := ui.NewTester(ctrl.render, WindowWidth, ExpandedHeight)
+	t.Cleanup(tt.Close)
 	tt.Frame()
 
-	if !tt.HasText("Ctrl+Enter") || !tt.HasText("Ctrl+Shift+C") {
-		t.Fatalf("expected footer shortcut hints for open_parent and copy_path, got %q", tt.Texts())
+	wantOpenParent := (ui.KeyShortcut{Mods: ui.Cmd, Key: ui.KeyEnter}).String()
+	wantCopyPath := (ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyC}).String()
+	if !tt.HasText(wantOpenParent) || !tt.HasText(wantCopyPath) {
+		t.Fatalf("expected footer shortcut hints %q and %q, got %q", wantOpenParent, wantCopyPath, tt.Texts())
 	}
 
-	// Ctrl+Shift+C copies the path even when search input is focused.
+	// Cmd+Shift+C copies the path even when search input is focused.
 	tt.Key(ui.Cmd|ui.Shift, ui.KeyC)
 	tt.Frame()
 	select {
 	case got := <-copiedCh:
 		if got != `C:\work\notes.md` {
-			t.Fatalf("expected Ctrl+Shift+C to copy path, got %q", got)
+			t.Fatalf("expected Cmd+Shift+C to copy path, got %q", got)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for Ctrl+Shift+C copy_path action")
+		t.Fatal("timed out waiting for Cmd+Shift+C copy_path action")
 	}
 
-	// Ctrl+Enter matches open_parent action.
+	// Cmd+Enter matches open_parent action.
 	if !ctrl.runSelectedOpenParent() {
-		t.Fatal("expected Ctrl+Enter to match open_parent action")
+		t.Fatal("expected Cmd+Enter to match open_parent action")
 	}
 }

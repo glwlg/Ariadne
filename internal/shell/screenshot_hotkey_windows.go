@@ -151,83 +151,71 @@ func startScreenshotHotkeyHook(spec HotkeySpec, freeze func()) (screenshotHotkey
 	return startWindowsScreenshotHotkeyHook(spec, freeze)
 }
 
-func screenshotKeyboardHookProc(code int32, wParam, lParam uintptr) uintptr {
+func callNextScreenshotHook(code int32, wParam, lParam uintptr) uintptr {
 	next, _, _ := procCallNextHookEx.Call(0, uintptr(code), wParam, lParam)
+	return next
+}
+
+func screenshotKeyboardHookProc(code int32, wParam, lParam uintptr) uintptr {
 	if code < 0 || lParam == 0 {
-		return next
+		return callNextScreenshotHook(code, wParam, lParam)
 	}
 	info := (*screenshotLowLevelKeyboard)(unsafe.Pointer(lParam))
 	keyDown := wParam == wmKeydown || wParam == wmSyskeydown
 	keyUp := wParam == wmKeyup || wParam == wmSyskeyup
 	if !keyDown && !keyUp {
-		return next
+		return callNextScreenshotHook(code, wParam, lParam)
 	}
-	var matched *screenshotKeyboardHookState
+	pressedMods := currentScreenshotModifiersDown(info.VkCode)
+	consumed := false
 	screenshotKeyboardHooks.Range(func(_, value any) bool {
 		state, ok := value.(*screenshotKeyboardHookState)
-		if ok && state.spec.KeyCode == info.VkCode && screenshotModifiersDown(state.spec, info.VkCode) {
-			matched = state
-			return false
+		if !ok || state.spec.KeyCode != info.VkCode {
+			return true
+		}
+		decision := evaluateScreenshotKeyEvent(state.spec, &state.down, info.VkCode, keyDown, keyUp, pressedMods)
+		if decision.Freeze && state.freeze != nil {
+			go state.freeze()
+		}
+		if decision.Consume {
+			consumed = true
 		}
 		return true
 	})
-	if matched == nil {
-		return next
-	}
-	repeat := false
-	if keyDown {
-		repeat = matched.down.Swap(true)
-	} else {
-		matched.down.Store(false)
-	}
-	decision := HandleScreenshotHotkey(ScreenshotHotkeyEvent{
-		KeyDown: keyDown,
-		Repeat:  repeat,
-		Matches: true,
-	}, nil)
-	if decision.Freeze && matched.freeze != nil {
-		go matched.freeze()
-	}
-	if decision.Consume {
+	if consumed {
 		return 1
 	}
-	return next
+	return callNextScreenshotHook(code, wParam, lParam)
 }
 
-func screenshotModifiersDown(spec HotkeySpec, virtualKey uint32) bool {
-	checks := []struct {
-		enabled bool
-		key     uint32
+func isAsyncKeyDown(vk uint32) bool {
+	state, _, _ := procGetAsyncKeyState.Call(uintptr(vk))
+	return state&0x8000 != 0
+}
+
+func currentScreenshotModifiersDown(excludeVK uint32) uint32 {
+	var pressed uint32
+	modifierGroups := []struct {
+		bit  uint32
+		keys [3]uint32
 	}{
-		{spec.Modifiers&modAlt != 0, 0x12},
-		{spec.Modifiers&modControl != 0, 0x11},
-		{spec.Modifiers&modShift != 0, 0x10},
-		{spec.Modifiers&modWin != 0, 0x5B},
+		{modAlt, [3]uint32{0x12, 0xA4, 0xA5}},     // VK_MENU, VK_LMENU, VK_RMENU
+		{modControl, [3]uint32{0x11, 0xA2, 0xA3}}, // VK_CONTROL, VK_LCONTROL, VK_RCONTROL
+		{modShift, [3]uint32{0x10, 0xA0, 0xA1}},   // VK_SHIFT, VK_LSHIFT, VK_RSHIFT
+		{modWin, [3]uint32{0x5B, 0x5C, 0}},        // VK_LWIN, VK_RWIN
 	}
-	for _, check := range checks {
-		if !check.enabled || check.key == virtualKey {
-			continue
-		}
-		state, _, _ := procGetAsyncKeyState.Call(uintptr(check.key))
-		if state&0x8000 == 0 {
-			right := check.key
-			switch check.key {
-			case 0x12:
-				right = 0xA5
-			case 0x11:
-				right = 0xA3
-			case 0x10:
-				right = 0xA1
-			case 0x5B:
-				right = 0x5C
+	for _, group := range modifierGroups {
+		for _, vk := range group.keys {
+			if vk == 0 || vk == excludeVK {
+				continue
 			}
-			state, _, _ = procGetAsyncKeyState.Call(uintptr(right))
-			if state&0x8000 == 0 {
-				return false
+			if isAsyncKeyDown(vk) {
+				pressed |= group.bit
+				break
 			}
 		}
 	}
-	return true
+	return pressed
 }
 
 func runtimeThread(name string) {

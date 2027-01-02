@@ -6,23 +6,20 @@ import (
 	"math"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"fancun/internal/clipboardhistory"
 	dr "fancun/internal/diskradar"
 	"fancun/internal/mygoui"
+	"fancun/internal/mygoui/lucide"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/action"
-	"github.com/lobehub/lobe-mygo/pkg/display"
-	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/layout"
-	"github.com/lobehub/lobe-mygo/pkg/lucide"
-	"github.com/lobehub/lobe-mygo/pkg/motion"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
+	"github.com/egoist/mygo/ui/chart"
 )
 
 // Deps holds backend dependencies and optional host callbacks for the Disk Radar view.
@@ -65,15 +62,6 @@ const (
 	defDetailLevel = 3
 )
 
-type contextMenuState struct {
-	open      bool
-	x         float32
-	y         float32
-	node      *dr.Node
-	collapsed bool
-	expanded  bool
-}
-
 type deletingItem struct {
 	path      string
 	name      string
@@ -81,41 +69,86 @@ type deletingItem struct {
 	startedAt time.Time
 }
 
+type modelSnapshot struct {
+	stage         viewStage
+	drives        []dr.DriveInfo
+	selectedRoot  string
+	scanning      bool
+	progress      dr.ScanProgress
+	result        *dr.ScanResult
+	resultRev     uint64
+	lastErr       string
+	activeTab     viewTab
+	metric        dr.TreemapMetric
+	showCloud     bool
+	showFreeSpace bool
+	catFilter     cacheFilter
+	maxDepth      int
+	expandedDepth map[string]int
+	expandedRev   uint64
+	filterQuery   string
+	canBack       bool
+	currentPath   string
+	selectedPath  string
+	hoveredPath   string
+	confirmDelete string
+	deleting      map[string]deletingItem
+	deletingRev   uint64
+}
+
+type viewSignals struct {
+	stage            *ui.Signal[viewStage]
+	drives           *ui.Signal[[]dr.DriveInfo]
+	selectedRoot     *ui.Signal[string]
+	scanning         *ui.Signal[bool]
+	progress         *ui.Signal[dr.ScanProgress]
+	result           *ui.Signal[*dr.ScanResult]
+	resultRev        *ui.Signal[uint64]
+	lastErr          *ui.Signal[string]
+	activeTab        *ui.Signal[viewTab]
+	metric           *ui.Signal[dr.TreemapMetric]
+	showCloud        *ui.Signal[bool]
+	showFreeSpace    *ui.Signal[bool]
+	optionsOpen      *ui.Signal[bool]
+	catFilter        *ui.Signal[cacheFilter]
+	maxDepth         *ui.Signal[int]
+	expandedRev      *ui.Signal[uint64]
+	filterQuery      *ui.Signal[string]
+	canBack          *ui.Signal[bool]
+	currentPath      *ui.Signal[string]
+	selectedPath     *ui.Signal[string]
+	hoveredPath      *ui.Signal[string]
+	hoveredNode      *ui.Signal[*dr.Node]
+	confirmDelete    *ui.Signal[string]
+	deletingRev      *ui.Signal[uint64]
+	deletingCount    *ui.Signal[int]
+	deletingTick     *ui.Signal[int64]
+	splitWidth       *ui.Signal[float32]
+	sidebarCollapsed *ui.Signal[bool]
+	outlineExpanded  *ui.Set[string]
+	outlineSort      *ui.Signal[ui.SortOrder]
+	cacheSort        *ui.Signal[ui.SortOrder]
+	sparseSort       *ui.Signal[ui.SortOrder]
+	cloudSort        *ui.Signal[ui.SortOrder]
+	sparseSplitPct   *ui.Signal[float32]
+}
+
 type controller struct {
 	deps Deps
 
 	mu      sync.Mutex
 	win     *mygo.Window
+	uiCtx   *ui.Context
+	sigs    *viewSignals
 	stopped bool
 
-	stage        viewStage
-	drives       []dr.DriveInfo
-	selectedRoot string
-	scanning     bool
-	progress     dr.ScanProgress
-	result       *dr.ScanResult
-	lastErr      string
-
-	activeTab     viewTab
-	metric        dr.TreemapMetric
-	showCloud     bool
-	showFreeSpace bool
-	optionsOpen   bool
-	catFilter     cacheFilter
-
-	// Treemap depth & live filter controls
-	maxDepth      int
-	expandedDepth map[string]int // key = dr.NormalizePathLower(path)
-	filterQuery   string
+	state modelSnapshot
 
 	// Navigation history stack
 	history      []string
 	historyIndex int
 
-	// Selection, Hover, Double-click disambiguation, Delete Confirmation
-	currentPath          string
-	selectedPath         string
-	hoveredPath          string
+	// Hover, double-click disambiguation, right-click target & geometry cache
 	hoveredRect          *dr.NestedTreemapRect
 	hoverX               float32
 	hoverY               float32
@@ -123,27 +156,20 @@ type controller struct {
 	lastSingleExpandPath string
 	lastSingleExpandX    float32
 	lastSingleExpandY    float32
-	confirmDelete        string
-	deleting             map[string]deletingItem
+	menuTarget           *dr.NestedTreemapRect
+	lastCanvasR          ui.Rect
+	lastRects            []dr.NestedTreemapRect
 
-	// Floating right-click context menu
-	ctxMenu contextMenuState
-
-	// Smooth 60fps GPU layout animator
+	// Smooth 30fps GPU layout animator
 	anim *treemapAnimator
 
-	// Cached geometry from last frame
-	lastRootW   float32
-	lastRootH   float32
-	lastCanvasR ui.Rect
-	lastCanvasW float32
-	lastCanvasH float32
-	lastRects   []dr.NestedTreemapRect
+	// Counter tracking reactive treemap Memo recomputations (for perf verification)
+	treemapComputes atomic.Int64
 
 	toasts mygoui.ToastQueue
 }
 
-// NewView builds the native GPU Disk Radar view (Two-Stage Drive Picker -> Modern Animated Treemap Workspace).
+// NewView builds the native retained mygo 1.0 Disk Radar view.
 func NewView(deps Deps) (content mygo.Content, bindWindow func(*mygo.Window), refresh func(), cleanup func()) {
 	ctrl := newController(deps)
 	content = ui.View(ctrl.render)
@@ -167,19 +193,21 @@ func newController(deps Deps) *controller {
 		deps.Service = dr.NewService()
 	}
 	c := &controller{
-		deps:          deps,
-		stage:         stagePicker,
-		activeTab:     tabTreemap,
-		metric:        dr.MetricPhysical,
-		catFilter:     filterAll,
-		maxDepth:      defDetailLevel,
-		expandedDepth: make(map[string]int),
-		deleting:      make(map[string]deletingItem),
-		anim:          newTreemapAnimator(),
+		deps: deps,
+		state: modelSnapshot{
+			stage:         stagePicker,
+			activeTab:     tabTreemap,
+			metric:        dr.MetricPhysical,
+			catFilter:     filterAll,
+			maxDepth:      defDetailLevel,
+			expandedDepth: make(map[string]int),
+			deleting:      make(map[string]deletingItem),
+		},
+		anim: newTreemapAnimator(),
 	}
-	c.drives = deps.Service.ListDrives()
-	if len(c.drives) > 0 {
-		c.selectedRoot = c.drives[0].Path
+	c.state.drives = deps.Service.ListDrives()
+	if len(c.state.drives) > 0 {
+		c.state.selectedRoot = c.state.drives[0].Path
 	}
 
 	deps.Service.SetOnLiveUpdate(func(res *dr.ScanResult) {
@@ -187,21 +215,76 @@ func newController(deps Deps) *controller {
 	})
 
 	if prev := deps.Service.LastResult(); prev != nil && prev.Tree != nil {
-		c.stage = stageWorkspace
-		c.result = prev
-		c.selectedRoot = prev.Root
-		c.currentPath = prev.Tree.Path
-		c.selectedPath = prev.Tree.Path
+		c.state.stage = stageWorkspace
+		c.state.result = prev
+		c.state.resultRev = 1
+		c.state.selectedRoot = prev.Root
+		c.state.currentPath = prev.Tree.Path
+		c.state.selectedPath = prev.Tree.Path
 		c.history = []string{prev.Tree.Path}
 		c.historyIndex = 0
 	}
 	return c
 }
 
+func (c *controller) notifyUI() {
+	c.mu.Lock()
+	if c.stopped || c.uiCtx == nil || c.sigs == nil {
+		c.mu.Unlock()
+		return
+	}
+	ctx := c.uiCtx
+	sigs := c.sigs
+	c.mu.Unlock()
+
+	ctx.Post(func() {
+		c.syncSignalsOnUIThread(sigs)
+	})
+}
+
+func (c *controller) syncSignalsOnUIThread(sigs *viewSignals) {
+	c.mu.Lock()
+	if c.stopped || c.sigs != sigs {
+		c.mu.Unlock()
+		return
+	}
+	st := c.state
+	drivesCopy := append([]dr.DriveInfo(nil), st.drives...)
+	delCount := len(st.deleting)
+	c.mu.Unlock()
+
+	sigs.stage.Set(st.stage)
+	sigs.drives.Set(drivesCopy)
+	sigs.selectedRoot.Set(st.selectedRoot)
+	sigs.scanning.Set(st.scanning)
+	sigs.progress.Set(st.progress)
+	sigs.result.Set(st.result)
+	sigs.resultRev.Set(st.resultRev)
+	sigs.lastErr.Set(st.lastErr)
+	sigs.activeTab.Set(st.activeTab)
+	sigs.metric.Set(st.metric)
+	sigs.showCloud.Set(st.showCloud)
+	sigs.showFreeSpace.Set(st.showFreeSpace)
+	sigs.catFilter.Set(st.catFilter)
+	sigs.maxDepth.Set(st.maxDepth)
+	sigs.expandedRev.Set(st.expandedRev)
+	sigs.canBack.Set(st.canBack)
+	sigs.currentPath.Set(st.currentPath)
+	sigs.selectedPath.Set(st.selectedPath)
+	sigs.confirmDelete.Set(st.confirmDelete)
+	sigs.deletingRev.Set(st.deletingRev)
+	sigs.deletingCount.Set(delCount)
+	if sigs.filterQuery.Peek() != st.filterQuery {
+		sigs.filterQuery.Set(st.filterQuery)
+	}
+}
+
 func (c *controller) cleanup() {
 	c.mu.Lock()
 	c.stopped = true
 	c.win = nil
+	c.uiCtx = nil
+	c.sigs = nil
 	c.mu.Unlock()
 	if c.deps.Service != nil {
 		c.deps.Service.SetOnLiveUpdate(nil)
@@ -216,19 +299,15 @@ func (c *controller) window() *mygo.Window {
 	return w
 }
 
-func (c *controller) invalidate() {
-	mygoui.Invalidate(c.window())
-}
-
 func (c *controller) refreshDrives() {
 	drives := c.deps.Service.ListDrives()
 	c.mu.Lock()
-	c.drives = drives
-	if c.selectedRoot == "" && len(drives) > 0 {
-		c.selectedRoot = drives[0].Path
+	c.state.drives = drives
+	if c.state.selectedRoot == "" && len(drives) > 0 {
+		c.state.selectedRoot = drives[0].Path
 	}
 	c.mu.Unlock()
-	c.invalidate()
+	c.notifyUI()
 }
 
 func (c *controller) returnToPicker() {
@@ -236,15 +315,14 @@ func (c *controller) returnToPicker() {
 		c.deps.Service.CancelScan()
 	}
 	c.mu.Lock()
-	c.stage = stagePicker
-	c.scanning = false
-	c.lastErr = ""
-	c.confirmDelete = ""
-	c.optionsOpen = false
-	c.ctxMenu = contextMenuState{}
-	c.hoveredPath = ""
+	c.state.stage = stagePicker
+	c.state.scanning = false
+	c.state.lastErr = ""
+	c.state.confirmDelete = ""
+	c.state.hoveredPath = ""
 	c.hoveredRect = nil
 	c.hoverActive = false
+	c.menuTarget = nil
 	c.anim.Reset()
 	c.mu.Unlock()
 	c.refreshDrives()
@@ -252,37 +330,41 @@ func (c *controller) returnToPicker() {
 
 func (c *controller) setResult(res *dr.ScanResult) {
 	c.mu.Lock()
-	c.result = res
-	c.scanning = false
-	c.lastErr = ""
-	c.confirmDelete = ""
-	c.hoveredPath = ""
+	c.state.result = res
+	c.state.resultRev++
+	c.state.scanning = false
+	c.state.lastErr = ""
+	c.state.confirmDelete = ""
+	c.state.hoveredPath = ""
 	c.hoveredRect = nil
 	c.hoverActive = false
-	c.ctxMenu = contextMenuState{}
-	c.expandedDepth = make(map[string]int)
+	c.menuTarget = nil
+	c.state.expandedDepth = make(map[string]int)
+	c.state.expandedRev++
 	c.lastSingleExpandPath = ""
 	c.anim.Reset()
 	if res != nil {
-		c.stage = stageWorkspace
-		c.selectedRoot = res.Root
+		c.state.stage = stageWorkspace
+		c.state.selectedRoot = res.Root
 		if res.Tree != nil {
-			c.currentPath = res.Tree.Path
-			c.selectedPath = res.Tree.Path
+			c.state.currentPath = res.Tree.Path
+			c.state.selectedPath = res.Tree.Path
 			c.history = []string{res.Tree.Path}
 			c.historyIndex = 0
+			c.state.canBack = false
 		} else {
-			c.currentPath = ""
-			c.selectedPath = ""
+			c.state.currentPath = ""
+			c.state.selectedPath = ""
 			c.history = nil
 			c.historyIndex = -1
+			c.state.canBack = false
 		}
 	}
 	c.mu.Unlock()
 	if c.deps.Service != nil {
 		c.deps.Service.SetResult(res)
 	}
-	c.invalidate()
+	c.notifyUI()
 }
 
 func (c *controller) handleLiveResultUpdate(res *dr.ScanResult) {
@@ -294,22 +376,23 @@ func (c *controller) handleLiveResultUpdate(res *dr.ScanResult) {
 		c.mu.Unlock()
 		return
 	}
-	c.result = res
+	c.state.result = res
+	c.state.resultRev++
 	if res.Tree != nil {
-		c.currentPath = resolveExistingDirPath(res.Tree, c.currentPath)
-		if c.selectedPath != "" && dr.FindNodeByPath(res.Tree, c.selectedPath) == nil {
-			c.selectedPath = c.currentPath
+		c.state.currentPath = resolveExistingDirPath(res.Tree, c.state.currentPath)
+		if c.state.selectedPath != "" && dr.FindNodeByPath(res.Tree, c.state.selectedPath) == nil {
+			c.state.selectedPath = c.state.currentPath
 		}
-		if c.hoveredPath != "" && dr.FindNodeByPath(res.Tree, c.hoveredPath) == nil {
-			c.hoveredPath = ""
+		if c.state.hoveredPath != "" && dr.FindNodeByPath(res.Tree, c.state.hoveredPath) == nil {
+			c.state.hoveredPath = ""
 			c.hoveredRect = nil
 		}
-		if c.ctxMenu.open && c.ctxMenu.node != nil && dr.FindNodeByPath(res.Tree, c.ctxMenu.node.Path) == nil {
-			c.ctxMenu.open = false
+		if c.menuTarget != nil && c.menuTarget.Node != nil && dr.FindNodeByPath(res.Tree, c.menuTarget.Node.Path) == nil {
+			c.menuTarget = nil
 		}
 	}
 	c.mu.Unlock()
-	c.invalidate()
+	c.notifyUI()
 }
 
 func resolveExistingDirPath(root *dr.Node, curPath string) string {
@@ -338,11 +421,10 @@ func (c *controller) navigateTo(path string) {
 		return
 	}
 	c.mu.Lock()
-	if dr.NormalizePathLower(path) == dr.NormalizePathLower(c.currentPath) {
-		c.selectedPath = path
-		c.ctxMenu.open = false
+	if dr.NormalizePathLower(path) == dr.NormalizePathLower(c.state.currentPath) {
+		c.state.selectedPath = path
 		c.mu.Unlock()
-		c.invalidate()
+		c.notifyUI()
 		return
 	}
 	if c.historyIndex >= 0 && c.historyIndex < len(c.history)-1 {
@@ -350,15 +432,15 @@ func (c *controller) navigateTo(path string) {
 	}
 	c.history = append(c.history, path)
 	c.historyIndex = len(c.history) - 1
-	c.currentPath = path
-	c.selectedPath = path
-	c.hoveredPath = ""
+	c.state.canBack = c.historyIndex > 0
+	c.state.currentPath = path
+	c.state.selectedPath = path
+	c.state.hoveredPath = ""
 	c.hoveredRect = nil
-	c.confirmDelete = ""
-	c.ctxMenu.open = false
+	c.state.confirmDelete = ""
 	c.lastSingleExpandPath = ""
 	c.mu.Unlock()
-	c.invalidate()
+	c.notifyUI()
 }
 
 func (c *controller) goBack() {
@@ -369,21 +451,21 @@ func (c *controller) goBack() {
 	}
 	c.historyIndex--
 	target := c.history[c.historyIndex]
-	c.currentPath = target
-	c.selectedPath = target
-	c.hoveredPath = ""
+	c.state.canBack = c.historyIndex > 0
+	c.state.currentPath = target
+	c.state.selectedPath = target
+	c.state.hoveredPath = ""
 	c.hoveredRect = nil
-	c.confirmDelete = ""
-	c.ctxMenu.open = false
+	c.state.confirmDelete = ""
 	c.lastSingleExpandPath = ""
 	c.mu.Unlock()
-	c.invalidate()
+	c.notifyUI()
 }
 
 func (c *controller) goUp() {
 	c.mu.Lock()
-	res := c.result
-	curPath := c.currentPath
+	res := c.state.result
+	curPath := c.state.currentPath
 	c.mu.Unlock()
 	if res == nil || res.Tree == nil {
 		return
@@ -396,19 +478,18 @@ func (c *controller) goUp() {
 
 func (c *controller) adjustDetailLevel(delta int) {
 	c.mu.Lock()
-	next := c.maxDepth + delta
+	next := c.state.maxDepth + delta
 	if next < minDetailLevel {
 		next = minDetailLevel
 	}
 	if next > maxDetailLevel {
 		next = maxDetailLevel
 	}
-	changed := next != c.maxDepth
-	c.maxDepth = next
-	c.ctxMenu.open = false
+	changed := next != c.state.maxDepth
+	c.state.maxDepth = next
 	c.mu.Unlock()
 	if changed {
-		c.invalidate()
+		c.notifyUI()
 	}
 }
 
@@ -418,15 +499,15 @@ func (c *controller) expandInPlace(path string) {
 		return
 	}
 	c.mu.Lock()
-	if c.expandedDepth == nil {
-		c.expandedDepth = make(map[string]int)
+	if c.state.expandedDepth == nil {
+		c.state.expandedDepth = make(map[string]int)
 	}
-	if c.expandedDepth[norm] < 4 {
-		c.expandedDepth[norm]++
+	if c.state.expandedDepth[norm] < 4 {
+		c.state.expandedDepth[norm]++
+		c.state.expandedRev++
 	}
-	c.ctxMenu.open = false
 	c.mu.Unlock()
-	c.invalidate()
+	c.notifyUI()
 }
 
 func (c *controller) collapseInPlace(path string) {
@@ -435,12 +516,34 @@ func (c *controller) collapseInPlace(path string) {
 		return
 	}
 	c.mu.Lock()
-	if c.expandedDepth != nil && c.expandedDepth[norm] > 0 {
-		delete(c.expandedDepth, norm)
+	if c.state.expandedDepth != nil && c.state.expandedDepth[norm] > 0 {
+		delete(c.state.expandedDepth, norm)
+		c.state.expandedRev++
 	}
-	c.ctxMenu.open = false
 	c.mu.Unlock()
-	c.invalidate()
+	c.notifyUI()
+}
+
+func (c *controller) setActiveTab(tab viewTab) {
+	c.mu.Lock()
+	c.state.activeTab = tab
+	c.state.confirmDelete = ""
+	c.mu.Unlock()
+	c.notifyUI()
+}
+
+func (c *controller) setFilterQuery(q string) {
+	c.mu.Lock()
+	c.state.filterQuery = q
+	c.mu.Unlock()
+	c.notifyUI()
+}
+
+func (c *controller) setShowFreeSpace(on bool) {
+	c.mu.Lock()
+	c.state.showFreeSpace = on
+	c.mu.Unlock()
+	c.notifyUI()
 }
 
 func (c *controller) startScan(target string) {
@@ -454,55 +557,59 @@ func (c *controller) startScan(target string) {
 		c.mu.Unlock()
 		return
 	}
-	c.stage = stageWorkspace
-	c.activeTab = tabTreemap
-	c.selectedRoot = target
-	c.scanning = true
-	c.result = nil
-	c.lastErr = ""
-	c.confirmDelete = ""
-	c.optionsOpen = false
-	c.ctxMenu = contextMenuState{}
-	c.expandedDepth = make(map[string]int)
-	c.currentPath = target
-	c.selectedPath = target
+	c.state.stage = stageWorkspace
+	c.state.activeTab = tabTreemap
+	c.state.selectedRoot = target
+	c.state.scanning = true
+	c.state.result = nil
+	c.state.resultRev++
+	c.state.lastErr = ""
+	c.state.confirmDelete = ""
+	c.state.expandedDepth = make(map[string]int)
+	c.state.expandedRev++
+	c.state.currentPath = target
+	c.state.selectedPath = target
 	c.history = []string{target}
 	c.historyIndex = 0
-	c.hoveredPath = ""
+	c.state.canBack = false
+	c.state.hoveredPath = ""
 	c.hoveredRect = nil
+	c.menuTarget = nil
 	c.anim.Reset()
-	c.progress = dr.ScanProgress{Scanning: true, Root: target}
+	c.state.progress = dr.ScanProgress{Scanning: true, Root: target}
 	c.mu.Unlock()
-	c.invalidate()
+	c.notifyUI()
 
 	err := c.deps.Service.StartScanStreaming(
 		target,
 		func(p dr.ScanProgress) {
 			c.mu.Lock()
 			if !c.stopped {
-				c.progress = p
+				c.state.progress = p
 			}
 			c.mu.Unlock()
-			c.invalidate()
+			c.notifyUI()
 		},
 		func(snap *dr.ScanResult) {
 			if snap == nil || snap.Tree == nil {
 				return
 			}
 			c.mu.Lock()
-			if c.stopped || !c.scanning {
+			if c.stopped || !c.state.scanning {
 				c.mu.Unlock()
 				return
 			}
-			c.result = snap
-			if c.currentPath == "" || dr.FindNodeByPath(snap.Tree, c.currentPath) == nil {
-				c.currentPath = snap.Tree.Path
-				c.selectedPath = snap.Tree.Path
+			c.state.result = snap
+			c.state.resultRev++
+			if c.state.currentPath == "" || dr.FindNodeByPath(snap.Tree, c.state.currentPath) == nil {
+				c.state.currentPath = snap.Tree.Path
+				c.state.selectedPath = snap.Tree.Path
 				c.history = []string{snap.Tree.Path}
 				c.historyIndex = 0
+				c.state.canBack = false
 			}
 			c.mu.Unlock()
-			c.invalidate()
+			c.notifyUI()
 		},
 		func(res *dr.ScanResult, scanErr error) {
 			c.mu.Lock()
@@ -510,47 +617,49 @@ func (c *controller) startScan(target string) {
 				c.mu.Unlock()
 				return
 			}
-			c.scanning = false
+			c.state.scanning = false
 			w := c.win
 			if scanErr != nil {
 				if errors.Is(scanErr, dr.ErrScanCancelled) {
-					c.lastErr = ""
+					c.state.lastErr = ""
 					c.mu.Unlock()
-					c.invalidate()
+					c.notifyUI()
 					return
 				}
-				c.lastErr = scanErr.Error()
+				c.state.lastErr = scanErr.Error()
 				c.mu.Unlock()
 				c.toasts.Error(w, "扫描失败："+scanErr.Error())
-				c.invalidate()
+				c.notifyUI()
 				return
 			}
-			c.result = res
-			c.lastErr = ""
-			c.hoveredPath = ""
+			c.state.result = res
+			c.state.resultRev++
+			c.state.lastErr = ""
+			c.state.hoveredPath = ""
 			c.hoveredRect = nil
-			c.ctxMenu.open = false
+			c.menuTarget = nil
 			if res != nil && res.Tree != nil {
-				c.currentPath = resolveExistingDirPath(res.Tree, c.currentPath)
-				if c.selectedPath == "" || dr.FindNodeByPath(res.Tree, c.selectedPath) == nil {
-					c.selectedPath = c.currentPath
+				c.state.currentPath = resolveExistingDirPath(res.Tree, c.state.currentPath)
+				if c.state.selectedPath == "" || dr.FindNodeByPath(res.Tree, c.state.selectedPath) == nil {
+					c.state.selectedPath = c.state.currentPath
 				}
 				if len(c.history) == 0 {
 					c.history = []string{res.Tree.Path}
 					c.historyIndex = 0
+					c.state.canBack = false
 				}
 			}
 			c.mu.Unlock()
-			c.invalidate()
+			c.notifyUI()
 		},
 	)
 	if err != nil {
 		c.mu.Lock()
-		c.scanning = false
-		c.lastErr = err.Error()
+		c.state.scanning = false
+		c.state.lastErr = err.Error()
 		c.mu.Unlock()
 		c.toasts.Error(c.window(), err.Error())
-		c.invalidate()
+		c.notifyUI()
 	}
 }
 
@@ -559,9 +668,9 @@ func (c *controller) stopScan() {
 		c.deps.Service.CancelScan()
 	}
 	c.mu.Lock()
-	c.scanning = false
+	c.state.scanning = false
 	c.mu.Unlock()
-	c.invalidate()
+	c.notifyUI()
 }
 
 func (c *controller) pickDirectory() {
@@ -571,7 +680,7 @@ func (c *controller) pickDirectory() {
 		var err error
 		if c.deps.PickDirectory != nil {
 			chosen, err = c.deps.PickDirectory()
-		} else {
+		} else if mygo.App.IsReady() {
 			paths, dErr := mygo.Dialog.Open(mygo.OpenDialogOptions{
 				Parent:    win,
 				Title:     "选择要分析的目录",
@@ -597,7 +706,14 @@ func (c *controller) copyPath(path string) {
 	if c.deps.CopyText != nil {
 		err = c.deps.CopyText(path)
 	} else {
-		err = clipboardhistory.WriteTextToSystemClipboard(path)
+		c.mu.Lock()
+		ctx := c.uiCtx
+		c.mu.Unlock()
+		if ctx != nil {
+			ctx.WriteClipboard(path)
+		} else if mygo.App.IsReady() {
+			mygo.Clipboard.WriteText(path)
+		}
 	}
 	if err != nil {
 		c.toasts.Error(c.window(), "复制路径失败")
@@ -639,17 +755,16 @@ func (c *controller) requestDelete(path string) {
 		return
 	}
 	c.mu.Lock()
-	c.confirmDelete = path
-	c.ctxMenu.open = false
+	c.state.confirmDelete = path
 	c.mu.Unlock()
-	c.invalidate()
+	c.notifyUI()
 }
 
 func (c *controller) cancelDelete() {
 	c.mu.Lock()
-	c.confirmDelete = ""
+	c.state.confirmDelete = ""
 	c.mu.Unlock()
-	c.invalidate()
+	c.notifyUI()
 }
 
 func (c *controller) executeDelete(path string) {
@@ -659,73 +774,58 @@ func (c *controller) executeDelete(path string) {
 	}
 
 	c.mu.Lock()
-	if c.deleting == nil {
-		c.deleting = make(map[string]deletingItem)
+	if c.state.deleting == nil {
+		c.state.deleting = make(map[string]deletingItem)
 	}
-	if _, already := c.deleting[norm]; already {
+	if _, already := c.state.deleting[norm]; already {
 		c.mu.Unlock()
 		return
 	}
 	name := filepath.Base(path)
 	var sizeBytes uint64
-	if c.result != nil {
-		for _, dc := range c.result.DevCaches {
+	if c.state.result != nil {
+		for _, dc := range c.state.result.DevCaches {
 			if dr.NormalizePathLower(dc.Path) == norm {
 				name = dc.Name
 				sizeBytes = dc.PhysicalBytes
 				break
 			}
 		}
-		if sizeBytes == 0 && c.result.Tree != nil {
-			if n := dr.FindNodeByPath(c.result.Tree, path); n != nil {
+		if sizeBytes == 0 && c.state.result.Tree != nil {
+			if n := dr.FindNodeByPath(c.state.result.Tree, path); n != nil {
 				name = n.Name
 				sizeBytes = n.PhysicalBytes
 			}
 		}
 	}
-	c.confirmDelete = ""
-	c.ctxMenu.open = false
-	c.deleting[norm] = deletingItem{
+	c.state.confirmDelete = ""
+	c.state.deleting[norm] = deletingItem{
 		path:      path,
 		name:      name,
 		bytes:     sizeBytes,
 		startedAt: time.Now(),
 	}
+	c.state.deletingRev++
 	win := c.win
 	c.mu.Unlock()
-	c.invalidate()
+	c.notifyUI()
 
 	run := func() {
-		tickDone := make(chan struct{})
-		if win != nil {
-			go func() {
-				ticker := time.NewTicker(200 * time.Millisecond)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-tickDone:
-						return
-					case <-ticker.C:
-						c.invalidate()
-					}
-				}
-			}()
-		}
-
 		reclaimed, err := c.deps.Service.DeleteToRecycleBin(path)
-		close(tickDone)
 
 		c.mu.Lock()
-		delete(c.deleting, norm)
+		delete(c.state.deleting, norm)
+		c.state.deletingRev++
+		c.state.resultRev++
 		stopped := c.stopped
 		curWin := c.win
-		if err == nil && c.result != nil && c.result.Tree != nil {
-			c.currentPath = resolveExistingDirPath(c.result.Tree, c.currentPath)
-			if c.selectedPath == "" || dr.FindNodeByPath(c.result.Tree, c.selectedPath) == nil {
-				c.selectedPath = c.currentPath
+		if err == nil && c.state.result != nil && c.state.result.Tree != nil {
+			c.state.currentPath = resolveExistingDirPath(c.state.result.Tree, c.state.currentPath)
+			if c.state.selectedPath == "" || dr.FindNodeByPath(c.state.result.Tree, c.state.selectedPath) == nil {
+				c.state.selectedPath = c.state.currentPath
 			}
-			if c.hoveredPath != "" && dr.FindNodeByPath(c.result.Tree, c.hoveredPath) == nil {
-				c.hoveredPath = ""
+			if c.state.hoveredPath != "" && dr.FindNodeByPath(c.state.result.Tree, c.state.hoveredPath) == nil {
+				c.state.hoveredPath = ""
 				c.hoveredRect = nil
 			}
 		}
@@ -739,10 +839,9 @@ func (c *controller) executeDelete(path string) {
 		} else {
 			c.toasts.Success(curWin, fmt.Sprintf("已移入回收站 · 释放 %s", formatBytesU64(reclaimed)))
 		}
-		c.invalidate()
+		c.notifyUI()
 	}
 
-	// Never block the native GUI thread when deleting large folders (e.g. 50,000+ cache files)
 	if win != nil {
 		go run()
 		return
@@ -750,129 +849,238 @@ func (c *controller) executeDelete(path string) {
 	run()
 }
 
-func (c *controller) render(ctx *ui.Context) {
-	mygoui.ApplyPreset(ctx, mygoui.PresetDiskRadar)
-	tk := mygoui.Tokens(ctx)
+// ---------------------------------------------------------------------------
+// Retained mygo 1.0 Root View
+// ---------------------------------------------------------------------------
 
-	if ctx.Shortcut(0, ui.KeyEscape) {
-		c.mu.Lock()
-		changed := c.ctxMenu.open || c.confirmDelete != "" || c.optionsOpen
-		c.ctxMenu.open = false
-		c.confirmDelete = ""
-		c.optionsOpen = false
-		c.mu.Unlock()
-		if changed {
-			c.invalidate()
-		}
-	}
+func (c *controller) render() {
+	mygoui.ApplyPreset(mygoui.PresetDiskRadar)
+	ctx := ui.Current()
 
 	c.mu.Lock()
-	stage := c.stage
-	drives := append([]dr.DriveInfo(nil), c.drives...)
-	selectedRoot := c.selectedRoot
-	scanning := c.scanning
-	progress := c.progress
-	res := c.result
-	lastErr := c.lastErr
-	activeTab := c.activeTab
-	metric := c.metric
-	showCloud := c.showCloud
-	showFreeSpace := c.showFreeSpace
-	catFilter := c.catFilter
-	maxDepth := c.maxDepth
-	expandedCopy := make(map[string]int, len(c.expandedDepth))
-	for k, v := range c.expandedDepth {
-		expandedCopy[k] = v
+	st := c.state
+	drivesInit := append([]dr.DriveInfo(nil), st.drives...)
+	delCountInit := len(st.deleting)
+	sigs := &viewSignals{
+		stage:            ui.NewSignal(st.stage),
+		drives:           ui.NewSignalFunc(drivesInit, nil),
+		selectedRoot:     ui.NewSignal(st.selectedRoot),
+		scanning:         ui.NewSignal(st.scanning),
+		progress:         ui.NewSignal(st.progress),
+		result:           ui.NewSignal(st.result),
+		resultRev:        ui.NewSignal(st.resultRev),
+		lastErr:          ui.NewSignal(st.lastErr),
+		activeTab:        ui.NewSignal(st.activeTab),
+		metric:           ui.NewSignal(st.metric),
+		showCloud:        ui.NewSignal(st.showCloud),
+		showFreeSpace:    ui.NewSignal(st.showFreeSpace),
+		optionsOpen:      ui.NewSignal(false),
+		catFilter:        ui.NewSignal(st.catFilter),
+		maxDepth:         ui.NewSignal(st.maxDepth),
+		expandedRev:      ui.NewSignal(st.expandedRev),
+		filterQuery:      ui.NewSignal(st.filterQuery),
+		canBack:          ui.NewSignal(st.canBack),
+		currentPath:      ui.NewSignal(st.currentPath),
+		selectedPath:     ui.NewSignal(st.selectedPath),
+		hoveredPath:      ui.NewSignal(st.hoveredPath),
+		hoveredNode:      ui.NewSignal[*dr.Node](nil),
+		confirmDelete:    ui.NewSignal(st.confirmDelete),
+		deletingRev:      ui.NewSignal(st.deletingRev),
+		deletingCount:    ui.NewSignal(delCountInit),
+		deletingTick:     ui.NewSignal[int64](0),
+		splitWidth:       ui.NewSignal[float32](330),
+		sidebarCollapsed: ui.NewSignal(false),
+		outlineExpanded:  ui.NewSet[string](),
+		outlineSort:      ui.NewSignal(ui.SortOrder{Column: "physical", Descending: true}),
+		cacheSort:        ui.NewSignal(ui.SortOrder{Column: "size", Descending: true}),
+		sparseSort:       ui.NewSignal(ui.SortOrder{Column: "saved", Descending: true}),
+		cloudSort:        ui.NewSignal(ui.SortOrder{Column: "logical", Descending: true}),
+		sparseSplitPct:   ui.NewSignal[float32](0.5),
 	}
-	canBack := c.historyIndex > 0
-	currentPath := c.currentPath
-	selectedPath := c.selectedPath
-	hoveredPath := c.hoveredPath
-	var hoveredRectCopy *dr.NestedTreemapRect
-	if c.hoveredRect != nil {
-		cp := *c.hoveredRect
-		hoveredRectCopy = &cp
-	}
-	hoverX := c.hoverX
-	hoverY := c.hoverY
-	hoverActive := c.hoverActive
-	confirmDelete := c.confirmDelete
-	menuState := c.ctxMenu
-	deletingCopy := make(map[string]deletingItem, len(c.deleting))
-	for k, v := range c.deleting {
-		deletingCopy[k] = v
-	}
+	c.uiCtx = ctx
+	c.sigs = sigs
 	c.mu.Unlock()
 
-	if stage == stageWorkspace && activeTab == tabTreemap && res != nil && res.Tree != nil {
-		if ctx.Shortcut(0, ui.KeyDelete) && selectedPath != "" &&
-			dr.NormalizePathLower(selectedPath) != dr.NormalizePathLower(res.Tree.Path) {
-			c.requestDelete(selectedPath)
-		}
-	}
-
-	rootCol := ui.Column(ctx).Fill().Background(modernCanvasBg(tk.Dark))
-	rootBounds := rootCol.Bounds()
-	if rootBounds.W > 0 && rootBounds.H > 0 {
+	ui.OnCleanup(func() {
 		c.mu.Lock()
-		c.lastRootW = rootBounds.W
-		c.lastRootH = rootBounds.H
-		c.mu.Unlock()
-	}
-
-	rootCol.Children(func() {
-		if stage == stagePicker {
-			c.renderDrivePickerStage(ctx, tk, drives)
-		} else {
-			c.renderWorkspaceStage(
-				ctx, tk, drives, selectedRoot, scanning, progress, res, lastErr,
-				activeTab, metric, showCloud, showFreeSpace, catFilter,
-				maxDepth, expandedCopy, canBack,
-				currentPath, selectedPath, hoveredPath, hoveredRectCopy,
-				hoverX, hoverY, hoverActive, confirmDelete, deletingCopy, menuState,
-			)
+		if c.uiCtx == ctx {
+			c.uiCtx = nil
 		}
+		if c.sigs == sigs {
+			c.sigs = nil
+		}
+		c.mu.Unlock()
+	})
 
-		c.toasts.FlushAndRender(ctx)
+	// Debounced filter signal (runs strictly on UI thread via ctx.After, immediate clear when empty)
+	debouncedFilter := ui.NewSignal(strings.TrimSpace(st.filterQuery))
+	var cancelFilterTimer func()
+	ui.Watch(sigs.filterQuery.Get, func(q, _ string) {
+		c.mu.Lock()
+		c.state.filterQuery = q
+		c.mu.Unlock()
+		if cancelFilterTimer != nil {
+			cancelFilterTimer()
+			cancelFilterTimer = nil
+		}
+		trimmed := strings.TrimSpace(q)
+		if trimmed == "" {
+			debouncedFilter.Set("")
+			return
+		}
+		cancelFilterTimer = ctx.After(100*time.Millisecond, func() {
+			debouncedFilter.Set(trimmed)
+		})
+	})
+	ui.OnCleanup(func() {
+		if cancelFilterTimer != nil {
+			cancelFilterTimer()
+		}
+	})
+
+	// Keep selectedPath mirrored back to mutex state when OutlineTable changes selection
+	ui.Watch(sigs.selectedPath.Get, func(p, _ string) {
+		c.mu.Lock()
+		c.state.selectedPath = p
+		c.mu.Unlock()
+	})
+
+	// Low-rate 250ms elapsed ticker ONLY while an async Recycle Bin deletion is active (0% idle CPU)
+	var cancelDelTicker func()
+	var scheduleDelTick func()
+	scheduleDelTick = func() {
+		cancelDelTicker = ctx.After(250*time.Millisecond, func() {
+			if sigs.deletingCount.Peek() <= 0 {
+				return
+			}
+			sigs.deletingTick.Update(func(v int64) int64 { return v + 1 })
+			scheduleDelTick()
+		})
+	}
+	ui.Watch(sigs.deletingCount.Get, func(cnt, _ int) {
+		if cancelDelTicker != nil {
+			cancelDelTicker()
+			cancelDelTicker = nil
+		}
+		if cnt > 0 {
+			scheduleDelTick()
+		}
+	})
+	ui.OnCleanup(func() {
+		if cancelDelTicker != nil {
+			cancelDelTicker()
+		}
+	})
+
+	// Window-level keyboard shortcuts
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if sigs.optionsOpen.Peek() {
+			sigs.optionsOpen.Set(false)
+		}
+		if sigs.confirmDelete.Peek() != "" {
+			c.cancelDelete()
+		}
+	})
+	ui.Shortcut(0, ui.KeyDelete, func() {
+		if sigs.stage.Peek() == stageWorkspace && sigs.activeTab.Peek() == tabTreemap {
+			res := sigs.result.Peek()
+			sel := sigs.selectedPath.Peek()
+			if res != nil && res.Tree != nil && sel != "" &&
+				dr.NormalizePathLower(sel) != dr.NormalizePathLower(res.Tree.Path) {
+				c.requestDelete(sel)
+			}
+		}
+	})
+
+	isPicker := ui.NewMemo(func() bool {
+		return sigs.stage.Get() == stagePicker
+	})
+
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(s.LightDark(modernCanvasBg(false), modernCanvasBg(true))),
+	).Children(func() {
+		ui.Show(isPicker, func() {
+			c.renderDrivePickerStage(sigs)
+		}, func() {
+			c.renderWorkspaceStage(sigs, debouncedFilter)
+		})
+
+		c.toasts.Bind()
 	})
 }
 
 // ---------------------------------------------------------------------------
-// Stage 1: Modern Clean Drive / Directory Picker
+// Stage 1: Drive Picker with ui/chart Donut Rings & Capacity Bar Overview
 // ---------------------------------------------------------------------------
 
-func (c *controller) renderDrivePickerStage(ctx *ui.Context, tk *theme.Tokens, drives []dr.DriveInfo) {
-	ui.Column(ctx).Fill().Center().Padding(32, 40).Children(func() {
-		ui.Column(ctx).Width(780).MaxWidth(780).Gap(26).AlignItems(ui.Stretch).Children(func() {
-			// Clean modern hero title
-			ui.Column(ctx).Gap(8).AlignItems(ui.Start).Children(func() {
-				ui.Row(ctx).Gap(12).AlignItems(ui.Center).Children(func() {
-					ui.Box(ctx).Width(40).Height(40).Radius(11).
-						Background(tk.Primary.Alpha(0.12)).Center().Shrink(0).
-						Children(func() {
-							ui.Icon(ctx, lucide.Radar()).Size(21, 21).TextColor(tk.Primary)
-						})
-					ui.Column(ctx).Gap(2).Children(func() {
-						ui.Text(ctx, "选择要分析的磁盘").
-							FontSize(21).FontWeight(700).TextColor(tk.Text).SingleLine()
-						ui.Text(ctx, "点击任意磁盘立即扫描并实时渲染空间热图 · 自动免疫云盘占位并识别稀疏文件真实占用").
-							FontSize(12.5).TextColor(tk.TextSecondary)
+func (c *controller) renderDrivePickerStage(sigs *viewSignals) {
+	ui.ScrollView().Style(
+		s.Grow(1),
+		s.Width(s.Fill),
+		s.MinHeight(0),
+	).Children(func() {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Padding(28, 40),
+			s.Align(s.Center),
+		).Children(func() {
+			ui.Column().Style(
+				s.Width(800),
+				s.MaxWidth(800),
+				s.Gap(22),
+				s.Align(s.Stretch),
+			).Children(func() {
+				// Hero header
+				ui.Row().Style(s.Gap(12), s.Align(s.Center)).Children(func() {
+					ui.Box().Style(
+						s.Width(42),
+						s.Height(42),
+						s.Radius(11),
+						s.Background(s.Palette.Accent.Alpha(0.12)),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.NoShrink(true),
+					).Children(func() {
+						ui.Icon(lucide.Radar()).Style(s.Width(22), s.Height(22), s.TextColor(s.Palette.Accent))
+					})
+					ui.Column().Style(s.Gap(2)).Children(func() {
+						ui.Text("选择要分析的磁盘").Style(
+							s.FontSize(21), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), s.NoWrap(true),
+						)
+						ui.Text("点击任意磁盘立即扫描并实时渲染空间热图 · 自动免疫云盘占位并识别稀疏文件真实占用").Style(
+							s.FontSize(12.5), s.TextColor(s.Palette.TextMuted),
+						)
 					})
 				})
-			})
 
-			// Elevated modern drive cards grid + custom folder card
-			ui.Row(ctx).Gap(14).Wrap().AlignItems(ui.Stretch).Children(func() {
-				for _, d := range drives {
-					c.renderDriveCard(ctx, tk, d)
-				}
-				c.renderPickFolderCard(ctx, tk)
+				// Drive capacity cards + custom folder card
+				ui.Row().Style(s.Gap(14), s.Wrap(true), s.Align(s.Stretch)).Children(func() {
+					ui.For(sigs.drives, func(d dr.DriveInfo) string { return d.Path }, func(d dr.DriveInfo) {
+						c.renderDriveCard(d)
+					})
+					c.renderPickFolderCard()
+				})
+
+				// Drive capacity overview bar chart (ui/chart.Plot)
+				hasDrives := ui.NewMemo(func() bool {
+					for _, d := range sigs.drives.Get() {
+						if d.TotalBytes > 0 {
+							return true
+						}
+					}
+					return false
+				})
+				ui.Show(hasDrives, func() {
+					c.renderDriveCapacityChart(sigs)
+				})
 			})
 		})
 	})
 }
 
-func (c *controller) renderDriveCard(ctx *ui.Context, tk *theme.Tokens, d dr.DriveInfo) {
+func (c *controller) renderDriveCard(d dr.DriveInfo) {
 	pct := 0.0
 	if d.TotalBytes > 0 {
 		pct = float64(d.UsedBytes) / float64(d.TotalBytes)
@@ -880,41 +1088,61 @@ func (c *controller) renderDriveCard(ctx *ui.Context, tk *theme.Tokens, d dr.Dri
 			pct = 1
 		}
 	}
-	barColor := ui.Hex("#3B82F6")
+	barColor := s.LightDark(s.Hex("#3B82F6"), s.Hex("#60A5FA"))
 	if pct >= 0.90 {
-		barColor = ui.Hex("#EF4444")
+		barColor = s.Palette.Danger
 	} else if pct >= 0.75 {
-		barColor = ui.Hex("#F59E0B")
+		barColor = s.Palette.Warning
 	}
 
-	card := ui.Column(ctx.Key("pick-drv:"+d.Path)).
-		Width(248).
-		Padding(18, 20).
-		Gap(14).
-		Radius(12).
-		Background(tk.BgContainer).
-		Border(1, tk.BorderSecondary).
-		Cursor(ui.CursorPointer)
+	slices := chart.Pie([]float64{float64(d.UsedBytes), float64(d.FreeBytes)}, 0.03)
 
-	if card.Hovered() {
-		card.Border(1, tk.Primary)
-		if tk.Dark {
-			card.Background(tk.BgElevated)
-		}
-	}
-	if card.Clicked() {
+	ui.ButtonBase().OnClick(func() {
 		c.startScan(d.Path)
-	}
+	}).Style(
+		s.Direction(s.Vertical),
+		s.Width(252),
+		s.Padding(16, 18),
+		s.Gap(12),
+		s.Radius(12),
+		s.Align(s.Stretch),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.BorderColor(s.Palette.Accent), s.Background(s.Palette.SurfaceHover)),
+	).Children(func() {
+		ui.Row().Style(s.Gap(12), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
+			// Crisp ui/chart Pie/Sector drive usage donut ring
+			ui.Box().Style(s.Width(46), s.Height(46), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+				tk := mygoui.TokensFrom(p.Theme())
+				cx, cy := r.X+r.W*0.5, r.Y+r.H*0.5
+				outer := min(r.W, r.H)*0.5 - 1
+				inner := outer * 0.64
+				usedCol := p.Theme().Resolve(barColor)
+				freeCol := tk.Fill
+				if d.TotalBytes > 0 && len(slices) >= 2 {
+					if path := chart.Sector(cx, cy, inner, outer, slices[0]); path != nil {
+						p.FillPath(path, usedCol)
+					}
+					if path := chart.Sector(cx, cy, inner, outer, slices[1]); path != nil {
+						p.FillPath(path, freeCol)
+					}
+				} else {
+					p.Border(ui.Rect{X: cx - outer, Y: cy - outer, W: outer * 2, H: outer * 2}, freeCol, outer-inner, outer)
+				}
+				lbl := fmt.Sprintf("%d%%", int(math.Round(pct*100)))
+				if d.TotalBytes == 0 {
+					lbl = "—"
+				}
+				layout := p.ShapeText(lbl, s.Of(s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(10), s.FontWeight(s.Bold)), inner*2)
+				if layout != nil {
+					p.Text(layout, cx-layout.Width*0.5, cy-layout.Height*0.5, tk.Text)
+				}
+			})
 
-	card.Children(func() {
-		ui.Row(ctx).Gap(10).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
-			ui.Box(ctx).Width(36).Height(36).Radius(9).
-				Background(barColor.Alpha(0.12)).Center().Shrink(0).
-				Children(func() {
-					ui.Icon(ctx, lucide.HardDrive()).Size(18, 18).TextColor(barColor)
-				})
-			ui.Column(ctx).Gap(1).Grow(1).MinWidth(0).Children(func() {
-				ui.Text(ctx, d.Path).FontSize(15).FontWeight(700).TextColor(tk.Text).SingleLine()
+			ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Text(d.Path).Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), s.NoWrap(true))
 				meta := d.FSType
 				if strings.TrimSpace(d.Label) != "" {
 					meta = d.Label + " · " + d.FSType
@@ -922,485 +1150,628 @@ func (c *controller) renderDriveCard(ctx *ui.Context, tk *theme.Tokens, d dr.Dri
 				if meta == "" {
 					meta = "本地磁盘"
 				}
-				ui.Text(ctx, meta).FontSize(11).TextColor(tk.TextTertiary).SingleLine().Ellipsis("…")
+				ui.Text(meta).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.Ellipsis("…"))
 			})
-			if d.TotalBytes > 0 {
-				ui.Box(ctx).Padding(2, 7).Radius(99).Background(barColor.Alpha(0.12)).Shrink(0).Children(func() {
-					ui.Text(ctx, fmt.Sprintf("%d%%", int(math.Round(pct*100)))).
-						Font("monospace").FontFeatures("tnum").
-						FontSize(11.5).FontWeight(700).TextColor(barColor).SingleLine()
-				})
-			}
 		})
 
-		barTrack := ui.Box(ctx).Height(7).FillWidth().Radius(4).Background(tk.FillTertiary).Clip()
-		barTrack.Draw(func(p *ui.Painter, r ui.Rect) {
-			if pct > 0 && r.W > 0 {
-				fw := r.W * float32(pct)
-				if fw < 6 {
-					fw = 6
-				}
-				p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fw, H: r.H}, barColor, 4)
-			}
-		})
-
-		ui.Row(ctx).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
+		ui.Row().Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Stretch)).Children(func() {
 			if d.TotalBytes > 0 {
-				ui.Text(ctx, fmt.Sprintf("已用 %s / %s", formatBytesShort(d.UsedBytes), formatBytesShort(d.TotalBytes))).
-					Font("monospace").FontFeatures("tnum").FontSize(11.5).TextColor(tk.TextSecondary).
-					Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-				ui.Text(ctx, "余 "+formatBytesShort(d.FreeBytes)).
-					Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(tk.TextTertiary).
-					Shrink(0).SingleLine()
+				ui.Text(fmt.Sprintf("已用 %s / %s", formatBytesShort(d.UsedBytes), formatBytesShort(d.TotalBytes))).Style(
+					s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(11.5),
+					s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.Ellipsis("…"),
+				)
+				ui.Text("余 "+formatBytesShort(d.FreeBytes)).Style(
+					s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted), s.NoShrink(true), s.NoWrap(true),
+				)
 			} else {
-				ui.Text(ctx, "点击开始分析").FontSize(11.5).TextColor(tk.TextSecondary).SingleLine()
+				ui.Text("点击开始分析").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
 			}
 		})
 	})
 }
 
-func (c *controller) renderPickFolderCard(ctx *ui.Context, tk *theme.Tokens) {
-	card := ui.Column(ctx.Key("pick-custom-dir")).
-		Width(248).
-		Padding(18, 20).
-		Gap(10).
-		Center().
-		Radius(12).
-		Background(tk.BgContainer.Alpha(0.65)).
-		Border(1, tk.Border).
-		Cursor(ui.CursorPointer)
-
-	if card.Hovered() {
-		card.Border(1, tk.Primary)
-		card.Background(tk.BgContainer)
-	}
-	if card.Clicked() {
-		c.pickDirectory()
-	}
-
-	card.Children(func() {
-		ui.Box(ctx).Width(38).Height(38).Radius(10).Background(tk.FillQuaternary).Center().Children(func() {
-			ui.Icon(ctx, lucide.FolderOpen()).Size(19, 19).TextColor(tk.TextSecondary)
+func (c *controller) renderPickFolderCard() {
+	ui.ButtonBase().OnClick(c.pickDirectory).Style(
+		s.Direction(s.Vertical),
+		s.Width(252),
+		s.Padding(16, 18),
+		s.Gap(8),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Radius(12),
+		s.Background(s.Palette.Surface.Alpha(0.75)),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.BorderColor(s.Palette.Accent), s.Background(s.Palette.Surface)),
+	).Children(func() {
+		ui.Box().Style(
+			s.Width(36), s.Height(36), s.Radius(10),
+			s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.06))),
+			s.Align(s.Center), s.Justify(s.Center),
+		).Children(func() {
+			ui.Icon(lucide.FolderOpen()).Style(s.Width(18), s.Height(18), s.TextColor(s.Palette.TextMuted))
 		})
-		ui.Column(ctx).Gap(2).AlignItems(ui.Center).Children(func() {
-			ui.Text(ctx, "选择其他目录…").FontSize(13.5).FontWeight(600).TextColor(tk.Text).SingleLine()
-			ui.Text(ctx, "分析任意指定文件夹").FontSize(11.5).TextColor(tk.TextTertiary).SingleLine()
-		})
+		ui.Text("选择其他目录…").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true))
+		ui.Text("分析任意指定文件夹").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
 	})
 }
 
-// ---------------------------------------------------------------------------
-// Stage 2: Minimal Full-Bleed Modern Bento Treemap Workspace
-// ---------------------------------------------------------------------------
-
-func (c *controller) renderWorkspaceStage(
-	ctx *ui.Context,
-	tk *theme.Tokens,
-	drives []dr.DriveInfo,
-	selectedRoot string,
-	scanning bool,
-	progress dr.ScanProgress,
-	res *dr.ScanResult,
-	lastErr string,
-	activeTab viewTab,
-	metric dr.TreemapMetric,
-	showCloud bool,
-	showFreeSpace bool,
-	catFilter cacheFilter,
-	maxDepth int,
-	expandedCopy map[string]int,
-	canBack bool,
-	currentPath string,
-	selectedPath string,
-	hoveredPath string,
-	hoveredRect *dr.NestedTreemapRect,
-	hoverX float32,
-	hoverY float32,
-	hoverActive bool,
-	confirmDelete string,
-	deleting map[string]deletingItem,
-	menuState contextMenuState,
-) {
-	var curNode *dr.Node
-	var crumbs []*dr.Node
-	var selNode *dr.Node
-	var hovNode *dr.Node
-	atRoot := true
-
-	if res != nil && res.Tree != nil {
-		curNode = dr.FindNodeByPath(res.Tree, currentPath)
-		if curNode == nil || !curNode.IsDir {
-			curNode = res.Tree
-		}
-		crumbs = dr.BuildBreadcrumbs(res.Tree, curNode.Path)
-		atRoot = len(crumbs) <= 1
-
-		if selectedPath != "" {
-			selNode = dr.FindNodeByPath(res.Tree, selectedPath)
-		}
-		if selNode == nil {
-			selNode = curNode
-		}
-		if hoveredRect != nil && hoveredRect.Node != nil {
-			hovNode = hoveredRect.Node
-		} else if hoveredPath != "" {
-			hovNode = dr.FindNodeByPath(curNode, hoveredPath)
-		}
-	}
-
-	// Single slim 42px top toolbar
-	c.renderSlimToolbar(
-		ctx, tk, res, selectedRoot, scanning, activeTab,
-		crumbs, atRoot, canBack, maxDepth, metric, showCloud, showFreeSpace,
-	)
-
-	// Smooth animated scanning glider bar (or crisp 1px hairline when idle; deletion progress is shown locally on the item)
-	mygoui.ShimmerBar(ctx, "diskradar-scan", scanning, tk.Primary)
-
-	if lastErr != "" {
-		ui.Row(ctx).
-			Padding(5, 12).
-			Gap(8).
-			AlignItems(ui.Center).
-			Background(tk.ErrorBg).
-			AlignSelf(ui.Stretch).
-			Shrink(0).
-			Children(func() {
-				ui.Icon(ctx, lucide.ShieldAlert()).Size(14, 14).TextColor(tk.Error).Shrink(0)
-				ui.Text(ctx, mygoui.SingleLineText(lastErr)).FontSize(12).TextColor(tk.Error).Grow(1).SingleLine().Ellipsis("…")
+func (c *controller) renderDriveCapacityChart(sigs *viewSignals) {
+	ui.Column().Style(
+		s.Padding(14, 16),
+		s.Gap(10),
+		s.Radius(12),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.AlignSelf(s.Stretch),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
+			ui.Text("磁盘容量总览").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1), s.NoWrap(true))
+			ui.Row().Style(s.Gap(5), s.Align(s.Center)).Children(func() {
+				ui.Box().Style(s.Width(8), s.Height(8), s.Radius(2), s.Background(s.Palette.Accent))
+				ui.Text("已用空间").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 			})
-	}
+			ui.Row().Style(s.Gap(5), s.Align(s.Center)).Children(func() {
+				ui.Box().Style(s.Width(8), s.Height(8), s.Radius(2), s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.12), s.RGBA(255, 255, 255, 0.16))))
+				ui.Text("总容量").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+			})
+		})
 
-	// Full-bleed Workspace Body
-	body := ui.Column(ctx).Grow(1).MinHeight(0).AlignSelf(ui.Stretch)
-	body.Children(func() {
-		switch activeTab {
-		case tabTreemap:
-			if res == nil || res.Tree == nil {
-				c.renderScanningPlaceholder(ctx, tk, selectedRoot, scanning, progress)
-			} else {
-				var freeBytes uint64
-				if showFreeSpace && atRoot {
-					normRoot := dr.NormalizePathLower(res.Root)
-					for _, d := range drives {
-						if dr.NormalizePathLower(d.Path) == normRoot {
-							freeBytes = d.FreeBytes
-							break
-						}
+		ui.Dynamic(func() {
+			drives := sigs.drives.Get()
+			valid := make([]dr.DriveInfo, 0, len(drives))
+			labels := make([]string, 0, len(drives))
+			var maxTotal float64
+			for _, d := range drives {
+				if d.TotalBytes > 0 {
+					valid = append(valid, d)
+					labels = append(labels, d.Path)
+					if float64(d.TotalBytes) > maxTotal {
+						maxTotal = float64(d.TotalBytes)
 					}
 				}
-				c.renderTreemapCanvas(
-					ctx, tk, curNode, selectedPath, hoveredPath, hoveredRect,
-					hoverX, hoverY, hoverActive,
-					metric, showCloud, freeBytes, maxDepth, expandedCopy,
-					strings.TrimSpace(c.filterQuery), deleting, menuState.open,
-				)
 			}
-		case tabDevCaches:
-			c.renderDevCacheRadar(ctx, tk, res, catFilter, confirmDelete, deleting)
-		case tabSparseCloud:
-			c.renderSparseCloudPanel(ctx, tk, res)
+			if len(valid) == 0 || maxTotal <= 0 {
+				return
+			}
+			xBand := chart.NewBand(labels...).Padding(0.32, 0.18)
+			yLin := chart.NewLinear(0, maxTotal).Nice(3)
+			yLin.Format = func(v float64) string {
+				if v <= 0 {
+					return "0"
+				}
+				return formatBytesShort(uint64(v))
+			}
+
+			chart.Plot(chart.Axes{
+				Left:   yLin.Ticks(3),
+				Bottom: xBand.Ticks(),
+				Gap:    6,
+				Label: func(_ chart.Side, t chart.Tick) {
+					ui.Text(t.Label).Style(s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+				},
+			}, func(area ui.Element) {
+				area.Draw(func(p *ui.Painter, r ui.Rect) {
+					tk := mygoui.TokensFrom(p.Theme())
+					for _, tick := range yLin.Ticks(3) {
+						gy := chart.Y(r, tick.At)
+						p.Line(r.X, gy, r.X+r.W, gy, 1, tk.BorderSecondary.Alpha(0.5))
+					}
+				})
+				for i, d := range valid {
+					band := xBand.Band(i)
+					chart.Rect(band, yLin.Span(0, float64(d.TotalBytes))).Style(
+						s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(255, 255, 255, 0.11))),
+						s.Radius(5),
+					)
+					col := s.Palette.Accent
+					if float64(d.UsedBytes)/float64(d.TotalBytes) >= 0.90 {
+						col = s.Palette.Danger
+					} else if float64(d.UsedBytes)/float64(d.TotalBytes) >= 0.75 {
+						col = s.Palette.Warning
+					}
+					chart.Rect(band, yLin.Span(0, float64(d.UsedBytes))).
+						Tooltip(fmt.Sprintf("%s: 已用 %s / %s", d.Path, formatBytesShort(d.UsedBytes), formatBytesShort(d.TotalBytes))).
+						Style(s.Background(col), s.Radius(5))
+				}
+			}).Style(s.Height(110), s.Width(s.Fill))
+		})
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: Workspace Stage (Toolbar + Shimmer + Split Treemap / Tables + Status)
+// ---------------------------------------------------------------------------
+
+func (c *controller) renderWorkspaceStage(sigs *viewSignals, debouncedFilter *ui.Signal[string]) {
+	curNodeMemo := ui.NewMemoFunc(func() *dr.Node {
+		_ = sigs.resultRev.Get()
+		res := sigs.result.Get()
+		curPath := sigs.currentPath.Get()
+		if res == nil || res.Tree == nil {
+			return nil
 		}
+		cur := dr.FindNodeByPath(res.Tree, curPath)
+		if cur == nil || !cur.IsDir {
+			return res.Tree
+		}
+		return cur
+	}, nil)
+
+	crumbsMemo := ui.NewMemoFunc(func() []*dr.Node {
+		_ = sigs.resultRev.Get()
+		res := sigs.result.Get()
+		cur := curNodeMemo.Get()
+		if res == nil || res.Tree == nil || cur == nil {
+			return nil
+		}
+		return dr.BuildBreadcrumbs(res.Tree, cur.Path)
+	}, nil)
+
+	atRootMemo := ui.NewMemo(func() bool {
+		return len(crumbsMemo.Get()) <= 1
 	})
 
-	// Floating inline delete confirmation OR active deleting progress pill (zero layout jump)
-	if confirmDelete != "" && activeTab == tabTreemap && res != nil && res.Tree != nil {
-		c.renderDeleteConfirmBar(ctx, tk, res.Tree, confirmDelete)
-	} else if len(deleting) > 0 && activeTab == tabTreemap {
-		c.renderDeletingProgressBar(ctx, tk, deleting)
-	}
+	selNodeMemo := ui.NewMemoFunc(func() *dr.Node {
+		_ = sigs.resultRev.Get()
+		res := sigs.result.Get()
+		cur := curNodeMemo.Get()
+		selPath := sigs.selectedPath.Get()
+		if res != nil && res.Tree != nil && selPath != "" {
+			if n := dr.FindNodeByPath(res.Tree, selPath); n != nil {
+				return n
+			}
+		}
+		return cur
+	}, nil)
+
+	hasErr := ui.NewMemo(func() bool { return sigs.lastErr.Get() != "" })
+	hasTree := ui.NewMemo(func() bool {
+		_ = sigs.resultRev.Get()
+		res := sigs.result.Get()
+		return res != nil && res.Tree != nil
+	})
+	showConfirmOverlay := ui.NewMemo(func() bool {
+		return sigs.activeTab.Get() == tabTreemap && sigs.confirmDelete.Get() != "" && hasTree.Get()
+	})
+	showDeletingOverlay := ui.NewMemo(func() bool {
+		return sigs.activeTab.Get() == tabTreemap && sigs.confirmDelete.Get() == "" && sigs.deletingCount.Get() > 0
+	})
+
+	// Single slim 42px top toolbar
+	c.renderSlimToolbar(sigs, crumbsMemo, atRootMemo)
+
+	// 30fps GPU ShimmerBar when scanning, 0% CPU 1px hairline when idle
+	mygoui.ShimmerBar(sigs.scanning, s.Palette.Accent)
+
+	// Error banner if scan failed
+	ui.Show(hasErr, func() {
+		ui.Row().Style(
+			s.Padding(5, 12),
+			s.Gap(8),
+			s.Align(s.Center),
+			s.Background(s.LightDark(s.Hex("#FEF2F2"), s.Hex("#2E1616"))),
+			s.AlignSelf(s.Stretch),
+			s.NoShrink(true),
+		).Children(func() {
+			ui.Icon(lucide.ShieldAlert()).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Danger), s.NoShrink(true))
+			ui.Text(sigs.lastErr).Style(
+				s.FontSize(12), s.TextColor(s.Palette.Danger), s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.Ellipsis("…"),
+			)
+		})
+	})
+
+	// Full-bleed Workspace Body with floating overlays anchored cleanly
+	ui.Box().Style(
+		s.Grow(1),
+		s.MinHeight(0),
+		s.Width(s.Fill),
+		s.AlignSelf(s.Stretch),
+	).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.MinHeight(0)).Children(func() {
+			ui.DynamicOn(sigs.activeTab.Get, func(tab viewTab) {
+				switch tab {
+				case tabTreemap:
+					ui.Show(hasTree, func() {
+						c.renderTreemapSplitWorkspace(sigs, curNodeMemo, atRootMemo, debouncedFilter)
+					}, func() {
+						c.renderScanningPlaceholder(sigs)
+					})
+				case tabDevCaches:
+					c.renderDevCacheRadar(sigs)
+				case tabSparseCloud:
+					c.renderSparseCloudPanel(sigs)
+				}
+			})
+		})
+
+		ui.Show(showConfirmOverlay, func() {
+			c.renderDeleteConfirmBar(sigs)
+		})
+		ui.Show(showDeletingOverlay, func() {
+			c.renderDeletingProgressBar(sigs)
+		})
+	})
 
 	// Slim 26px bottom status bar
-	mygoui.DividerH(ctx)
-	c.renderSlimStatusBar(ctx, tk, res, scanning, progress, deleting, selNode, hovNode, metric)
-
-	// Floating Right-Click Context Menu Overlay
-	if menuState.open && menuState.node != nil {
-		c.renderContextMenu(ctx, tk, menuState, expandedCopy)
-	}
+	mygoui.DividerH()
+	c.renderSlimStatusBar(sigs, selNodeMemo)
 }
 
 func (c *controller) renderSlimToolbar(
-	ctx *ui.Context,
-	tk *theme.Tokens,
-	res *dr.ScanResult,
-	selectedRoot string,
-	scanning bool,
-	activeTab viewTab,
-	crumbs []*dr.Node,
-	atRoot bool,
-	canBack bool,
-	maxDepth int,
-	metric dr.TreemapMetric,
-	showCloud bool,
-	showFreeSpace bool,
+	sigs *viewSignals,
+	crumbsMemo *ui.Memo[[]*dr.Node],
+	atRootMemo *ui.Memo[bool],
 ) {
-	var reclaimable uint64
-	if res != nil {
-		for _, dc := range res.DevCaches {
-			if !dc.Protected && !dc.Deleted {
-				reclaimable += dc.PhysicalBytes
+	isTreemapTab := ui.NewMemo(func() bool { return sigs.activeTab.Get() == tabTreemap })
+
+	cacheTabLabel := ui.NewMemo(func() string {
+		_ = sigs.resultRev.Get()
+		res := sigs.result.Get()
+		var reclaimable uint64
+		if res != nil {
+			for _, dc := range res.DevCaches {
+				if !dc.Protected && !dc.Deleted {
+					reclaimable += dc.PhysicalBytes
+				}
 			}
 		}
-	}
+		if reclaimable > 0 {
+			return "缓存 " + formatBytesShort(reclaimable)
+		}
+		return "缓存"
+	})
 
-	ui.Row(ctx).
-		Height(42).
-		Padding(0, 12).
-		Gap(6).
-		AlignItems(ui.Center).
-		Background(tk.BgContainer).
-		AlignSelf(ui.Stretch).
-		Shrink(0).
-		Children(func() {
-			if slimBtn(ctx.Key("btn-picker"), tk, lucide.HardDrive(), "更换磁盘", false, false).Clicked() {
-				c.returnToPicker()
-			}
+	ui.Row().Style(
+		s.Height(42),
+		s.Padding(0, 12),
+		s.Gap(6),
+		s.Align(s.Center),
+		s.Background(s.Palette.Surface),
+		s.AlignSelf(s.Stretch),
+		s.NoShrink(true),
+	).Children(func() {
+		slimBtn(lucide.HardDrive(), "更换磁盘", false, false, c.returnToPicker)
+		ui.Box().Style(s.Width(1), s.Height(16), s.Background(s.Palette.Border), s.NoShrink(true))
 
-			ui.Box(ctx).Width(1).Height(16).Background(tk.BorderSecondary).Shrink(0)
+		ui.Show(isTreemapTab, func() {
+			slimTextBtn("←", func() bool { return !sigs.canBack.Get() }, c.goBack)
+			slimTextBtn("↑", atRootMemo.Get, c.goUp)
+		})
 
-			if activeTab == tabTreemap {
-				if slimTextBtn(ctx.Key("nav-back"), tk, "←", false, !canBack).Clicked() && canBack {
-					c.goBack()
-				}
-				if slimTextBtn(ctx.Key("nav-up"), tk, "↑", false, atRoot).Clicked() && !atRoot {
-					c.goUp()
-				}
-			}
-
-			// Clickable Breadcrumb Trail
-			ui.Row(ctx).Gap(2).AlignItems(ui.Center).Grow(1).MinWidth(100).Clip().Children(func() {
+		// Clickable Breadcrumb Trail
+		ui.Row().Style(s.Gap(2), s.Align(s.Center), s.Grow(1), s.MinWidth(90), s.Overflow(s.Clip)).Children(func() {
+			ui.Dynamic(func() {
+				crumbs := crumbsMemo.Get()
 				if len(crumbs) == 0 {
-					ui.Text(ctx, selectedRoot).FontSize(12.5).FontWeight(600).TextColor(tk.Text).SingleLine().Ellipsis("…")
-				} else {
-					for i, bc := range crumbs {
-						if i > 0 {
-							ui.Icon(ctx, lucide.ChevronRight()).Size(12, 12).TextColor(tk.TextTertiary).Shrink(0)
-						}
-						isLast := i == len(crumbs)-1
-						if slimCrumbBtn(ctx.Key("bc:"+bc.Path), tk, bc.Name, isLast).Clicked() {
-							c.mu.Lock()
-							c.activeTab = tabTreemap
-							c.mu.Unlock()
-							c.navigateTo(bc.Path)
-						}
-					}
+					ui.Text(sigs.selectedRoot).Style(
+						s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text),
+						s.NoWrap(true), s.Ellipsis("…"),
+					)
+					return
 				}
-			})
-
-			if activeTab == tabTreemap {
-				ui.Row(ctx).Gap(2).AlignItems(ui.Center).Width(180).Shrink(0).Children(func() {
-					inp := field.Input(ctx.Key("treemap-filter"), &c.filterQuery, field.InputProps{
-						Size:        theme.Small,
-						Placeholder: "过滤 *.vhdx / >100M",
-						Prefix:      lucide.Search(),
-					}).Grow(1)
-					if inp.Changed() {
-						c.invalidate()
+				for i, bc := range crumbs {
+					if i > 0 {
+						ui.Icon(lucide.ChevronRight()).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 					}
-					if strings.TrimSpace(c.filterQuery) != "" {
-						if slimTextBtn(ctx.Key("filter-clear"), tk, "×", false, false).Clicked() {
-							c.filterQuery = ""
-							c.invalidate()
-						}
-					}
-				})
-
-				ui.Row(ctx).
-					Height(26).
-					Padding(0, 2).
-					Gap(2).
-					AlignItems(ui.Center).
-					Radius(7).
-					Background(tk.FillQuaternary).
-					Border(1, tk.BorderSecondary).
-					Shrink(0).
-					Children(func() {
-						if slimTextBtn(ctx.Key("detail-minus"), tk, "−", false, maxDepth <= minDetailLevel).Clicked() {
-							c.adjustDetailLevel(-1)
-						}
-						ui.Text(ctx, fmt.Sprintf("L%d", maxDepth)).
-							Font("monospace").FontFeatures("tnum").FontSize(11).FontWeight(600).
-							TextColor(tk.TextSecondary).Padding(0, 3).Shrink(0).SingleLine()
-						if slimTextBtn(ctx.Key("detail-plus"), tk, "+", false, maxDepth >= maxDetailLevel).Clicked() {
-							c.adjustDetailLevel(1)
-						}
+					nodePath := bc.Path
+					isLast := i == len(crumbs)-1
+					slimCrumbBtn(bc.Name, isLast, func() {
+						c.setActiveTab(tabTreemap)
+						c.navigateTo(nodePath)
 					})
-			}
-
-			// Sleek 2-segment toggle: 空间图 | 缓存
-			ui.Row(ctx).
-				Height(26).
-				Padding(2).
-				Gap(2).
-				AlignItems(ui.Center).
-				Radius(7).
-				Background(tk.FillQuaternary).
-				Border(1, tk.BorderSecondary).
-				Shrink(0).
-				Children(func() {
-					if segTabBtn(ctx.Key("tab-map"), tk, "空间图", activeTab == tabTreemap).Clicked() {
-						c.mu.Lock()
-						c.activeTab = tabTreemap
-						c.confirmDelete = ""
-						c.ctxMenu.open = false
-						c.mu.Unlock()
-						c.invalidate()
-					}
-					cacheTitle := "缓存"
-					if reclaimable > 0 {
-						cacheTitle = "缓存 " + formatBytesShort(reclaimable)
-					}
-					if segTabBtn(ctx.Key("tab-cache"), tk, cacheTitle, activeTab == tabDevCaches).Clicked() {
-						c.mu.Lock()
-						c.activeTab = tabDevCaches
-						c.confirmDelete = ""
-						c.ctxMenu.open = false
-						c.mu.Unlock()
-						c.invalidate()
-					}
-				})
-
-			if scanning {
-				if slimBtn(ctx.Key("btn-stop"), tk, lucide.Square(), "停止", true, false).Clicked() {
-					c.stopScan()
 				}
-			} else {
-				if slimBtn(ctx.Key("btn-refresh"), tk, lucide.RefreshCw(), "刷新", false, false).Clicked() {
-					c.startScan(selectedRoot)
-				}
-			}
-
-			optBtn := slimIconBtn(ctx.Key("btn-options"), tk, lucide.Settings(), c.optionsOpen)
-			if optBtn.Clicked() {
-				c.optionsOpen = !c.optionsOpen
-				c.mu.Lock()
-				c.ctxMenu.open = false
-				c.mu.Unlock()
-			}
-			ui.PopoverBase(ctx, optBtn, &c.optionsOpen, func(panel ui.Element) {
-				panel.AttachTo(optBtn, ui.AnchorBottomRight, ui.AnchorTopRight).Margin(4, 0, 0, 0)
-				panel.Transition(motion.Toward(motion.Popup(), motion.Bottom))
-				panel.AttachedOrigin().
-					Width(236).
-					Padding(6).
-					Gap(2).
-					Radius(10).
-					Background(tk.BgElevated).
-					Border(1, tk.Border).
-					TextColor(tk.Text)
-				tk.Elevate(panel, theme.BoxShadowSecondary)
-				panel.Children(func() {
-					if popoverToggleRow(ctx.Key("opt-free"), tk, "显示磁盘剩余空间", showFreeSpace).Clicked() {
-						c.mu.Lock()
-						c.showFreeSpace = !c.showFreeSpace
-						c.mu.Unlock()
-						c.invalidate()
-					}
-					if popoverToggleRow(ctx.Key("opt-cloud"), tk, "显示云端 0B 占位", showCloud).Clicked() {
-						c.mu.Lock()
-						c.showCloud = !c.showCloud
-						c.mu.Unlock()
-						c.invalidate()
-					}
-					if popoverToggleRow(ctx.Key("opt-logical"), tk, "按逻辑体积绘制", metric == dr.MetricLogical).Clicked() {
-						c.mu.Lock()
-						if c.metric == dr.MetricPhysical {
-							c.metric = dr.MetricLogical
-						} else {
-							c.metric = dr.MetricPhysical
-						}
-						c.mu.Unlock()
-						c.invalidate()
-					}
-					mygoui.DividerH(ctx)
-					sparseLabel := "稀疏与云盘详情…"
-					if res != nil && (res.SparseFiles > 0 || res.CloudOnlyFiles > 0) {
-						sparseLabel = fmt.Sprintf("稀疏 (%d) 与云盘 (%d)…", res.SparseFiles, res.CloudOnlyFiles)
-					}
-					if ctxMenuRow(ctx.Key("opt-sparse"), tk, lucide.Layers(), sparseLabel, false, false).Clicked() {
-						c.optionsOpen = false
-						c.mu.Lock()
-						c.activeTab = tabSparseCloud
-						c.confirmDelete = ""
-						c.mu.Unlock()
-						c.invalidate()
-					}
-					if res != nil {
-						mygoui.DividerH(ctx)
-						ui.Text(ctx, fmt.Sprintf("扫描模式：%s", res.Mode.DisplayName())).
-							FontSize(11).TextColor(tk.TextTertiary).Padding(4, 8).SingleLine()
-					}
-				})
 			})
 		})
-}
 
-func (c *controller) renderScanningPlaceholder(
-	ctx *ui.Context,
-	tk *theme.Tokens,
-	selectedRoot string,
-	scanning bool,
-	progress dr.ScanProgress,
-) {
-	ui.Column(ctx).Grow(1).MinHeight(0).Center().Gap(12).AlignSelf(ui.Stretch).Children(func() {
-		ui.Box(ctx).Width(56).Height(56).Radius(16).Background(tk.Primary.Alpha(0.1)).Center().Children(func() {
-			ui.Icon(ctx, lucide.Radar()).Size(28, 28).TextColor(tk.Primary)
+		ui.Show(isTreemapTab, func() {
+			ui.SearchField(sigs.filterQuery).
+				Placeholder("过滤 *.vhdx / >100M").
+				Label("过滤文件").
+				Style(s.Width(176), s.Height(26), s.NoShrink(true))
+
+			// Detail level stepper: − L3 +
+			ui.Row().Style(
+				s.Height(26),
+				s.Padding(0, 2),
+				s.Gap(2),
+				s.Align(s.Center),
+				s.Radius(7),
+				s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.035), s.RGBA(255, 255, 255, 0.05))),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.Border),
+				s.NoShrink(true),
+			).Children(func() {
+				slimTextBtn("−", func() bool { return sigs.maxDepth.Get() <= minDetailLevel }, func() { c.adjustDetailLevel(-1) })
+				ui.Text(func() string {
+					return fmt.Sprintf("L%d", sigs.maxDepth.Get())
+				}).Style(
+					s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(11), s.FontWeight(s.Semibold),
+					s.TextColor(s.Palette.TextMuted), s.Padding(0, 3), s.NoShrink(true), s.NoWrap(true),
+				)
+				slimTextBtn("+", func() bool { return sigs.maxDepth.Get() >= maxDetailLevel }, func() { c.adjustDetailLevel(1) })
+			})
+
+			// Sidebar outline toggle
+			ui.ButtonBase().OnClick(func() {
+				sigs.sidebarCollapsed.Set(!sigs.sidebarCollapsed.Peek())
+			}).Tooltip("切换目录明细与分类构成面板").Style(
+				s.Height(26),
+				s.Padding(0, 8),
+				s.Gap(4),
+				s.Radius(7),
+				s.Align(s.Center),
+				s.FontSize(11.5),
+				s.FontWeight(s.Medium),
+				s.NoShrink(true),
+				s.Cursor(s.CursorPointer),
+				s.Dynamic(func() s.Attr {
+					if !sigs.sidebarCollapsed.Get() {
+						return s.Of(s.Background(s.Palette.Accent.Alpha(0.12)), s.TextColor(s.Palette.Accent))
+					}
+					return s.Of(s.Background(s.Transparent), s.TextColor(s.Palette.TextMuted), s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)))
+				}),
+			).Children(func() {
+				ui.Icon(lucide.FolderTree()).Style(s.Width(13), s.Height(13), s.NoShrink(true))
+				ui.Text("目录树").Style(s.NoWrap(true))
+			})
 		})
-		if scanning {
-			ui.Text(ctx, fmt.Sprintf("正在分析 %s …", selectedRoot)).
-				FontSize(14.5).FontWeight(600).TextColor(tk.Text).SingleLine()
-			if progress.Files > 0 || progress.Dirs > 0 {
-				ui.Text(ctx, fmt.Sprintf("已扫描 %d 文件 · %d 目录 · %s", progress.Files, progress.Dirs, formatBytesU64(progress.Bytes))).
-					Font("monospace").FontFeatures("tnum").FontSize(12).TextColor(tk.TextSecondary).SingleLine()
-			}
-		} else {
-			ui.Text(ctx, "暂无扫描数据").FontSize(14).TextColor(tk.TextSecondary).SingleLine()
-		}
+
+		// Sleek 2-segment toggle: 空间图 | 缓存
+		ui.Row().Style(
+			s.Height(26),
+			s.Padding(2),
+			s.Gap(2),
+			s.Align(s.Center),
+			s.Radius(7),
+			s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.06))),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border),
+			s.NoShrink(true),
+		).Children(func() {
+			segTabBtn("空间图", func() bool { return sigs.activeTab.Get() == tabTreemap }, func() { c.setActiveTab(tabTreemap) })
+			segTabBtnDynamic(cacheTabLabel, func() bool { return sigs.activeTab.Get() == tabDevCaches }, func() { c.setActiveTab(tabDevCaches) })
+		})
+
+		// Scan / Stop action
+		ui.Show(sigs.scanning, func() {
+			ui.ButtonBase().OnClick(c.stopScan).Style(
+				s.Height(26),
+				s.Padding(0, 8),
+				s.Gap(5),
+				s.Radius(7),
+				s.Align(s.Center),
+				s.TextColor(s.Palette.Danger),
+				s.Cursor(s.CursorPointer),
+				s.NoShrink(true),
+				s.Hover(s.Background(s.LightDark(s.Hex("#FEF2F2"), s.Hex("#2E1616")))),
+			).Children(func() {
+				mygoui.RadarSpinner(13, s.Palette.Danger)
+				ui.Text("停止").Style(s.FontSize(12), s.FontWeight(s.Medium), s.NoWrap(true))
+			})
+		}, func() {
+			slimBtn(lucide.RefreshCw(), "刷新", false, false, func() {
+				c.startScan(sigs.selectedRoot.Peek())
+			})
+		})
+
+		// Options gear button + native mygo 1.0 Popover
+		optBtn := ui.ButtonBase().Label("视图选项").OnClick(func() {
+			sigs.optionsOpen.Set(!sigs.optionsOpen.Peek())
+		}).Style(
+			s.Width(26),
+			s.Height(26),
+			s.Radius(7),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.NoShrink(true),
+			s.Cursor(s.CursorPointer),
+			s.Dynamic(func() s.Attr {
+				if sigs.optionsOpen.Get() {
+					return s.Of(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Accent))
+				}
+				return s.Of(s.Background(s.Transparent), s.TextColor(s.Palette.TextMuted), s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)))
+			}),
+		).Children(func() {
+			ui.Icon(lucide.Settings()).Style(s.Width(14), s.Height(14))
+		})
+
+		ui.Popover(optBtn, sigs.optionsOpen, func(panel ui.Element) {
+			panel.Style(
+				s.Width(236),
+				s.Padding(6),
+				s.Gap(2),
+				s.Radius(10),
+				s.Background(s.Palette.Surface),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.Border),
+				mygoui.PopupMotion(true),
+			)
+			popoverToggleRow("显示磁盘剩余空间", sigs.showFreeSpace.Get, func() {
+				c.setShowFreeSpace(!sigs.showFreeSpace.Peek())
+			})
+			popoverToggleRow("显示云端 0B 占位", sigs.showCloud.Get, func() {
+				c.mu.Lock()
+				c.state.showCloud = !c.state.showCloud
+				c.mu.Unlock()
+				c.notifyUI()
+			})
+			popoverToggleRow("按逻辑体积绘制", func() bool { return sigs.metric.Get() == dr.MetricLogical }, func() {
+				c.mu.Lock()
+				if c.state.metric == dr.MetricPhysical {
+					c.state.metric = dr.MetricLogical
+				} else {
+					c.state.metric = dr.MetricPhysical
+				}
+				c.mu.Unlock()
+				c.notifyUI()
+			})
+			mygoui.DividerH()
+			ui.ButtonBase().OnClick(func() {
+				sigs.optionsOpen.Set(false)
+				c.setActiveTab(tabSparseCloud)
+			}).Style(
+				s.Height(28),
+				s.Padding(0, 8),
+				s.Gap(8),
+				s.Radius(6),
+				s.Align(s.Center),
+				s.Justify(s.Start),
+				s.AlignSelf(s.Stretch),
+				s.Cursor(s.CursorPointer),
+				s.Hover(s.Background(s.Palette.SurfaceHover)),
+			).Children(func() {
+				ui.Icon(lucide.Layers()).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+				ui.Text(func() string {
+					_ = sigs.resultRev.Get()
+					res := sigs.result.Get()
+					if res != nil && (res.SparseFiles > 0 || res.CloudOnlyFiles > 0) {
+						return fmt.Sprintf("稀疏 (%d) 与云盘 (%d)…", res.SparseFiles, res.CloudOnlyFiles)
+					}
+					return "稀疏与云盘详情…"
+				}).Style(s.FontSize(12), s.TextColor(s.Palette.Text), s.NoWrap(true), s.Ellipsis("…"))
+			})
+			ui.Dynamic(func() {
+				res := sigs.result.Get()
+				if res == nil {
+					return
+				}
+				mygoui.DividerH()
+				ui.Text(fmt.Sprintf("扫描模式：%s", res.Mode.DisplayName())).Style(
+					s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.Padding(4, 8), s.NoWrap(true),
+				)
+			})
+		}, ui.Placement{Side: ui.SideBottom, Align: s.End, Offset: 4})
 	})
 }
 
-func (c *controller) renderDeleteConfirmBar(ctx *ui.Context, tk *theme.Tokens, root *dr.Node, confirmPath string) {
-	node := dr.FindNodeByPath(root, confirmPath)
-	name := filepath.Base(confirmPath)
-	sizeStr := ""
-	if node != nil {
-		name = node.Name
-		sizeStr = " (" + formatBytesU64(node.PhysicalBytes) + ")"
-	}
-
-	ui.Row(ctx.Key("del-confirm-overlay")).
-		Absolute().
-		Bottom(36).
-		Left(0).
-		Right(0).
-		Justify(ui.Center).
-		Children(func() {
-			ui.Row(ctx).
-				Padding(9, 16).
-				Gap(10).
-				AlignItems(ui.Center).
-				Radius(12).
-				Background(tk.BgElevated).
-				Border(1, tk.ErrorBorder).
-				Children(func() {
-					ui.Icon(ctx, lucide.Trash2()).Size(15, 15).TextColor(tk.Error).Shrink(0)
-					ui.Text(ctx, fmt.Sprintf("将 %s%s 移入回收站？", name, sizeStr)).
-						FontSize(12.5).FontWeight(600).TextColor(tk.Text).SingleLine()
-					if action.Button(ctx.Key("confirm-del-ok"), "确认移入回收站", action.ButtonProps{
-						Variant: action.Primary,
-						Size:    theme.Small,
-					}).Clicked() {
-						c.executeDelete(confirmPath)
-					}
-					if action.Button(ctx.Key("confirm-del-cancel"), "取消", action.ButtonProps{
-						Variant: action.Default,
-						Size:    theme.Small,
-					}).Clicked() {
-						c.cancelDelete()
-					}
-				})
+func (c *controller) renderScanningPlaceholder(sigs *viewSignals) {
+	ui.Column().Style(
+		s.Grow(1),
+		s.MinHeight(0),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Gap(14),
+		s.AlignSelf(s.Stretch),
+	).Children(func() {
+		ui.Show(sigs.scanning, func() {
+			ui.Box().Style(
+				s.Width(60),
+				s.Height(60),
+				s.Radius(16),
+				s.Background(s.Palette.Accent.Alpha(0.10)),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+			).Children(func() {
+				mygoui.RadarSpinner(32, s.Palette.Accent)
+			})
+			ui.Text(func() string {
+				return fmt.Sprintf("正在分析 %s …", sigs.selectedRoot.Get())
+			}).Style(s.FontSize(14.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true))
+			ui.Text(func() string {
+				p := sigs.progress.Get()
+				if p.Files > 0 || p.Dirs > 0 {
+					return fmt.Sprintf("已扫描 %d 文件 · %d 目录 · %s", p.Files, p.Dirs, formatBytesU64(p.Bytes))
+				}
+				return "正在枚举文件系统元数据…"
+			}).Style(s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+		}, func() {
+			mygoui.EmptyState(lucide.Radar(), "暂无扫描数据", "点击上方「刷新」开始分析磁盘空间", nil)
 		})
+	})
+}
+
+func (c *controller) renderDeleteConfirmBar(sigs *viewSignals) {
+	ui.Row().Style(
+		s.Position(s.Absolute),
+		s.Bottom(14),
+		s.Left(0),
+		s.Right(0),
+		s.Justify(s.Center),
+	).Children(func() {
+		ui.Row().Style(
+			s.Padding(9, 16),
+			s.Gap(10),
+			s.Align(s.Center),
+			s.Radius(12),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Danger.Alpha(0.45)),
+			s.Shadow(s.BoxShadow{Y: 4, Blur: 14, Color: s.RGBA(0, 0, 0, 0.16)}),
+		).Children(func() {
+			ui.Icon(lucide.Trash2()).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Danger), s.NoShrink(true))
+			ui.Text(func() string {
+				confirmPath := sigs.confirmDelete.Get()
+				res := sigs.result.Get()
+				name := filepath.Base(confirmPath)
+				sizeStr := ""
+				if res != nil && res.Tree != nil {
+					if node := dr.FindNodeByPath(res.Tree, confirmPath); node != nil {
+						name = node.Name
+						sizeStr = " (" + formatBytesU64(node.PhysicalBytes) + ")"
+					}
+				}
+				return fmt.Sprintf("将 %s%s 移入回收站？", name, sizeStr)
+			}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true))
+
+			mygoui.Button("确认移入回收站", mygoui.ButtonProps{
+				Variant: mygoui.BtnPrimary,
+				Size:    mygoui.SizeSmall,
+				OnClick: func() {
+					c.executeDelete(sigs.confirmDelete.Peek())
+				},
+			})
+			mygoui.Button("取消", mygoui.ButtonProps{
+				Variant: mygoui.BtnDefault,
+				Size:    mygoui.SizeSmall,
+				OnClick: c.cancelDelete,
+			})
+		})
+	})
+}
+
+func (c *controller) renderDeletingProgressBar(sigs *viewSignals) {
+	activeAlways := ui.NewSignal(true)
+	ui.Row().Style(
+		s.Position(s.Absolute),
+		s.Bottom(14),
+		s.Left(0),
+		s.Right(0),
+		s.Justify(s.Center),
+	).Children(func() {
+		ui.Row().Style(
+			s.Padding(8, 16),
+			s.Gap(8),
+			s.Align(s.Center),
+			s.Radius(12),
+			s.Background(s.Palette.Surface),
+			s.BorderWidth(1),
+			s.BorderColor(s.Palette.Warning.Alpha(0.55)),
+			s.Shadow(s.BoxShadow{Y: 4, Blur: 14, Color: s.RGBA(0, 0, 0, 0.16)}),
+		).Children(func() {
+			mygoui.PulseDot(s.Palette.Warning, activeAlways)
+			ui.Text(func() string {
+				_ = sigs.deletingRev.Get()
+				_ = sigs.deletingTick.Get()
+				c.mu.Lock()
+				first, ok := firstDeletingItem(c.state.deleting)
+				cnt := len(c.state.deleting)
+				c.mu.Unlock()
+				if !ok {
+					return "正在移入回收站…"
+				}
+				elapsed := max(0.0, time.Since(first.startedAt).Seconds())
+				if cnt > 1 {
+					return fmt.Sprintf("正在移入回收站 (%d 项，含 %s)… %.1fs", cnt, first.name, elapsed)
+				}
+				return fmt.Sprintf("正在将 %s (%s) 移入回收站… %.1fs", first.name, formatBytesU64(first.bytes), elapsed)
+			}).Style(s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true))
+		})
+	})
 }
 
 func firstDeletingItem(deleting map[string]deletingItem) (deletingItem, bool) {
@@ -1415,700 +1786,569 @@ func firstDeletingItem(deleting map[string]deletingItem) (deletingItem, bool) {
 	return best, found
 }
 
-func (c *controller) renderDeletingProgressBar(ctx *ui.Context, tk *theme.Tokens, deleting map[string]deletingItem) {
-	first, ok := firstDeletingItem(deleting)
-	if !ok {
-		return
-	}
-	elapsed := time.Since(first.startedAt).Seconds()
-	if elapsed < 0 {
-		elapsed = 0
-	}
-	msg := fmt.Sprintf("正在将 %s (%s) 移入回收站… %.1fs", first.name, formatBytesU64(first.bytes), elapsed)
-	if len(deleting) > 1 {
-		msg = fmt.Sprintf("正在移入回收站 (%d 项，含 %s)… %.1fs", len(deleting), first.name, elapsed)
+// ---------------------------------------------------------------------------
+// Developer Cache Radar Tab (Virtualized ui.Table + Protected List)
+// ---------------------------------------------------------------------------
+
+func (c *controller) renderDevCacheRadar(sigs *viewSignals) {
+	hasRes := ui.NewMemo(func() bool { return sigs.result.Get() != nil })
+
+	reclaimSummaryMemo := ui.NewMemo(func() string {
+		_ = sigs.resultRev.Get()
+		res := sigs.result.Get()
+		if res == nil {
+			return "可一键释放开发者缓存：0 B"
+		}
+		var total uint64
+		for _, dc := range res.DevCaches {
+			if !dc.Protected && !dc.Deleted {
+				total += dc.PhysicalBytes
+			}
+		}
+		return fmt.Sprintf("可一键释放开发者缓存：%s", formatBytesU64(total))
+	})
+
+	reclaimSubMemo := ui.NewMemo(func() string {
+		_ = sigs.resultRev.Get()
+		res := sigs.result.Get()
+		sub := "全部移入回收站，安全白名单（Roaming\\uv、WinGet、config 等）已硬锁保护"
+		if res != nil && res.ReclaimedBytes > 0 {
+			return fmt.Sprintf("已释放 %s · ", formatBytesU64(res.ReclaimedBytes)) + sub
+		}
+		return sub
+	})
+
+	filteredCachesMemo := ui.NewMemoFunc(func() []dr.DevCacheEntry {
+		_ = sigs.resultRev.Get()
+		res := sigs.result.Get()
+		if res == nil {
+			return nil
+		}
+		activeFilter := sigs.catFilter.Get()
+		ord := sigs.cacheSort.Get()
+		out := make([]dr.DevCacheEntry, 0, len(res.DevCaches))
+		for _, dc := range res.DevCaches {
+			if matchesCacheFilter(dc.Category, activeFilter) {
+				out = append(out, dc)
+			}
+		}
+		sort.SliceStable(out, func(i, j int) bool {
+			a, b := out[i], out[j]
+			var cmp int
+			switch ord.Column {
+			case "name":
+				cmp = strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+			case "category":
+				cmp = strings.Compare(strings.ToLower(a.Label), strings.ToLower(b.Label))
+			case "files":
+				cmp = cmpUint64(a.FileCount, b.FileCount)
+			default: // size
+				cmp = cmpUint64(a.PhysicalBytes, b.PhysicalBytes)
+			}
+			if cmp == 0 {
+				return a.Path < b.Path
+			}
+			if ord.Descending {
+				return cmp > 0
+			}
+			return cmp < 0
+		})
+		return out
+	}, nil)
+
+	protectedHighlightsMemo := ui.NewMemoFunc(func() []*dr.Node {
+		_ = sigs.resultRev.Get()
+		res := sigs.result.Get()
+		if res == nil || res.Tree == nil {
+			return nil
+		}
+		return collectProtectedHighlights(res.Tree)
+	}, nil)
+
+	hasCaches := ui.NewMemo(func() bool { return len(filteredCachesMemo.Get()) > 0 })
+	hasProtected := ui.NewMemo(func() bool { return len(protectedHighlightsMemo.Get()) > 0 })
+
+	cols := []ui.TableColumn{
+		{ID: "name", Title: "缓存目录 / 路径", MinWidth: 220, Sortable: true},
+		{ID: "category", Title: "分类", Width: 164, Sortable: true},
+		{ID: "size", Title: "物理占用", Width: 100, Align: s.End, Sortable: true},
+		{ID: "files", Title: "文件数", Width: 76, Align: s.End, Sortable: true},
+		{ID: "actions", Title: "操作", Width: 236, Align: s.End, Fixed: true},
 	}
 
-	ui.Row(ctx.Key("del-progress-overlay")).
-		Absolute().
-		Bottom(36).
-		Left(0).
-		Right(0).
-		Justify(ui.Center).
-		Children(func() {
-			pill := ui.Row(ctx).
-				Padding(8, 16).
-				Gap(8).
-				AlignItems(ui.Center).
-				Radius(12).
-				Background(tk.BgElevated).
-				Border(1, tk.WarningBorder)
-			tk.Elevate(pill, theme.BoxShadowSecondary)
-			pill.Children(func() {
-				mygoui.PulseDot(ctx, "del-pill-dot", ui.Hex("#F59E0B"), true)
-				ui.Text(ctx, msg).
-					Font("monospace").FontFeatures("tnum").
-					FontSize(12).FontWeight(600).TextColor(tk.Text).SingleLine()
+	ui.Show(hasRes, func() {
+		ui.Column().Style(
+			s.Padding(12, 16),
+			s.Gap(10),
+			s.Grow(1),
+			s.MinHeight(0),
+			s.AlignSelf(s.Stretch),
+		).Children(func() {
+			// Summary + filter chip header
+			ui.Row().Style(
+				s.Padding(12, 16),
+				s.Gap(12),
+				s.Align(s.Center),
+				s.Wrap(true),
+				s.Radius(10),
+				s.Background(s.Palette.Surface),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.Border),
+				s.AlignSelf(s.Stretch),
+				s.NoShrink(true),
+			).Children(func() {
+				ui.Column().Style(s.Gap(2), s.Grow(1), s.MinWidth(220)).Children(func() {
+					ui.Text(reclaimSummaryMemo).Style(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(s.Palette.Text), s.NoWrap(true))
+					ui.Text(reclaimSubMemo).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.Ellipsis("…"))
+				})
+				ui.Row().Style(s.Gap(6), s.Align(s.Center), s.Wrap(true), s.NoShrink(true)).Children(func() {
+					c.renderCacheFilterChip(sigs, filterAll, "全部")
+					c.renderCacheFilterChip(sigs, filterCargo, "Cargo")
+					c.renderCacheFilterChip(sigs, filterNode, "node_modules")
+					c.renderCacheFilterChip(sigs, filterUV, "uv 缓存")
+					c.renderCacheFilterChip(sigs, filterBackup, "旧版备份")
+					c.renderCacheFilterChip(sigs, filterOtherDev, "其他")
+				})
+			})
+
+			// Virtualized ui.Table of Dev Caches
+			ui.Column().Style(
+				s.Grow(1),
+				s.MinHeight(120),
+				s.Radius(10),
+				s.Background(s.Palette.Surface),
+				s.BorderWidth(1),
+				s.BorderColor(s.Palette.Border),
+				s.AlignSelf(s.Stretch),
+				s.Overflow(s.Clip),
+			).Children(func() {
+				ui.Show(hasCaches, func() {
+					ui.Table(filteredCachesMemo, func(dc dr.DevCacheEntry) string { return dc.Path }, cols, func(dc dr.DevCacheEntry, col int) {
+						c.renderDevCacheCell(sigs, dc, col)
+					}).
+						RowHeight(48).
+						Sort(sigs.cacheSort).
+						KeepOffset(true).
+						Label("开发者缓存列表").
+						CellMenu(func(m *ui.Menu, dc dr.DevCacheEntry, _ int) {
+							m.Item("在资源管理器中打开").OnClick(func() { c.openFolder(dc.Path) })
+							m.Item("复制完整路径").OnClick(func() { c.copyPath(dc.Path) })
+							m.Separator()
+							if dc.Protected {
+								m.Item("🔒 受安全白名单保护").Disabled(true)
+							} else if !dc.Deleted {
+								m.Item("移入回收站").Danger().OnClick(func() { c.requestDelete(dc.Path) })
+							}
+						}).
+						Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill))
+				}, func() {
+					mygoui.EmptyState(lucide.Sparkles(), "当前分类下未发现可清理的开发者缓存", "", nil)
+				})
+			})
+
+			// Protected whitelist highlights (virtualized ui.List)
+			ui.Show(hasProtected, func() {
+				ui.Column().Style(
+					s.Height(148),
+					s.Radius(10),
+					s.Background(s.Palette.Surface),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Danger.Alpha(0.32)),
+					s.AlignSelf(s.Stretch),
+					s.Overflow(s.Clip),
+					s.NoShrink(true),
+				).Children(func() {
+					ui.Row().Style(
+						s.Padding(7, 12),
+						s.Gap(6),
+						s.Align(s.Center),
+						s.Background(s.LightDark(s.Hex("#FEF2F2"), s.Hex("#2E1616"))),
+						s.NoShrink(true),
+					).Children(func() {
+						ui.Icon(lucide.Shield()).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Danger), s.NoShrink(true))
+						ui.Text("安全白名单锁定目录（已自动排除，禁止删除）").Style(
+							s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true),
+						)
+					})
+					mygoui.DividerH()
+					ui.List(protectedHighlightsMemo, func(pn *dr.Node) string { return pn.Path }, func(pn *dr.Node, _ ui.ListRow) {
+						ui.Row().Style(s.Padding(6, 12), s.Gap(10), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+							ui.Icon(lucide.ShieldAlert()).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Danger), s.NoShrink(true))
+							ui.Column().Style(s.Gap(1), s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+									ui.Text(mygoui.SingleLineText(pn.Name)).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true))
+									mygoui.Tag("受安全白名单保护", mygoui.TagError, lucide.Lock())
+								})
+								ui.Text(fmt.Sprintf("%s · %s", pn.Path, pn.ProtectedReason)).Style(
+									s.Font(mygoui.MonoFont), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.Ellipsis("…"),
+								)
+							})
+							ui.Text(formatBytesU64(pn.PhysicalBytes)).Style(
+								s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+							)
+							mygoui.Tag("已锁定", mygoui.TagError, lucide.Lock())
+						})
+					}).RowHeight(44).Label("安全白名单锁定目录").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill))
+				})
 			})
 		})
+	}, func() {
+		mygoui.EmptyState(lucide.Sparkles(), "扫描完成后将自动汇总可清理的开发者缓存", "", nil)
+	})
 }
 
-// ---------------------------------------------------------------------------
-// Modern GPU Bento Treemap Canvas with 60fps Critically-Damped Animations
-// ---------------------------------------------------------------------------
-
-func (c *controller) renderTreemapCanvas(
-	ctx *ui.Context,
-	tk *theme.Tokens,
-	curNode *dr.Node,
-	selectedPath string,
-	hoveredPath string,
-	hoveredRect *dr.NestedTreemapRect,
-	hoverX float32,
-	hoverY float32,
-	hoverActive bool,
-	metric dr.TreemapMetric,
-	showCloud bool,
-	freeBytes uint64,
-	maxDepth int,
-	expandedDepth map[string]int,
-	filterQuery string,
-	deleting map[string]deletingItem,
-	menuOpen bool,
-) {
-	canvasBg := modernCanvasBg(tk.Dark)
-
-	canvasBox := ui.Box(ctx.Key("treemap-canvas")).
-		Grow(1).
-		MinHeight(240).
-		AlignSelf(ui.Stretch).
-		Background(canvasBg).
-		Clip()
-
-	canvasBounds := canvasBox.Bounds()
-
-	_, _, over := canvasBox.PointerPosition()
-	if !over && hoverActive {
-		c.mu.Lock()
-		c.hoverActive = false
-		c.hoveredPath = ""
-		c.hoveredRect = nil
-		c.mu.Unlock()
-		hoverActive = false
-		hoveredRect = nil
-	}
-
-	canvasBox.HandleInput(func(ev ui.InputEvent) bool {
-		switch ev.Kind {
-		case ui.InputScroll:
-			if ev.Mods&ui.Ctrl != 0 && ev.DY != 0 {
-				if ev.DY < 0 {
-					c.adjustDetailLevel(1)
-				} else {
-					c.adjustDetailLevel(-1)
+func (c *controller) renderDevCacheCell(sigs *viewSignals, dc dr.DevCacheEntry, col int) {
+	switch col {
+	case 0:
+		ui.Column().Style(s.Gap(2), s.Width(s.Fill), s.MinWidth(0)).Children(func() {
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.MinWidth(0)).Children(func() {
+				ui.Text(mygoui.SingleLineText(dc.Name)).Style(
+					s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true),
+				)
+				if dc.Protected {
+					mygoui.Tag("受安全白名单保护", mygoui.TagError, lucide.Lock())
 				}
-				return true
-			}
-			return false
-
-		case ui.InputPointerMove:
-			c.mu.Lock()
-			hit := hitTestNestedRects(c.lastRects, ev.X, ev.Y)
-			newPath := ""
-			if hit != nil && hit.Node != nil {
-				newPath = hit.Node.Path
-			}
-			movedEnough := math.Abs(float64(ev.X-c.hoverX)) >= 2 || math.Abs(float64(ev.Y-c.hoverY)) >= 2
-			changed := !c.hoverActive || newPath != c.hoveredPath || (hit != nil && movedEnough)
-			c.hoverX = ev.X
-			c.hoverY = ev.Y
-			c.hoverActive = true
-			c.hoveredPath = newPath
-			c.hoveredRect = hit
-			if c.lastSingleExpandPath != "" {
-				if math.Abs(float64(ev.X-c.lastSingleExpandX)) > 6 || math.Abs(float64(ev.Y-c.lastSingleExpandY)) > 6 {
-					c.lastSingleExpandPath = ""
+				if dc.Deleted {
+					mygoui.Tag("已移入回收站", mygoui.TagSuccess)
 				}
-			}
-			c.mu.Unlock()
-			if changed {
-				c.invalidate()
-			}
-			return false
-
-		case ui.InputPointerDown:
+			})
+			ui.Text(mygoui.SingleLineText(dc.Path)).Style(
+				s.Font(mygoui.MonoFont), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.Ellipsis("…"),
+			)
+		})
+	case 1:
+		mygoui.Tag(dc.Label, mygoui.TagWarning)
+	case 2:
+		ui.Text(formatBytesU64(dc.PhysicalBytes)).Style(
+			s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(12.5),
+			s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true),
+		)
+	case 3:
+		ui.Text(strconv.FormatUint(dc.FileCount, 10)).Style(
+			s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(11.5),
+			s.TextColor(s.Palette.TextMuted), s.NoWrap(true),
+		)
+	case 4:
+		normPath := dr.NormalizePathLower(dc.Path)
+		ui.Dynamic(func() {
+			_ = sigs.deletingRev.Get()
 			c.mu.Lock()
-			rectsCopy := c.lastRects
-			orig := canvasBounds
-			if orig.W <= 0 || orig.H <= 0 {
-				orig = c.lastCanvasR
-			}
+			delItem, isDeleting := c.state.deleting[normPath]
 			c.mu.Unlock()
 
-			hit := hitTestNestedRects(rectsCopy, ev.X, ev.Y)
-
-			if ev.Button == 1 {
-				if hit == nil || hit.Node == nil || hit.IsFreeSpace || hit.Node.Synthetic {
-					c.mu.Lock()
-					c.ctxMenu.open = false
-					c.mu.Unlock()
-					c.invalidate()
-					return true
-				}
-				wx := orig.X + ev.X
-				wy := orig.Y + ev.Y
-				c.mu.Lock()
-				c.selectedPath = hit.Node.Path
-				c.confirmDelete = ""
-				c.optionsOpen = false
-				c.ctxMenu = contextMenuState{
-					open:      true,
-					x:         wx,
-					y:         wy,
-					node:      hit.Node,
-					collapsed: hit.Collapsed,
-					expanded:  hit.Expanded,
-				}
-				c.mu.Unlock()
-				c.invalidate()
-				return true
-			}
-
-			if ev.Button == 0 {
-				if hit == nil || hit.Node == nil {
-					c.mu.Lock()
-					c.ctxMenu.open = false
-					c.mu.Unlock()
-					return false
-				}
-				if hit.IsFreeSpace {
-					c.mu.Lock()
-					c.ctxMenu.open = false
-					c.mu.Unlock()
-					return true
-				}
-
-				if ev.Clicks >= 2 {
-					c.mu.Lock()
-					recentExpand := c.lastSingleExpandPath
-					nearRecent := recentExpand != "" &&
-						math.Abs(float64(ev.X-c.lastSingleExpandX)) <= 6 &&
-						math.Abs(float64(ev.Y-c.lastSingleExpandY)) <= 6
-					c.lastSingleExpandPath = ""
-					c.ctxMenu.open = false
-					c.mu.Unlock()
-
-					if nearRecent {
-						c.navigateTo(recentExpand)
-						return true
-					}
-					if hit.Node.IsDir && !hit.Node.Synthetic {
-						c.navigateTo(hit.Node.Path)
-						return true
-					}
-					if !hit.Node.IsDir && !hit.Node.Synthetic {
-						c.openFolder(hit.Node.Path)
-						return true
-					}
-					return true
-				}
-
-				normPath := dr.NormalizePathLower(hit.Node.Path)
-				c.mu.Lock()
-				c.selectedPath = hit.Node.Path
-				c.confirmDelete = ""
-				c.ctxMenu.open = false
-				c.lastSingleExpandPath = ""
-				if hit.Collapsed && normPath != "" {
-					if c.expandedDepth == nil {
-						c.expandedDepth = make(map[string]int)
-					}
-					c.expandedDepth[normPath]++
-					c.lastSingleExpandPath = hit.Node.Path
-					c.lastSingleExpandX = ev.X
-					c.lastSingleExpandY = ev.Y
-				} else if hit.Expanded && hit.HeaderH > 0 && ev.Y <= hit.Y+hit.HeaderH && normPath != "" {
-					if c.expandedDepth[normPath] > 0 {
-						c.expandedDepth[normPath]--
-						if c.expandedDepth[normPath] <= 0 {
-							delete(c.expandedDepth, normPath)
-						}
-					}
-				}
-				c.mu.Unlock()
-				c.invalidate()
-				return true
-			}
-		}
-		return false
-	})
-
-	normSel := dr.NormalizePathLower(selectedPath)
-	isDark := tk.Dark
-	hasFilter := filterQuery != ""
-
-	canvasBox.Draw(func(p *ui.Painter, r ui.Rect) {
-		const pad float32 = 8
-		innerW := r.W - pad*2
-		innerH := r.H - pad*2
-		if innerW <= 4 || innerH <= 4 {
-			return
-		}
-
-		opts := dr.NestedTreemapOptions{
-			Metric:                metric,
-			ShowCloudPlaceholders: showCloud,
-			MaxDepth:              maxDepth,
-			ExpandedDepth:         expandedDepth,
-			FilterQuery:           filterQuery,
-			FreeSpaceBytes:        freeBytes,
-		}
-		targetRects := dr.ComputeNestedTreemap(curNode, pad, pad, innerW, innerH, opts)
-
-		hoveredKey := ""
-		c.mu.Lock()
-		c.lastCanvasR = r
-		c.lastCanvasW = r.W
-		c.lastCanvasH = r.H
-		c.lastRects = targetRects
-		if c.hoverActive {
-			c.hoveredRect = hitTestNestedRects(targetRects, c.hoverX, c.hoverY)
-			hoveredRect = c.hoveredRect
-			if hoveredRect != nil {
-				hoveredKey = rectAnimKey(*hoveredRect)
-			}
-		}
-		rootKey := ""
-		if curNode != nil {
-			rootKey = dr.NormalizePathLower(curNode.Path)
-		}
-		drawList, exitingList, animating := c.anim.Step(p.Now(), rootKey, r.W, r.H, targetRects, hoveredKey)
-		c.mu.Unlock()
-
-		if animating {
-			p.After(12 * time.Millisecond)
-		}
-
-		if len(drawList) == 0 && len(exitingList) == 0 {
-			p.Text(r.X+18, r.Y+20, "当前目录无可显示的占用块", 12, tk.TextSecondary)
-			return
-		}
-
-		// Paint all active tiles in painter order with smooth animated coordinates & alpha
-		var hoveredDrawItem *animatedTile
-		for i := range drawList {
-			item := &drawList[i]
-			tr := item.rect
-			if item.w < 2 || item.h < 2 || tr.Node == nil || item.alpha <= 0.02 {
-				continue
-			}
-
-			gap := tileGapForDepth(tr.Depth)
-			cell := ui.Rect{
-				X: r.X + item.x + gap,
-				Y: r.Y + item.y + gap,
-				W: item.w - gap*2,
-				H: item.h - gap*2,
-			}
-			if cell.W < 1 || cell.H < 1 {
-				continue
-			}
-
-			normNode := dr.NormalizePathLower(tr.Node.Path)
-			isSelected := !tr.IsFreeSpace && !tr.Node.Synthetic && normNode != "" && normNode == normSel
-			_, isTileDeleting := deleting[normNode]
-			key := rectAnimKey(tr)
-			if hoveredKey != "" && key == hoveredKey {
-				hoveredDrawItem = item
-			}
-
-			vis := modernTileVisual(tr, isDark)
-			dimmed := hasFilter && !tr.FilterMatched
-			if isTileDeleting {
-				pulse := float32(0.55 + 0.20*math.Sin(float64(p.Now().UnixNano())/1e9*5.0))
-				vis.fill = vis.fill.Mix(ui.Hex("#F59E0B"), 0.14)
-				vis.border = ui.Hex("#F59E0B").Alpha(pulse)
-				a := item.alpha * pulse
-				item.alpha = a
-				p.After(24 * time.Millisecond)
-			} else if dimmed {
-				vis.fill = vis.fill.Mix(canvasBg, 0.72)
-				vis.border = vis.border.Alpha(0.35)
-				vis.text = vis.text.Alpha(0.35)
-				vis.subText = vis.subText.Alpha(0.35)
-				vis.accent = vis.accent.Alpha(0.35)
-			} else if item.hoverBlend > 0.01 && !tr.Expanded {
-				blendAmt := 0.10 * item.hoverBlend
-				if isDark {
-					vis.fill = vis.fill.Mix(ui.RGB(255, 255, 255), blendAmt)
-				} else {
-					vis.fill = vis.fill.Mix(vis.accent, blendAmt*0.7)
-				}
-			}
-
-			a := item.alpha
-			radius := tileRadiusForDepth(tr.Depth, cell)
-
-			// Subtle Bento card drop shadow on top-level expanded cards in light mode
-			if tr.Depth == 0 && tr.Expanded && !isDark && cell.W >= 40 && cell.H >= 40 {
-				p.Shadow(cell, radius, 0, 1, 4, 0, ui.RGBA(15, 23, 42, 0.05*a))
-			}
-
-			p.Fill(cell, vis.fill.Alpha(a), radius)
-
-			// Crisp left semantic accent bar on leaf semantic cards (Linear / Apple Storage touch)
-			if vis.showAccentBar && !tr.Expanded && cell.W >= 44 && cell.H >= 24 {
-				p.Clip(cell, radius, func() {
-					p.Fill(ui.Rect{X: cell.X, Y: cell.Y, W: 3, H: cell.H}, vis.accent.Alpha(a), 0)
+			if isDeleting {
+				activeAlways := ui.NewSignal(true)
+				ui.Row().Style(
+					s.Padding(3, 8),
+					s.Gap(5),
+					s.Align(s.Center),
+					s.Radius(6),
+					s.Background(s.LightDark(s.Hex("#FFFBEB"), s.Hex("#2D230E"))),
+					s.BorderWidth(1),
+					s.BorderColor(s.Palette.Warning.Alpha(0.5)),
+					s.NoShrink(true),
+				).Children(func() {
+					mygoui.PulseDot(s.Palette.Warning, activeAlways)
+					ui.Text(func() string {
+						_ = sigs.deletingTick.Get()
+						elapsed := max(0.0, time.Since(delItem.startedAt).Seconds())
+						return fmt.Sprintf("正在移入回收站… %.1fs", elapsed)
+					}).Style(s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Warning), s.NoWrap(true))
 				})
+				return
 			}
 
-			// Border styling
-			switch {
-			case tr.Node.CloudOnly:
-				p.StrokeDashed(cell, vis.border.Alpha(a), radius, 1.3)
-			case hasFilter && tr.FilterMatched && !tr.Expanded:
-				ring := ui.Hex("#F59E0B")
-				if !isDark {
-					ring = ui.Hex("#D97706")
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				mygoui.Button("打开", mygoui.ButtonProps{
+					Variant: mygoui.BtnDefault,
+					Size:    mygoui.SizeSmall,
+					OnClick: func() { c.openFolder(dc.Path) },
+				})
+				if dc.Protected {
+					mygoui.Tag("禁止删除", mygoui.TagError, lucide.ShieldAlert())
+				} else if dc.Deleted {
+					mygoui.Tag("已移入回收站", mygoui.TagSuccess)
+				} else {
+					ui.Show(func() bool { return sigs.confirmDelete.Get() == dc.Path }, func() {
+						mygoui.Button("确认移入回收站", mygoui.ButtonProps{
+							Variant: mygoui.BtnPrimary,
+							Size:    mygoui.SizeSmall,
+							OnClick: func() { c.executeDelete(dc.Path) },
+						})
+						mygoui.Button("取消", mygoui.ButtonProps{
+							Variant: mygoui.BtnDefault,
+							Size:    mygoui.SizeSmall,
+							OnClick: c.cancelDelete,
+						})
+					}, func() {
+						mygoui.Button("移入回收站", mygoui.ButtonProps{
+							Variant: mygoui.BtnDefault,
+							Size:    mygoui.SizeSmall,
+							OnClick: func() { c.requestDelete(dc.Path) },
+						})
+					})
 				}
-				p.Stroke(cell, ring.Alpha(a), radius, 1.8)
-			case isSelected:
-				selRing := ui.Hex("#2563EB")
-				if isDark {
-					selRing = ui.Hex("#60A5FA")
-				}
-				p.Stroke(cell, selRing.Alpha(a), radius, 1.8)
-			default:
-				p.Stroke(cell, vis.border.Alpha(a), radius, 1)
-			}
+			})
+		})
+	}
+}
 
-			// Crisp typography
-			if tr.Expanded && tr.HeaderH > 0 {
-				drawModernFolderHeader(p, cell, tr, metric, vis, a)
-			} else {
-				drawModernLeafTile(p, cell, tr, metric, vis, a)
+func (c *controller) renderCacheFilterChip(sigs *viewSignals, target cacheFilter, label string) {
+	ui.ButtonBase().OnClick(func() {
+		c.mu.Lock()
+		c.state.catFilter = target
+		c.mu.Unlock()
+		sigs.catFilter.Set(target)
+	}).Style(
+		s.Padding(4, 9),
+		s.Radius(6),
+		s.Align(s.Center),
+		s.FontSize(12),
+		s.FontWeight(s.Medium),
+		s.NoShrink(true),
+		s.Cursor(s.CursorPointer),
+		s.BorderWidth(1),
+		s.Dynamic(func() s.Attr {
+			if sigs.catFilter.Get() == target {
+				return s.Of(
+					s.Background(s.Palette.Accent),
+					s.BorderColor(s.Palette.Accent),
+					s.TextColor(s.Palette.AccentText),
+				)
 			}
-		}
-
-		// Paint smoothly fading exiting (deleted) tiles on top
-		for _, ex := range exitingList {
-			if ex.w < 2 || ex.h < 2 || ex.rect.Node == nil || ex.alpha <= 0.02 {
-				continue
-			}
-			gap := tileGapForDepth(ex.rect.Depth)
-			cell := ui.Rect{
-				X: r.X + ex.x + gap,
-				Y: r.Y + ex.y + gap,
-				W: ex.w - gap*2,
-				H: ex.h - gap*2,
-			}
-			if cell.W < 1 || cell.H < 1 {
-				continue
-			}
-			vis := modernTileVisual(ex.rect, isDark)
-			rad := tileRadiusForDepth(ex.rect.Depth, cell)
-			p.Fill(cell, vis.fill.Alpha(ex.alpha*0.85), rad)
-			p.Stroke(cell, vis.border.Alpha(ex.alpha*0.7), rad, 1)
-		}
-
-		// Smooth glowing hover ring + floating frosted tooltip on the exact deepest hovered tile
-		if hoverActive && hoveredRect != nil && hoveredDrawItem != nil {
-			gap := tileGapForDepth(hoveredRect.Depth)
-			hr := ui.Rect{
-				X: r.X + hoveredDrawItem.x + gap,
-				Y: r.Y + hoveredDrawItem.y + gap,
-				W: hoveredDrawItem.w - gap*2,
-				H: hoveredDrawItem.h - gap*2,
-			}
-			if hr.W >= 2 && hr.H >= 2 {
-				rad := tileRadiusForDepth(hoveredRect.Depth, hr)
-				hovAlpha := hoveredDrawItem.hoverBlend
-				if hovAlpha < 0.25 {
-					hovAlpha = 0.25
-				}
-				hovStroke := ui.Hex("#2563EB").Alpha(hovAlpha)
-				if isDark {
-					hovStroke = ui.Hex("#60A5FA").Alpha(hovAlpha)
-				}
-				p.Stroke(hr, hovStroke, rad, 2)
-			}
-
-			if !menuOpen && hoveredRect.Node != nil {
-				drawModernTooltip(p, r, hoverX, hoverY, hoveredRect, curNode, isDark)
-			}
-		}
+			return s.Of(
+				s.Background(s.Palette.Surface),
+				s.BorderColor(s.Palette.Border),
+				s.TextColor(s.Palette.Text),
+				s.Hover(s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent)),
+			)
+		}),
+	).Children(func() {
+		ui.Text(label).Style(s.NoWrap(true))
 	})
 }
 
-func tileGapForDepth(depth int) float32 {
-	switch depth {
-	case 0:
-		return 3.0
-	case 1:
-		return 2.0
-	default:
-		return 1.5
-	}
-}
+// ---------------------------------------------------------------------------
+// Sparse & Cloud Inspector (Resizable Split + Two Virtualized ui.Tables)
+// ---------------------------------------------------------------------------
 
-func tileRadiusForDepth(depth int, cell ui.Rect) float32 {
-	if cell.W < 12 || cell.H < 12 {
-		return 0
-	}
-	var r float32 = 4.5
-	switch depth {
-	case 0:
-		r = 8.0
-	case 1:
-		r = 6.0
-	}
-	if cell.W < 28 || cell.H < 24 {
-		r = min(r, 3.0)
-	}
-	return r
-}
+func (c *controller) renderSparseCloudPanel(sigs *viewSignals) {
+	hasRes := ui.NewMemo(func() bool { return sigs.result.Get() != nil })
 
-func drawModernFolderHeader(p *ui.Painter, cell ui.Rect, tr dr.NestedTreemapRect, metric dr.TreemapMetric, vis tileVisual, alpha float32) {
-	if cell.W < 46 || tr.HeaderH < 14 {
-		return
-	}
-	hdrRect := ui.Rect{X: cell.X, Y: cell.Y, W: cell.W, H: tr.HeaderH}
-	p.Clip(hdrRect, 4, func() {
-		// 6px semantic color dot on left
-		dotX := cell.X + 8
-		dotY := cell.Y + (tr.HeaderH-6)/2
-		p.Fill(ui.Rect{X: dotX, Y: dotY, W: 6, H: 6}, vis.accent.Alpha(alpha), 3)
-
-		sizeStr := formatNodeSizeForMetric(tr.Node, metric)
-		sizeW, _ := p.MeasureText(cell.W, ui.Span{Text: sizeStr, Size: 10.5})
-
-		nameX := dotX + 11
-		nameText := tr.Node.Name
-		if tr.Node.Protected {
-			nameText = "🔒 " + nameText
+	sparseRowsMemo := ui.NewMemoFunc(func() []dr.SparseEntry {
+		_ = sigs.resultRev.Get()
+		res := sigs.result.Get()
+		if res == nil || len(res.LargestSparse) == 0 {
+			return nil
 		}
-
-		// Right-align size when there is comfortable room; otherwise show name only
-		availForName := cell.W - (nameX - cell.X) - 8
-		showSize := cell.W >= 112 && availForName > sizeW+36
-		if showSize {
-			availForName -= sizeW + 10
-		}
-		maxChars := int(availForName / 6.8)
-		if maxChars < 3 {
-			maxChars = 3
-		}
-		p.Text(nameX, cell.Y+5, truncateRunes(nameText, maxChars), 11, vis.text.Alpha(alpha))
-
-		if showSize {
-			p.Text(cell.X+cell.W-sizeW-8, cell.Y+5.5, sizeStr, 10, vis.subText.Alpha(alpha))
-		}
-	})
-}
-
-func drawModernLeafTile(p *ui.Painter, cell ui.Rect, tr dr.NestedTreemapRect, metric dr.TreemapMetric, vis tileVisual, alpha float32) {
-	if cell.W < 40 || cell.H < 20 {
-		return
-	}
-	p.Clip(cell, 3, func() {
-		padX := float32(8)
-		if vis.showAccentBar {
-			padX = 10
-		}
-		availW := cell.W - padX*2
-		if availW < 18 {
-			return
-		}
-		maxChars := int(availW / 6.8)
-		if maxChars < 3 {
-			maxChars = 3
-		}
-
-		nameLine := tr.Node.Name
-		if tr.IsFreeSpace {
-			nameLine = "可用空间"
-		} else if tr.Node.Protected {
-			nameLine = "🔒 " + nameLine
-		}
-		nameLine = truncateRunes(nameLine, maxChars)
-
-		sizeLine := ""
-		pillLabel := ""
-		switch {
-		case tr.IsFreeSpace:
-			sizeLine = formatBytesU64(tr.Value)
-		case tr.Node.CloudOnly:
-			sizeLine = "逻辑 " + formatBytesU64(tr.Node.LogicalBytes)
-			pillLabel = "云端 0B"
-		case tr.Node.Sparse:
-			sizeLine = formatBytesU64(tr.Node.PhysicalBytes)
-			pillLabel = "稀疏 · 逻辑 " + formatBytesShort(tr.Node.LogicalBytes)
-		case tr.Node.DevCacheCategory != "":
-			sizeLine = formatNodeSizeForMetric(tr.Node, metric)
-			pillLabel = "可清缓存"
-		default:
-			sizeLine = formatNodeSizeForMetric(tr.Node, metric)
-		}
-
-		showSize := cell.H >= 38 && sizeLine != ""
-		showPill := cell.H >= 66 && cell.W >= 106 && pillLabel != ""
-
-		// Spacious tiles use sleek top-left Bento typography; compact tiles use centered typography
-		if cell.W >= 110 && cell.H >= 52 {
-			y := cell.Y + 9
-			// Subtle dot for collapsed folder tiles
-			nameX := cell.X + padX
-			if tr.Node.IsDir && !vis.showAccentBar {
-				p.Fill(ui.Rect{X: nameX, Y: y + 4, W: 6, H: 6}, vis.accent.Alpha(alpha), 3)
-				nameX += 10
-				maxChars = max(3, int((cell.W-(nameX-cell.X)-8)/6.8))
-				nameLine = truncateRunes(tr.Node.Name, maxChars)
-				if tr.Node.Protected {
-					nameLine = truncateRunes("🔒 "+tr.Node.Name, maxChars)
-				}
+		ord := sigs.sparseSort.Get()
+		out := append([]dr.SparseEntry(nil), res.LargestSparse...)
+		sort.SliceStable(out, func(i, j int) bool {
+			a, b := out[i], out[j]
+			var cmp int
+			switch ord.Column {
+			case "name":
+				cmp = strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+			case "physical":
+				cmp = cmpUint64(a.PhysicalBytes, b.PhysicalBytes)
+			case "logical":
+				cmp = cmpUint64(a.LogicalBytes, b.LogicalBytes)
+			default: // saved
+				cmp = cmpUint64(a.SavedBytes, b.SavedBytes)
 			}
-			p.Text(nameX, y, nameLine, 12, vis.text.Alpha(alpha))
-			y += 18
-			if showSize {
-				p.Text(cell.X+padX, y, truncateRunes(sizeLine, maxChars+4), 11, vis.subText.Alpha(alpha))
-				y += 20
+			if cmp == 0 {
+				return a.Path < b.Path
 			}
-			if showPill {
-				pillW, _ := p.MeasureText(availW, ui.Span{Text: pillLabel, Size: 9.5})
-				pw := min(availW, pillW+12)
-				pillR := ui.Rect{X: cell.X + padX, Y: y, W: pw, H: 18}
-				p.Fill(pillR, vis.pillBg.Alpha(alpha), 9)
-				p.Text(pillR.X+6, pillR.Y+3, truncateRunes(pillLabel, maxChars+2), 9.5, vis.pillText.Alpha(alpha))
+			if ord.Descending {
+				return cmp > 0
 			}
-			return
+			return cmp < 0
+		})
+		return out
+	}, nil)
+
+	cloudRowsMemo := ui.NewMemoFunc(func() []*dr.Node {
+		_ = sigs.resultRev.Get()
+		res := sigs.result.Get()
+		if res == nil || res.Tree == nil {
+			return nil
 		}
+		ord := sigs.cloudSort.Get()
+		out := collectCloudNodes(res.Tree)
+		sort.SliceStable(out, func(i, j int) bool {
+			a, b := out[i], out[j]
+			var cmp int
+			switch ord.Column {
+			case "name":
+				cmp = strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+			default: // logical
+				cmp = cmpUint64(a.LogicalBytes, b.LogicalBytes)
+			}
+			if cmp == 0 {
+				return a.Path < b.Path
+			}
+			if ord.Descending {
+				return cmp > 0
+			}
+			return cmp < 0
+		})
+		return out
+	}, nil)
 
-		// Compact centered layout
-		lines := 1
-		if showSize {
-			lines = 2
-		}
-		const lineH float32 = 15
-		totalH := float32(lines) * lineH
-		startY := cell.Y + (cell.H-totalH)/2
-		if startY < cell.Y+3 {
-			startY = cell.Y + 3
-		}
-		drawCenteredText(p, cell, startY, nameLine, 11, vis.text.Alpha(alpha))
-		if lines >= 2 {
-			drawCenteredText(p, cell, startY+lineH, truncateRunes(sizeLine, maxChars+2), 10, vis.subText.Alpha(alpha))
-		}
-	})
-}
+	hasSparse := ui.NewMemo(func() bool { return len(sparseRowsMemo.Get()) > 0 })
+	hasCloud := ui.NewMemo(func() bool { return len(cloudRowsMemo.Get()) > 0 })
 
-func drawCenteredText(p *ui.Painter, cell ui.Rect, y float32, s string, fontSize float32, col ui.Color) {
-	tw, _ := p.MeasureText(cell.W-6, ui.Span{Text: s, Size: fontSize, Color: col})
-	x := cell.X + (cell.W-tw)/2
-	if x < cell.X+4 {
-		x = cell.X + 4
-	}
-	p.Text(x, y, s, fontSize, col)
-}
-
-func drawModernTooltip(p *ui.Painter, canvasR ui.Rect, localX, localY float32, tr *dr.NestedTreemapRect, cur *dr.Node, isDark bool) {
-	n := tr.Node
-	if n == nil {
-		return
+	sparseCols := []ui.TableColumn{
+		{ID: "name", Title: "稀疏 / 虚拟磁盘文件", MinWidth: 160, Sortable: true},
+		{ID: "physical", Title: "实占", Width: 86, Align: s.End, Sortable: true},
+		{ID: "logical", Title: "逻辑", Width: 86, Align: s.End, Sortable: true},
+		{ID: "saved", Title: "节省", Width: 86, Align: s.End, Sortable: true},
 	}
 
-	vis := modernTileVisual(*tr, isDark)
-	title := n.Name
-	if tr.IsFreeSpace {
-		title = "可用空间"
-	}
-	var badges []string
-	if n.DevCacheCategory != "" {
-		badges = append(badges, "可清缓存")
-	}
-	if n.Sparse {
-		badges = append(badges, "稀疏文件")
-	}
-	if n.CloudOnly {
-		badges = append(badges, "云端 0B")
-	}
-	if n.Protected {
-		badges = append(badges, "🔒 受保护")
-	}
-	if len(badges) > 0 {
-		title = title + " · " + strings.Join(badges, " / ")
+	cloudCols := []ui.TableColumn{
+		{ID: "name", Title: "云端占位文件", MinWidth: 180, Sortable: true},
+		{ID: "local", Title: "本地占用", Width: 76, Align: s.End},
+		{ID: "logical", Title: "云端逻辑", Width: 96, Align: s.End, Sortable: true},
 	}
 
-	pathLine := n.Path
-	if tr.IsFreeSpace && cur != nil {
-		pathLine = cur.Path
-	}
+	ui.Show(hasRes, func() {
+		ui.Column().Style(
+			s.Padding(12, 16),
+			s.Gap(10),
+			s.Grow(1),
+			s.MinHeight(0),
+			s.AlignSelf(s.Stretch),
+		).Children(func() {
+			ui.Row().Style(s.Gap(10), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				slimBtn(lucide.ChevronLeft(), "返回空间图", false, false, func() { c.setActiveTab(tabTreemap) })
+				ui.Text("稀疏文件真实体积与云盘占位详情").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true))
+			})
 
-	var sizeLine string
-	switch {
-	case tr.IsFreeSpace:
-		sizeLine = fmt.Sprintf("剩余空间 %s", formatBytesU64(tr.Value))
-	case n.CloudOnly:
-		sizeLine = fmt.Sprintf("本地 0 B · 云端 %s", formatBytesU64(n.LogicalBytes))
-	case n.Sparse:
-		saved := uint64(0)
-		if n.LogicalBytes > n.PhysicalBytes {
-			saved = n.LogicalBytes - n.PhysicalBytes
-		}
-		sizeLine = fmt.Sprintf("实占 %s · 逻辑 %s（省 %s）", formatBytesU64(n.PhysicalBytes), formatBytesU64(n.LogicalBytes), formatBytesU64(saved))
-	default:
-		sizeLine = fmt.Sprintf("实占 %s", formatBytesU64(n.PhysicalBytes))
-		if n.LogicalBytes != n.PhysicalBytes && n.LogicalBytes > 0 {
-			sizeLine += fmt.Sprintf(" · 逻辑 %s", formatBytesU64(n.LogicalBytes))
-		}
-		if n.IsDir {
-			sizeLine += fmt.Sprintf(" · %d 项", n.FileCount)
-		}
-	}
-
-	const tipW float32 = 308
-	const tipH float32 = 66
-
-	tx := canvasR.X + localX + 16
-	ty := canvasR.Y + localY + 16
-	if tx+tipW > canvasR.X+canvasR.W-8 {
-		tx = canvasR.X + localX - tipW - 14
-	}
-	if ty+tipH > canvasR.Y+canvasR.H-8 {
-		ty = canvasR.Y + localY - tipH - 14
-	}
-	if tx < canvasR.X+8 {
-		tx = canvasR.X + 8
-	}
-	if ty < canvasR.Y+8 {
-		ty = canvasR.Y + 8
-	}
-
-	tipRect := ui.Rect{X: tx, Y: ty, W: tipW, H: tipH}
-	bg := ui.RGBA(255, 255, 255, 0.96)
-	bdr := ui.Hex("#E2E8F0")
-	fg := ui.Hex("#0F172A")
-	sub := ui.Hex("#64748B")
-	acc := ui.Hex("#2563EB")
-	if isDark {
-		bg = ui.RGBA(22, 27, 34, 0.96)
-		bdr = ui.Hex("#30363D")
-		fg = ui.Hex("#F0F6FC")
-		sub = ui.Hex("#8B949E")
-		acc = ui.Hex("#60A5FA")
-	}
-
-	p.Shadow(tipRect, 10, 0, 6, 18, 0, ui.RGBA(0, 0, 0, 0.18))
-	p.Fill(tipRect, bg, 10)
-	p.Stroke(tipRect, bdr, 10, 1)
-
-	p.Clip(tipRect, 10, func() {
-		p.Fill(ui.Rect{X: tipRect.X + 12, Y: tipRect.Y + 13, W: 7, H: 7}, vis.accent, 3.5)
-		p.Text(tipRect.X+24, tipRect.Y+9, truncateRunes(title, 36), 11.5, fg)
-		if pathLine != "" {
-			p.Text(tipRect.X+12, tipRect.Y+28, truncateRunes(pathLine, 44), 10, sub)
-		}
-		p.Text(tipRect.X+12, tipRect.Y+45, truncateRunes(sizeLine, 42), 11, acc)
+			ui.SplitPercent(sigs.sparseSplitPct,
+				func() {
+					ui.Column().Style(
+						s.Grow(1), s.Height(s.Fill), s.MinHeight(0),
+						s.Radius(10), s.Background(s.Palette.Surface),
+						s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Overflow(s.Clip),
+					).Children(func() {
+						ui.Row().Style(
+							s.Padding(10, 14), s.Gap(8), s.Align(s.Center),
+							s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.02), s.RGBA(255, 255, 255, 0.03))), s.NoShrink(true),
+						).Children(func() {
+							ui.Icon(lucide.Layers()).Style(s.Width(15), s.Height(15), s.TextColor(s.LightDark(s.Hex("#6366F1"), s.Hex("#818CF8"))), s.NoShrink(true))
+							ui.Text(func() string {
+								_ = sigs.resultRev.Get()
+								res := sigs.result.Get()
+								if res == nil {
+									return "稀疏 / 虚拟磁盘文件"
+								}
+								return fmt.Sprintf("稀疏 / 虚拟磁盘文件（%d 项 · 共省 %s）", res.SparseFiles, formatBytesU64(res.SparseSaved))
+							}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1), s.NoWrap(true), s.Ellipsis("…"))
+						})
+						mygoui.DividerH()
+						ui.Show(hasSparse, func() {
+							ui.Table(sparseRowsMemo, func(sp dr.SparseEntry) string { return sp.Path }, sparseCols, func(sp dr.SparseEntry, col int) {
+								switch col {
+								case 0:
+									ui.Column().Style(s.Gap(1), s.MinWidth(0)).Children(func() {
+										ui.Text(sp.Name).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true), s.Ellipsis("…"))
+										ui.Text(sp.Path).Style(s.Font(mygoui.MonoFont), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.Ellipsis("…"))
+									})
+								case 1:
+									ui.Text(formatBytesU64(sp.PhysicalBytes)).Style(s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(11.5), s.TextColor(s.Palette.Text), s.NoWrap(true))
+								case 2:
+									ui.Text(formatBytesU64(sp.LogicalBytes)).Style(s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.NoWrap(true))
+								case 3:
+									ui.Text(formatBytesU64(sp.SavedBytes)).Style(s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Success), s.NoWrap(true))
+								}
+							}).
+								RowHeight(44).
+								Sort(sigs.sparseSort).
+								KeepOffset(true).
+								Label("稀疏文件列表").
+								CellMenu(func(m *ui.Menu, sp dr.SparseEntry, _ int) {
+									m.Item("在资源管理器中打开").OnClick(func() { c.openFolder(sp.Path) })
+									m.Item("复制完整路径").OnClick(func() { c.copyPath(sp.Path) })
+								}).
+								Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill))
+						}, func() {
+							mygoui.EmptyState(lucide.Layers(), "未发现稀疏或虚拟磁盘文件", "", nil)
+						})
+					})
+				},
+				func() {
+					ui.Column().Style(
+						s.Grow(1), s.Height(s.Fill), s.MinHeight(0),
+						s.Radius(10), s.Background(s.Palette.Surface),
+						s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Overflow(s.Clip),
+					).Children(func() {
+						ui.Row().Style(
+							s.Padding(10, 14), s.Gap(8), s.Align(s.Center),
+							s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.02), s.RGBA(255, 255, 255, 0.03))), s.NoShrink(true),
+						).Children(func() {
+							ui.Icon(lucide.Cloud()).Style(s.Width(15), s.Height(15), s.TextColor(s.LightDark(s.Hex("#0891B2"), s.Hex("#22D3EE"))), s.NoShrink(true))
+							ui.Text(func() string {
+								_ = sigs.resultRev.Get()
+								res := sigs.result.Get()
+								if res == nil {
+									return "云盘绝对免疫详情"
+								}
+								return fmt.Sprintf("云盘绝对免疫详情（%d 占位 · 零触发下载）", res.CloudOnlyFiles)
+							}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.Grow(1), s.NoWrap(true), s.Ellipsis("…"))
+						})
+						mygoui.DividerH()
+						ui.Column().Style(
+							s.Padding(9, 12), s.Gap(3),
+							s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.02), s.RGBA(255, 255, 255, 0.03))),
+							s.NoShrink(true),
+						).Children(func() {
+							ui.Text("仅读取目录元数据属性，绝不打开或读取云盘占位文件内容。").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+							ui.Text(func() string {
+								_ = sigs.resultRev.Get()
+								res := sigs.result.Get()
+								if res == nil {
+									return ""
+								}
+								return fmt.Sprintf("已免疫 %d 个云端文件，本地物理占用记为 0 B（省去 %s 误统计）。", res.CloudOnlyFiles, formatBytesU64(res.CloudLogicalSaved))
+							}).Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+						})
+						mygoui.DividerH()
+						ui.Show(hasCloud, func() {
+							ui.Table(cloudRowsMemo, func(cn *dr.Node) string { return cn.Path }, cloudCols, func(cn *dr.Node, col int) {
+								switch col {
+								case 0:
+									ui.Column().Style(s.Gap(1), s.MinWidth(0)).Children(func() {
+										ui.Text(cn.Name).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true), s.Ellipsis("…"))
+										ui.Text(cn.Path).Style(s.Font(mygoui.MonoFont), s.FontSize(10.5), s.TextColor(s.Palette.TextMuted), s.NoWrap(true), s.Ellipsis("…"))
+									})
+								case 1:
+									mygoui.Tag("0 B", mygoui.TagCyan)
+								case 2:
+									ui.Text(formatBytesU64(cn.LogicalBytes)).Style(s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoWrap(true))
+								}
+							}).
+								RowHeight(44).
+								Sort(sigs.cloudSort).
+								KeepOffset(true).
+								Label("云端占位文件列表").
+								CellMenu(func(m *ui.Menu, cn *dr.Node, _ int) {
+									m.Item("在资源管理器中打开").OnClick(func() { c.openFolder(cn.Path) })
+									m.Item("复制完整路径").OnClick(func() { c.copyPath(cn.Path) })
+								}).
+								Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill))
+						}, func() {
+							mygoui.EmptyState(lucide.Cloud(), "未发现纯云端占位文件", "", nil)
+						})
+					})
+				},
+			).
+				Gap(10).
+				Reset(0.5).
+				Limits(ui.SplitLimits{FirstMin: 260, SecondMin: 260}).
+				Style(s.Grow(1), s.MinHeight(0), s.AlignSelf(s.Stretch))
+		})
+	}, func() {
+		mygoui.EmptyState(lucide.Cloud(), "完成扫描后可查看稀疏文件真实体积与云盘占位详情", "", nil)
 	})
 }
 
@@ -2116,801 +2356,228 @@ func drawModernTooltip(p *ui.Painter, canvasR ui.Rect, localX, localY float32, t
 // Slim Bottom Status Bar
 // ---------------------------------------------------------------------------
 
-func (c *controller) renderSlimStatusBar(
-	ctx *ui.Context,
-	tk *theme.Tokens,
-	res *dr.ScanResult,
-	scanning bool,
-	progress dr.ScanProgress,
-	deleting map[string]deletingItem,
-	sel *dr.Node,
-	hov *dr.Node,
-	metric dr.TreemapMetric,
-) {
-	left := ""
-	displayNode := hov
-	if displayNode == nil {
-		displayNode = sel
-	}
-	if displayNode != nil && displayNode.Path != "" {
-		sz := formatNodeSizeForMetric(displayNode, metric)
-		if displayNode.Sparse {
-			sz = fmt.Sprintf("实占 %s / 逻辑 %s", formatBytesU64(displayNode.PhysicalBytes), formatBytesU64(displayNode.LogicalBytes))
+func (c *controller) renderSlimStatusBar(sigs *viewSignals, selNodeMemo *ui.Memo[*dr.Node]) {
+	leftMemo := ui.NewMemo(func() string {
+		_ = sigs.resultRev.Get()
+		metric := sigs.metric.Get()
+		displayNode := sigs.hoveredNode.Get()
+		if displayNode == nil {
+			displayNode = selNodeMemo.Get()
 		}
-		left = fmt.Sprintf("%s  ·  %s", displayNode.Path, sz)
-	} else if scanning {
-		left = fmt.Sprintf("正在分析 %s · 已发现 %d 文件 · %s · 实时渲染中…", progress.Root, progress.Files, formatBytesU64(progress.Bytes))
-	} else if res != nil {
-		left = res.Root
-	}
-
-	right := ""
-	if firstDel, ok := firstDeletingItem(deleting); ok {
-		elapsed := max(0.0, time.Since(firstDel.startedAt).Seconds())
-		if len(deleting) > 1 {
-			right = fmt.Sprintf("正在移入回收站 (%d 项) · %.1fs", len(deleting), elapsed)
-		} else {
-			right = fmt.Sprintf("正在移入回收站：%s · %.1fs", firstDel.name, elapsed)
+		if displayNode != nil && displayNode.Path != "" {
+			sz := formatNodeSizeForMetric(displayNode, metric)
+			if displayNode.Sparse {
+				sz = fmt.Sprintf("实占 %s / 逻辑 %s", formatBytesU64(displayNode.PhysicalBytes), formatBytesU64(displayNode.LogicalBytes))
+			}
+			return mygoui.SingleLineText(fmt.Sprintf("%s  ·  %s", displayNode.Path, sz))
 		}
-	} else if scanning {
-		right = fmt.Sprintf("扫描中 · %d 文件 · %s · %.1fs", progress.Files, formatBytesU64(progress.Bytes), float64(progress.ElapsedMs)/1000.0)
-	} else if res != nil {
-		parts := []string{
-			fmt.Sprintf("%d 文件", res.TotalFiles),
-			"实占 " + formatBytesU64(res.TotalPhysical),
+		if sigs.scanning.Get() {
+			p := sigs.progress.Get()
+			return fmt.Sprintf("正在分析 %s · 已发现 %d 文件 · %s · 实时渲染中…", p.Root, p.Files, formatBytesU64(p.Bytes))
 		}
-		if res.SparseSaved > 0 {
-			parts = append(parts, "稀疏省 "+formatBytesShort(res.SparseSaved))
+		if res := sigs.result.Get(); res != nil {
+			return res.Root
 		}
-		if res.ReclaimedBytes > 0 {
-			parts = append(parts, "已释放 "+formatBytesShort(res.ReclaimedBytes))
-		}
-		parts = append(parts, fmt.Sprintf("%.2fs", float64(res.ElapsedMs)/1000.0))
-		right = strings.Join(parts, " · ")
-	}
-
-	ui.Row(ctx).
-		Height(26).
-		Padding(0, 12).
-		Gap(12).
-		AlignItems(ui.Center).
-		Background(tk.BgContainer).
-		Shrink(0).
-		Children(func() {
-			ui.Text(ctx, mygoui.SingleLineText(left)).
-				Font("monospace").FontSize(11).TextColor(tk.TextSecondary).
-				Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-			ui.Text(ctx, right).
-				Font("monospace").FontFeatures("tnum").FontSize(11).TextColor(tk.TextTertiary).
-				Shrink(0).SingleLine()
-		})
-}
-
-// ---------------------------------------------------------------------------
-// Floating Right-Click Context Menu
-// ---------------------------------------------------------------------------
-
-func (c *controller) renderContextMenu(
-	ctx *ui.Context,
-	tk *theme.Tokens,
-	menu contextMenuState,
-	expandedDepth map[string]int,
-) {
-	node := menu.node
-	if node == nil {
-		return
-	}
-
-	backdrop := ui.Box(ctx.Key("ctx-menu-backdrop")).
-		Absolute().
-		Top(0).Left(0).Right(0).Bottom(0)
-	backdrop.HandleInput(func(ev ui.InputEvent) bool {
-		if ev.Kind == ui.InputPointerDown {
-			c.mu.Lock()
-			c.ctxMenu.open = false
-			c.mu.Unlock()
-			c.invalidate()
-			return true
-		}
-		return false
+		return ""
 	})
 
-	const menuW float32 = 228
-	menuH := float32(150)
-	if node.IsDir {
-		menuH = 204
-	}
-
-	c.mu.Lock()
-	rootW := c.lastRootW
-	rootH := c.lastRootH
-	c.mu.Unlock()
-
-	mx := menu.x
-	my := menu.y
-	if rootW > 0 && mx+menuW > rootW-8 {
-		mx = rootW - menuW - 8
-	}
-	if rootH > 0 && my+menuH > rootH-8 {
-		my = rootH - menuH - 8
-	}
-	if mx < 8 {
-		mx = 8
-	}
-	if my < 8 {
-		my = 8
-	}
-
-	normPath := dr.NormalizePathLower(node.Path)
-	locallyExpanded := expandedDepth[normPath] > 0
-
-	menuCard := ui.Column(ctx.Key("ctx-menu-card")).
-		Absolute().
-		Left(mx).
-		Top(my).
-		Width(menuW).
-		Padding(6).
-		Gap(2).
-		Radius(10).
-		Background(tk.BgElevated).
-		Border(1, tk.Border)
-	tk.Elevate(menuCard, theme.BoxShadowSecondary)
-	menuCard.Children(func() {
-		ui.Row(ctx).Padding(4, 8).Gap(6).AlignItems(ui.Center).AlignSelf(ui.Stretch).Children(func() {
-			ui.Text(ctx, mygoui.SingleLineText(node.Name)).FontSize(11.5).FontWeight(700).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-			ui.Text(ctx, formatBytesU64(node.PhysicalBytes)).Font("monospace").FontFeatures("tnum").FontSize(10.5).TextColor(tk.TextSecondary).Shrink(0).SingleLine()
-		})
-		mygoui.DividerH(ctx)
-
-		if node.IsDir {
-			if ctxMenuRow(ctx.Key("cm-zoom"), tk, lucide.FolderOpen(), "放大进入目录", false, false).Clicked() {
-				c.navigateTo(node.Path)
-			}
-			if locallyExpanded {
-				if ctxMenuRow(ctx.Key("cm-collapse"), tk, lucide.Folder(), "收起内部", false, false).Clicked() {
-					c.collapseInPlace(node.Path)
+	rightMemo := ui.NewMemo(func() string {
+		_ = sigs.resultRev.Get()
+		_ = sigs.deletingRev.Get()
+		delCnt := sigs.deletingCount.Get()
+		if delCnt > 0 {
+			_ = sigs.deletingTick.Get()
+			c.mu.Lock()
+			firstDel, ok := firstDeletingItem(c.state.deleting)
+			c.mu.Unlock()
+			if ok {
+				elapsed := max(0.0, time.Since(firstDel.startedAt).Seconds())
+				if delCnt > 1 {
+					return fmt.Sprintf("正在移入回收站 (%d 项) · %.1fs", delCnt, elapsed)
 				}
-			} else if len(node.Children) > 0 {
-				if ctxMenuRow(ctx.Key("cm-expand"), tk, lucide.Layers(), "展开内部", false, false).Clicked() {
-					c.expandInPlace(node.Path)
-				}
+				return fmt.Sprintf("正在移入回收站：%s · %.1fs", firstDel.name, elapsed)
 			}
 		}
-
-		if ctxMenuRow(ctx.Key("cm-reveal"), tk, lucide.FolderOpen(), "在资源管理器中打开", false, false).Clicked() {
-			c.mu.Lock()
-			c.ctxMenu.open = false
-			c.mu.Unlock()
-			c.openFolder(node.Path)
-			c.invalidate()
+		if sigs.scanning.Get() {
+			p := sigs.progress.Get()
+			return fmt.Sprintf("扫描中 · %d 文件 · %s · %.1fs", p.Files, formatBytesU64(p.Bytes), float64(p.ElapsedMs)/1000.0)
 		}
-		if ctxMenuRow(ctx.Key("cm-copy"), tk, lucide.Copy(), "复制完整路径", false, false).Clicked() {
-			c.mu.Lock()
-			c.ctxMenu.open = false
-			c.mu.Unlock()
-			c.copyPath(node.Path)
-			c.invalidate()
-		}
-
-		mygoui.DividerH(ctx)
-
-		if node.Protected {
-			ctxMenuRow(ctx.Key("cm-locked"), tk, lucide.Lock(), "🔒 受安全白名单保护", true, true)
-		} else {
-			if ctxMenuRow(ctx.Key("cm-delete"), tk, lucide.Trash2(), "移入回收站", false, true).Clicked() {
-				c.requestDelete(node.Path)
+		if res := sigs.result.Get(); res != nil {
+			parts := []string{
+				fmt.Sprintf("%d 文件", res.TotalFiles),
+				"实占 " + formatBytesU64(res.TotalPhysical),
 			}
+			if res.SparseSaved > 0 {
+				parts = append(parts, "稀疏省 "+formatBytesShort(res.SparseSaved))
+			}
+			if res.ReclaimedBytes > 0 {
+				parts = append(parts, "已释放 "+formatBytesShort(res.ReclaimedBytes))
+			}
+			parts = append(parts, fmt.Sprintf("%.2fs", float64(res.ElapsedMs)/1000.0))
+			return strings.Join(parts, " · ")
 		}
+		return ""
+	})
+
+	ui.Row().Style(
+		s.Height(26),
+		s.Padding(0, 12),
+		s.Gap(12),
+		s.Align(s.Center),
+		s.Background(s.Palette.Surface),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Text(leftMemo).Style(
+			s.Font(mygoui.MonoFont), s.FontSize(11), s.TextColor(s.Palette.TextMuted),
+			s.Grow(1), s.MinWidth(0), s.NoWrap(true), s.Ellipsis("…"),
+		)
+		ui.Text(rightMemo).Style(
+			s.Font(mygoui.MonoFont), s.FontFeatures("tnum"), s.FontSize(11),
+			s.TextColor(s.Palette.TextMuted), s.NoShrink(true), s.NoWrap(true),
+		)
 	})
 }
 
 // ---------------------------------------------------------------------------
-// Developer Cache Radar Tab
+// Crisp Minimal Toolbar & Popover Micro-Components (Retained mygo 1.0)
 // ---------------------------------------------------------------------------
 
-func (c *controller) renderDevCacheRadar(
-	ctx *ui.Context,
-	tk *theme.Tokens,
-	res *dr.ScanResult,
-	activeFilter cacheFilter,
-	confirmDelete string,
-	deleting map[string]deletingItem,
-) {
-	if res == nil {
-		ui.Column(ctx).Grow(1).MinHeight(0).Center().AlignSelf(ui.Stretch).Children(func() {
-			display.Empty(ctx, display.EmptyProps{
-				Icon:  lucide.Sparkles(),
-				Title: "扫描完成后将自动汇总可清理的开发者缓存",
-			})
-		})
-		return
-	}
-
-	var totalReclaim uint64
-	filtered := make([]dr.DevCacheEntry, 0, len(res.DevCaches))
-	for _, dc := range res.DevCaches {
-		if !dc.Protected && !dc.Deleted {
-			totalReclaim += dc.PhysicalBytes
-		}
-		if matchesCacheFilter(dc.Category, activeFilter) {
-			filtered = append(filtered, dc)
-		}
-	}
-
-	protectedHighlights := collectProtectedHighlights(res.Tree)
-
-	ui.Column(ctx).Padding(12, 16).Gap(10).Grow(1).MinHeight(0).AlignSelf(ui.Stretch).Children(func() {
-		ui.Row(ctx).
-			Padding(12, 16).
-			Gap(12).
-			AlignItems(ui.Center).
-			Wrap().
-			Radius(10).
-			Background(tk.BgContainer).
-			Border(1, tk.BorderSecondary).
-			AlignSelf(ui.Stretch).
-			Shrink(0).
-			Children(func() {
-				ui.Column(ctx).Gap(2).Grow(1).MinWidth(220).Children(func() {
-					ui.Text(ctx, fmt.Sprintf("可一键释放开发者缓存：%s", formatBytesU64(totalReclaim))).
-						FontSize(14).FontWeight(700).TextColor(tk.Text).SingleLine()
-					sub := "全部移入回收站，安全白名单（Roaming\\uv、WinGet、config 等）已硬锁保护"
-					if res.ReclaimedBytes > 0 {
-						sub = fmt.Sprintf("已释放 %s · ", formatBytesU64(res.ReclaimedBytes)) + sub
-					}
-					ui.Text(ctx, sub).FontSize(11.5).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
-				})
-
-				ui.Row(ctx).Gap(6).AlignItems(ui.Center).Wrap().Shrink(0).Children(func() {
-					c.renderCacheFilterChip(ctx, filterAll, "全部", activeFilter)
-					c.renderCacheFilterChip(ctx, filterCargo, "Cargo", activeFilter)
-					c.renderCacheFilterChip(ctx, filterNode, "node_modules", activeFilter)
-					c.renderCacheFilterChip(ctx, filterUV, "uv 缓存", activeFilter)
-					c.renderCacheFilterChip(ctx, filterBackup, "旧版备份", activeFilter)
-					c.renderCacheFilterChip(ctx, filterOtherDev, "其他", activeFilter)
-				})
-			})
-
-		ui.Column(ctx).
-			Grow(1).
-			MinHeight(0).
-			Radius(10).
-			Background(tk.BgContainer).
-			Border(1, tk.BorderSecondary).
-			AlignSelf(ui.Stretch).
-			Clip().
-			Children(func() {
-				layout.ScrollArea(ctx, layout.ScrollAreaProps{}, func() {
-					ui.Column(ctx).Padding(10, 12).Gap(8).AlignSelf(ui.Stretch).Children(func() {
-						if len(filtered) == 0 {
-							display.Empty(ctx, display.EmptyProps{
-								Icon:  lucide.Sparkles(),
-								Title: "当前分类下未发现可清理的开发者缓存",
-							})
-						} else {
-							for _, dc := range filtered {
-								c.renderDevCacheRow(ctx, tk, dc, confirmDelete, deleting)
-							}
-						}
-
-						if len(protectedHighlights) > 0 {
-							mygoui.DividerH(ctx)
-							ui.Row(ctx).Gap(6).AlignItems(ui.Center).Padding(4, 2).Children(func() {
-								ui.Icon(ctx, lucide.Shield()).Size(14, 14).TextColor(tk.Error).Shrink(0)
-								ui.Text(ctx, "安全白名单锁定目录（已自动排除，禁止删除）").FontSize(12.5).FontWeight(600).TextColor(tk.Text).SingleLine()
-							})
-							for _, pn := range protectedHighlights {
-								c.renderProtectedRow(ctx, tk, pn)
-							}
-						}
-					})
-				}).Grow(1).MinHeight(0).AlignSelf(ui.Stretch)
-			})
-	})
-}
-
-func (c *controller) renderCacheFilterChip(ctx *ui.Context, target cacheFilter, label string, active cacheFilter) {
-	variant := action.Default
-	if target == active {
-		variant = action.Primary
-	}
-	if action.Button(ctx.Key("cf:"+string(target)), label, action.ButtonProps{
-		Variant: variant,
-		Size:    theme.Small,
-	}).Clicked() {
-		c.mu.Lock()
-		c.catFilter = target
-		c.mu.Unlock()
-		c.invalidate()
-	}
-}
-
-func (c *controller) renderDevCacheRow(
-	ctx *ui.Context,
-	tk *theme.Tokens,
-	dc dr.DevCacheEntry,
-	confirmDelete string,
-	deleting map[string]deletingItem,
-) {
-	delItem, isDeleting := deleting[dr.NormalizePathLower(dc.Path)]
-
-	rowBg := tk.BgContainerSecondary
-	rowBdr := tk.BorderSecondary
-	if isDeleting {
-		rowBg = tk.WarningBg
-		rowBdr = tk.WarningBorder
-	}
-
-	ui.Column(ctx.Key("dc:"+dc.Path)).
-		Radius(8).
-		Background(rowBg).
-		Border(1, rowBdr).
-		AlignSelf(ui.Stretch).
-		Clip().
-		Children(func() {
-			ui.Row(ctx).
-				Padding(10, 12).
-				Gap(10).
-				AlignItems(ui.Center).
-				AlignSelf(ui.Stretch).
-				Children(func() {
-					ui.Column(ctx).Gap(3).Grow(1).MinWidth(200).Children(func() {
-						ui.Row(ctx).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Text(ctx, mygoui.SingleLineText(dc.Name)).FontSize(13).FontWeight(600).TextColor(tk.Text).SingleLine()
-							display.Tag(ctx, dc.Label, display.TagProps{
-								Color: display.TagWarning,
-								Size:  theme.Small,
-							})
-							if dc.Protected {
-								display.Tag(ctx, "受安全白名单保护", display.TagProps{
-									Color: display.TagRed,
-									Size:  theme.Small,
-									Icon:  lucide.Lock(),
-								})
-							}
-							if dc.Deleted {
-								display.Tag(ctx, "已移入回收站", display.TagProps{
-									Color: display.TagSuccess,
-									Size:  theme.Small,
-								})
-							}
-						})
-						ui.Text(ctx, mygoui.SingleLineText(dc.Path)).Font("monospace").FontSize(11).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
-					})
-
-					ui.Column(ctx).Gap(2).AlignItems(ui.End).Width(104).Shrink(0).Children(func() {
-						ui.Text(ctx, formatBytesU64(dc.PhysicalBytes)).Font("monospace").FontFeatures("tnum").FontSize(13).FontWeight(700).TextColor(tk.Text).SingleLine()
-						ui.Text(ctx, fmt.Sprintf("%d 文件", dc.FileCount)).FontSize(11).TextColor(tk.TextSecondary).SingleLine()
-					})
-
-					ui.Row(ctx).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
-						if isDeleting {
-							elapsed := max(0.0, time.Since(delItem.startedAt).Seconds())
-							ui.Row(ctx).
-								Padding(4, 10).
-								Gap(6).
-								AlignItems(ui.Center).
-								Radius(6).
-								Background(tk.BgContainer).
-								Border(1, tk.WarningBorder).
-								Shrink(0).
-								Children(func() {
-									mygoui.PulseDot(ctx, "dc-del:"+dc.Path, ui.Hex("#F59E0B"), true)
-									ui.Text(ctx, fmt.Sprintf("正在移入回收站… %.1fs", elapsed)).
-										Font("monospace").FontFeatures("tnum").
-										FontSize(11.5).FontWeight(600).TextColor(tk.WarningText).SingleLine()
-								})
-							return
-						}
-
-						if action.Button(ctx.Key("open:"+dc.Path), "打开", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Clicked() {
-							c.openFolder(dc.Path)
-						}
-						if dc.Protected {
-							display.Tag(ctx, "禁止删除", display.TagProps{
-								Color: display.TagRed,
-								Size:  theme.Small,
-								Icon:  lucide.ShieldAlert(),
-							})
-						} else if !dc.Deleted {
-							if confirmDelete == dc.Path {
-								if action.Button(ctx.Key("confirm:"+dc.Path), "确认移入回收站", action.ButtonProps{Variant: action.Primary, Size: theme.Small}).Clicked() {
-									c.executeDelete(dc.Path)
-								}
-								if action.Button(ctx.Key("cancel:"+dc.Path), "取消", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Clicked() {
-									c.cancelDelete()
-								}
-							} else {
-								if action.Button(ctx.Key("del:"+dc.Path), "移入回收站", action.ButtonProps{Variant: action.Default, Size: theme.Small}).Clicked() {
-									c.requestDelete(dc.Path)
-								}
-							}
-						}
-					})
-				})
-
-			if isDeleting {
-				mygoui.ShimmerBar(ctx, "dc-row-shimmer:"+dc.Path, true, ui.Hex("#F59E0B"))
-			}
-		})
-}
-
-func (c *controller) renderProtectedRow(ctx *ui.Context, tk *theme.Tokens, pn *dr.Node) {
-	ui.Row(ctx.Key("prot:"+pn.Path)).
-		Padding(8, 12).
-		Gap(10).
-		AlignItems(ui.Center).
-		Radius(8).
-		Background(tk.ErrorBg).
-		Border(1, tk.ErrorBorder).
-		AlignSelf(ui.Stretch).
-		Children(func() {
-			ui.Icon(ctx, lucide.ShieldAlert()).Size(15, 15).TextColor(tk.Error).Shrink(0)
-			ui.Column(ctx).Gap(2).Grow(1).MinWidth(180).Children(func() {
-				ui.Row(ctx).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(ctx, mygoui.SingleLineText(pn.Name)).FontSize(12.5).FontWeight(600).TextColor(tk.Text).SingleLine()
-					display.Tag(ctx, "受安全白名单保护", display.TagProps{
-						Color: display.TagRed,
-						Size:  theme.Small,
-						Icon:  lucide.Lock(),
-					})
-				})
-				ui.Text(ctx, fmt.Sprintf("%s · %s", pn.Path, pn.ProtectedReason)).Font("monospace").FontSize(11).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
-			})
-			ui.Text(ctx, formatBytesU64(pn.PhysicalBytes)).Font("monospace").FontFeatures("tnum").FontSize(12).TextColor(tk.TextSecondary).Shrink(0).SingleLine()
-			display.Tag(ctx, "已锁定", display.TagProps{
-				Color: display.TagRed,
-				Size:  theme.Small,
-				Icon:  lucide.Lock(),
-			})
-		})
-}
-
-// ---------------------------------------------------------------------------
-// Sparse & Cloud Inspector (Accessed via ⚙ Options Popover)
-// ---------------------------------------------------------------------------
-
-func (c *controller) renderSparseCloudPanel(ctx *ui.Context, tk *theme.Tokens, res *dr.ScanResult) {
-	if res == nil {
-		ui.Column(ctx).Grow(1).MinHeight(0).Center().AlignSelf(ui.Stretch).Children(func() {
-			display.Empty(ctx, display.EmptyProps{
-				Icon:  lucide.Cloud(),
-				Title: "完成扫描后可查看稀疏文件真实体积与云盘占位详情",
-			})
-		})
-		return
-	}
-
-	cloudNodes := collectCloudNodes(res.Tree)
-
-	ui.Column(ctx).Padding(12, 16).Gap(10).Grow(1).MinHeight(0).AlignSelf(ui.Stretch).Children(func() {
-		ui.Row(ctx).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
-			if slimBtn(ctx.Key("back-to-map"), tk, lucide.ChevronLeft(), "返回空间图", false, false).Clicked() {
-				c.mu.Lock()
-				c.activeTab = tabTreemap
-				c.mu.Unlock()
-				c.invalidate()
-			}
-			ui.Text(ctx, "稀疏文件真实体积与云盘占位详情").FontSize(13.5).FontWeight(600).TextColor(tk.Text).SingleLine()
-		})
-
-		ui.Row(ctx).Gap(10).Grow(1).MinHeight(0).AlignSelf(ui.Stretch).Children(func() {
-			ui.Column(ctx).
-				Grow(1).
-				Basis(0).
-				MinHeight(0).
-				Radius(10).
-				Background(tk.BgContainer).
-				Border(1, tk.BorderSecondary).
-				Clip().
-				Children(func() {
-					ui.Row(ctx).Padding(10, 14).Gap(8).AlignItems(ui.Center).Background(tk.BgContainerSecondary).Shrink(0).Children(func() {
-						ui.Icon(ctx, lucide.Layers()).Size(15, 15).TextColor(ui.Hex("#6366F1")).Shrink(0)
-						ui.Text(ctx, fmt.Sprintf("稀疏 / 虚拟磁盘文件（%d 项 · 共省 %s）", res.SparseFiles, formatBytesU64(res.SparseSaved))).
-							FontSize(13).FontWeight(600).TextColor(tk.Text).Grow(1).SingleLine().Ellipsis("…")
-					})
-					mygoui.DividerH(ctx)
-					layout.ScrollArea(ctx, layout.ScrollAreaProps{}, func() {
-						ui.Column(ctx).Padding(10, 12).Gap(8).AlignSelf(ui.Stretch).Children(func() {
-							if len(res.LargestSparse) == 0 {
-								display.Empty(ctx, display.EmptyProps{
-									Icon:  lucide.Layers(),
-									Title: "未发现稀疏或虚拟磁盘文件",
-								})
-								return
-							}
-							for _, sp := range res.LargestSparse {
-								ui.Column(ctx.Key("sp:"+sp.Path)).
-									Padding(9, 11).
-									Gap(4).
-									Radius(8).
-									Background(tk.BgContainerSecondary).
-									Border(1, tk.BorderSecondary).
-									AlignSelf(ui.Stretch).
-									Children(func() {
-										ui.Row(ctx).Gap(8).AlignItems(ui.Center).Children(func() {
-											ui.Text(ctx, sp.Name).FontSize(12.5).FontWeight(600).TextColor(tk.Text).Grow(1).SingleLine().Ellipsis("…")
-											display.Tag(ctx, "实占 "+formatBytesU64(sp.PhysicalBytes), display.TagProps{
-												Color: display.TagColor("#6366f1"),
-												Size:  theme.Small,
-											})
-											display.Tag(ctx, "逻辑 "+formatBytesU64(sp.LogicalBytes), display.TagProps{
-												Size: theme.Small,
-											})
-										})
-										ui.Text(ctx, sp.Path).Font("monospace").FontSize(11).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
-										ui.Text(ctx, fmt.Sprintf("稀疏节省空间：%s", formatBytesU64(sp.SavedBytes))).FontSize(11.5).TextColor(tk.Success).SingleLine()
-									})
-							}
-						})
-					}).Grow(1).MinHeight(0).AlignSelf(ui.Stretch)
-				})
-
-			ui.Column(ctx).
-				Grow(1).
-				Basis(0).
-				MinHeight(0).
-				Radius(10).
-				Background(tk.BgContainer).
-				Border(1, tk.BorderSecondary).
-				Clip().
-				Children(func() {
-					ui.Row(ctx).Padding(10, 14).Gap(8).AlignItems(ui.Center).Background(tk.BgContainerSecondary).Shrink(0).Children(func() {
-						ui.Icon(ctx, lucide.Cloud()).Size(15, 15).TextColor(ui.Hex("#06B6D4")).Shrink(0)
-						ui.Text(ctx, fmt.Sprintf("云盘绝对免疫详情（%d 占位 · 零触发下载）", res.CloudOnlyFiles)).
-							FontSize(13).FontWeight(600).TextColor(tk.Text).Grow(1).SingleLine().Ellipsis("…")
-					})
-					mygoui.DividerH(ctx)
-					layout.ScrollArea(ctx, layout.ScrollAreaProps{}, func() {
-						ui.Column(ctx).Padding(10, 12).Gap(8).AlignSelf(ui.Stretch).Children(func() {
-							ui.Column(ctx).
-								Padding(10, 12).
-								Gap(4).
-								Radius(8).
-								Background(tk.FillQuaternary).
-								AlignSelf(ui.Stretch).
-								Children(func() {
-									ui.Text(ctx, "仅读取目录元数据属性，绝不打开或读取云盘占位文件内容。").
-										FontSize(12).TextColor(tk.TextSecondary)
-									ui.Text(ctx, fmt.Sprintf("已免疫 %d 个云端文件，本地物理占用记为 0 B（省去 %s 误统计）。", res.CloudOnlyFiles, formatBytesU64(res.CloudLogicalSaved))).
-										FontSize(12).FontWeight(600).TextColor(tk.Text)
-								})
-
-							if len(cloudNodes) == 0 {
-								display.Empty(ctx, display.EmptyProps{
-									Icon:  lucide.Cloud(),
-									Title: "未发现纯云端占位文件",
-								})
-								return
-							}
-							for _, cn := range cloudNodes {
-								ui.Row(ctx.Key("cl:"+cn.Path)).
-									Padding(8, 10).
-									Gap(8).
-									AlignItems(ui.Center).
-									Radius(8).
-									Background(tk.BgContainerSecondary).
-									Border(1, tk.BorderSecondary).
-									AlignSelf(ui.Stretch).
-									Children(func() {
-										ui.Column(ctx).Gap(2).Grow(1).MinWidth(0).Children(func() {
-											ui.Text(ctx, cn.Name).FontSize(12.5).FontWeight(600).TextColor(tk.Text).SingleLine().Ellipsis("…")
-											ui.Text(ctx, cn.Path).Font("monospace").FontSize(11).TextColor(tk.TextSecondary).SingleLine().Ellipsis("…")
-										})
-										display.Tag(ctx, "本地 0 B · 云端 "+formatBytesU64(cn.LogicalBytes), display.TagProps{
-											Color: display.TagInfo,
-											Size:  theme.Small,
-										})
-									})
-							}
-						})
-					}).Grow(1).MinHeight(0).AlignSelf(ui.Stretch)
-				})
-		})
-	})
-}
-
-// ---------------------------------------------------------------------------
-// Crisp Minimal Toolbar & Popover Micro-Components
-// ---------------------------------------------------------------------------
-
-func slimBtn(ctx *ui.Context, tk *theme.Tokens, icon *ui.SVG, label string, danger bool, disabled bool) ui.Element {
-	el := ui.Row(ctx).
-		Height(26).
-		Padding(0, 8).
-		Gap(5).
-		Radius(7).
-		AlignItems(ui.Center).
-		Shrink(0)
-
-	fg := tk.Text
-	iconCol := tk.TextSecondary
+func slimBtn(icon *ui.SVG, label string, danger bool, disabled bool, onClick func()) {
+	fg := s.Palette.Text
+	iconCol := s.Palette.TextMuted
+	hoverBg := s.Palette.SurfaceHover
 	if danger {
-		fg = tk.Error
-		iconCol = tk.Error
+		fg = s.Palette.Danger
+		iconCol = s.Palette.Danger
+		hoverBg = s.LightDark(s.Hex("#FEF2F2"), s.Hex("#2E1616"))
 	}
-	if disabled {
-		fg = tk.TextTertiary
-		iconCol = tk.TextTertiary
-	} else {
-		el.Cursor(ui.CursorPointer)
-		if el.Hovered() {
-			if danger {
-				el.Background(tk.ErrorBg)
-			} else {
-				el.Background(tk.FillTertiary)
-			}
-		}
+	btn := ui.ButtonBase().Disabled(disabled).Style(
+		s.Height(26),
+		s.Padding(0, 8),
+		s.Gap(5),
+		s.Radius(7),
+		s.Align(s.Center),
+		s.NoShrink(true),
+		s.Background(s.Transparent),
+		s.TextColor(fg),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(hoverBg)),
+	)
+	if onClick != nil && !disabled {
+		btn.OnClick(onClick)
 	}
-
-	el.Children(func() {
+	btn.Children(func() {
 		if icon != nil {
-			ui.Icon(ctx, icon).Size(13, 13).TextColor(iconCol).Shrink(0)
+			ui.Icon(icon).Style(s.Width(13), s.Height(13), s.TextColor(iconCol), s.NoShrink(true))
 		}
-		ui.Text(ctx, label).FontSize(12).FontWeight(500).TextColor(fg).SingleLine()
+		ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Medium), s.NoWrap(true))
 	})
-	return el
 }
 
-func slimIconBtn(ctx *ui.Context, tk *theme.Tokens, icon *ui.SVG, active bool) ui.Element {
-	el := ui.Row(ctx).
-		Width(26).
-		Height(26).
-		Radius(7).
-		Center().
-		Shrink(0).
-		Cursor(ui.CursorPointer)
-
-	fg := tk.TextSecondary
-	if active {
-		el.Background(tk.FillSecondary)
-		fg = tk.Primary
-	} else if el.Hovered() {
-		el.Background(tk.FillTertiary)
-		fg = tk.Text
-	}
-	el.Children(func() {
-		ui.Icon(ctx, icon).Size(14, 14).TextColor(fg)
-	})
-	return el
-}
-
-func slimTextBtn(ctx *ui.Context, tk *theme.Tokens, label string, active bool, disabled bool) ui.Element {
-	el := ui.Row(ctx).
-		Height(22).
-		Padding(0, 6).
-		Radius(5).
-		Center().
-		Shrink(0)
-
-	fg := tk.Text
-	if disabled {
-		fg = tk.TextQuaternary
-	} else {
-		el.Cursor(ui.CursorPointer)
-		if active {
-			el.Background(tk.BgContainer)
-		} else if el.Hovered() {
-			el.Background(tk.FillTertiary)
+func slimTextBtn(label string, disabled func() bool, onClick func()) {
+	ui.ButtonBase().Disabled(disabled).OnClick(func() {
+		if disabled != nil && disabled() {
+			return
 		}
-	}
-	el.Children(func() {
-		ui.Text(ctx, label).FontSize(12).FontWeight(600).TextColor(fg).SingleLine()
+		if onClick != nil {
+			onClick()
+		}
+	}).Style(
+		s.Height(22),
+		s.Padding(0, 6),
+		s.Radius(5),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.NoShrink(true),
+		s.Background(s.Transparent),
+		s.TextColor(s.Palette.Text),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+	).Children(func() {
+		ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.NoWrap(true))
 	})
-	return el
 }
 
-func slimCrumbBtn(ctx *ui.Context, tk *theme.Tokens, label string, current bool) ui.Element {
-	el := ui.Row(ctx).
-		Height(24).
-		Padding(0, 6).
-		Radius(6).
-		AlignItems(ui.Center).
-		Shrink(0).
-		Cursor(ui.CursorPointer)
-
-	fg := tk.TextSecondary
-	weight := 500
+func slimCrumbBtn(label string, current bool, onClick func()) {
+	fg := s.Palette.TextMuted
+	weight := s.Medium
 	if current {
-		fg = tk.Text
-		weight = 700
+		fg = s.Palette.Text
+		weight = s.Bold
 	}
-	if el.Hovered() {
-		el.Background(tk.FillTertiary)
-		fg = tk.Text
-	}
-	el.Children(func() {
-		ui.Text(ctx, label).FontSize(12.5).FontWeight(weight).TextColor(fg).SingleLine()
+	ui.ButtonBase().OnClick(onClick).Style(
+		s.Height(24),
+		s.Padding(0, 6),
+		s.Radius(6),
+		s.Align(s.Center),
+		s.NoShrink(true),
+		s.Background(s.Transparent),
+		s.TextColor(fg),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
+	).Children(func() {
+		ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(weight), s.NoWrap(true))
 	})
-	return el
 }
 
-func segTabBtn(ctx *ui.Context, tk *theme.Tokens, label string, active bool) ui.Element {
-	el := ui.Row(ctx).
-		Height(22).
-		Padding(0, 9).
-		Radius(5).
-		AlignItems(ui.Center).
-		Shrink(0).
-		Cursor(ui.CursorPointer)
-
-	fg := tk.TextSecondary
-	weight := 500
-	if active {
-		el.Background(tk.BgContainer)
-		fg = tk.Text
-		weight = 600
-	} else if el.Hovered() {
-		fg = tk.Text
-	}
-	el.Children(func() {
-		ui.Text(ctx, label).FontSize(11.5).FontWeight(weight).TextColor(fg).SingleLine()
-	})
-	return el
-}
-
-func popoverToggleRow(ctx *ui.Context, tk *theme.Tokens, label string, checked bool) ui.Element {
-	row := ui.Row(ctx).
-		Height(28).
-		Padding(0, 8).
-		Gap(8).
-		Radius(6).
-		AlignItems(ui.Center).
-		AlignSelf(ui.Stretch).
-		Cursor(ui.CursorPointer)
-
-	if row.Hovered() {
-		row.Background(tk.FillTertiary)
-	}
-	row.Children(func() {
-		ui.Box(ctx).Width(14).Height(14).Center().Shrink(0).Children(func() {
-			if checked {
-				ui.Icon(ctx, lucide.Check()).Size(13, 13).TextColor(tk.Primary)
+func segTabBtn(label string, active func() bool, onClick func()) {
+	ui.ButtonBase().OnClick(onClick).Style(
+		s.Height(22),
+		s.Padding(0, 9),
+		s.Radius(5),
+		s.Align(s.Center),
+		s.NoShrink(true),
+		s.Cursor(s.CursorPointer),
+		s.Dynamic(func() s.Attr {
+			if active() {
+				return s.Of(s.Background(s.Palette.Surface), s.TextColor(s.Palette.Text), s.FontWeight(s.Semibold))
 			}
+			return s.Of(s.Background(s.Transparent), s.TextColor(s.Palette.TextMuted), s.FontWeight(s.Medium), s.Hover(s.TextColor(s.Palette.Text)))
+		}),
+	).Children(func() {
+		ui.Text(label).Style(s.FontSize(11.5), s.NoWrap(true))
+	})
+}
+
+func segTabBtnDynamic[V ui.StringValue](label V, active func() bool, onClick func()) {
+	ui.ButtonBase().OnClick(onClick).Style(
+		s.Height(22),
+		s.Padding(0, 9),
+		s.Radius(5),
+		s.Align(s.Center),
+		s.NoShrink(true),
+		s.Cursor(s.CursorPointer),
+		s.Dynamic(func() s.Attr {
+			if active() {
+				return s.Of(s.Background(s.Palette.Surface), s.TextColor(s.Palette.Text), s.FontWeight(s.Semibold))
+			}
+			return s.Of(s.Background(s.Transparent), s.TextColor(s.Palette.TextMuted), s.FontWeight(s.Medium), s.Hover(s.TextColor(s.Palette.Text)))
+		}),
+	).Children(func() {
+		ui.Text(label).Style(s.FontSize(11.5), s.NoWrap(true))
+	})
+}
+
+func popoverToggleRow(label string, checked func() bool, onClick func()) {
+	ui.ButtonBase().OnClick(onClick).Style(
+		s.Height(28),
+		s.Padding(0, 8),
+		s.Gap(8),
+		s.Radius(6),
+		s.Align(s.Center),
+		s.Justify(s.Start),
+		s.AlignSelf(s.Stretch),
+		s.Background(s.Transparent),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(s.Palette.SurfaceHover)),
+	).Children(func() {
+		ui.Box().Style(s.Width(14), s.Height(14), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+			ui.Show(checked, func() {
+				ui.Icon(lucide.Check()).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Accent))
+			})
 		})
-		ui.Text(ctx, label).FontSize(12).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
+		ui.Text(label).Style(s.FontSize(12), s.TextColor(s.Palette.Text), s.Grow(1), s.MinWidth(0), s.NoWrap(true))
 	})
-	return row
-}
-
-func ctxMenuRow(ctx *ui.Context, tk *theme.Tokens, icon *ui.SVG, label string, disabled bool, danger bool) ui.Element {
-	row := ui.Row(ctx).
-		Height(28).
-		Padding(0, 8).
-		Gap(8).
-		Radius(6).
-		AlignItems(ui.Center).
-		AlignSelf(ui.Stretch)
-
-	if !disabled {
-		row.Cursor(ui.CursorPointer)
-		if row.Hovered() {
-			if danger {
-				row.Background(tk.ErrorBg)
-			} else {
-				row.Background(tk.FillTertiary)
-			}
-		}
-	}
-
-	fg := tk.Text
-	iconCol := tk.TextSecondary
-	if danger {
-		fg = tk.Error
-		iconCol = tk.Error
-	}
-	if disabled {
-		fg = tk.TextTertiary
-		iconCol = tk.Error
-	}
-
-	row.Children(func() {
-		if icon != nil {
-			ui.Icon(ctx, icon).Size(13, 13).TextColor(iconCol).Shrink(0)
-		}
-		ui.Text(ctx, label).FontSize(12).TextColor(fg).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-	})
-	return row
 }
 
 // ---------------------------------------------------------------------------
@@ -2995,7 +2662,7 @@ func collectCloudNodes(root *dr.Node) []*dr.Node {
 	var out []*dr.Node
 	var walk func(n *dr.Node)
 	walk = func(n *dr.Node) {
-		if n == nil || len(out) >= 100 {
+		if n == nil || len(out) >= 500 {
 			return
 		}
 		if !n.IsDir && n.CloudOnly && !n.Synthetic {

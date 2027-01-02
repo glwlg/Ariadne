@@ -26,7 +26,7 @@ description: 当用户需要查找、阅读、检索、浏览大纲、整理、�
 | `docs_search` | 全文 / 文件名 / 标签 / OCR / 拼音跨文档检索（支持用脱敏令牌检索） | `query`, `workspace_id?`, `kind?`, `limit?` |
 | `docs_get_outline` | 低 Token 获取文档结构大纲、Excel 工作表名、PDF 页数与标签 | `doc_id` |
 | `docs_read` | 按 `doc_id` 分段读取脱敏正文（默认每段 24,000 字符，上限 60,000） | `doc_id`, `offset?`, `limit?` |
-| `docs_overwrite_file` | **整文件覆盖写入**：提交完整修订文件，Fancun 本地自动还原可逆令牌、备份快照并原子落盘 | `doc_id` 或 (`workspace_id` + `rel_path`), `content` / `content_base64` |
+| `docs_overwrite_file` | **整文件覆盖写入**：提交完整修订文件，Fancun 本地自动还原可逆令牌、备份快照并原子落盘 | `doc_id` 或 (`workspace_id` + `rel_path`), `source_file_path` / `upload_id` / `content` / `content_base64`, `expected_sha256?` |
 | `docs_list_snapshots` | 查询覆盖前本地历史快照与行级差异（自动过滤禁止目录） | `doc_id?`, `limit?` |
 | `docs_update_metadata` | 仅更新文档本地标签与摘要备注，不改动原文件 | `doc_id`, `tags?`, `note?` |
 
@@ -35,8 +35,13 @@ description: 当用户需要查找、阅读、检索、浏览大纲、整理、�
 1. **先定位工作区与文档**：调用 `docs_list_workspaces` 确认工作区与 `allow_overwrite` 权限；随后用 `docs_search`（优先关键词检索）或 `docs_list_tree` 定位目标 `doc_id`。
 2. **先大纲后分段阅读**：对长文档、多 Sheet 表格或方案书，先调用 `docs_get_outline` 了解标题/工作表结构，再用 `docs_read` 读取正文；若返回 `has_more: true`，按 `offset` 与 `limit` 续读，切勿臆测未读内容。
 3. **修订与回写（整文件覆盖模式）**：
-   - `docs_overwrite_file` 接收**完整文件内容**（文本走 `content`，二进制 Office 文件走 `content_base64`），切勿只发送局部 diff 片段；
-   - 写回后可通过返回的 `snapshot_id`、`restored_tokens`、`blocked_secrets` 与 `docs_list_snapshots` 确认变更已安全留痕。
+   - `docs_overwrite_file` 接收**完整文件内容**，切勿只发送局部 diff 片段；
+   - **纯文本文件**（`.md`/`.txt`/`.csv`/`.json`/`.html` 等）直接传 `content`；
+   - **二进制与大文件（`.docx`/`.xlsx`/`.pptx`/`.pdf` 等，严禁内联超长 Base64）**：
+     - **同机 / WSL2 优先用 `source_file_path`**：先将生成的完整文件保存到本机临时/输出目录（WSL2 请保存到 `/mnt/<盘符>/...`，Windows 端会自动映射盘符），可选附带 `expected_sha256`（64 位十六进制 SHA-256），再调用 `docs_overwrite_file`；源文件受扩展名一致、容器完整性与敏感目录隔离护栏保护；
+     - **跨机 / 局域网 / WSL 内部路径用 `POST /mcp/upload` + `upload_id`**：先向 `docs_list_workspaces` 返回的 `upload_endpoint`（同鉴权 `Authorization: Bearer <token>`）以原始二进制或 `multipart/form-data` 上传文件，取得 `upload_id` 与 `sha256` 后再传给 `docs_overwrite_file`（`upload_id` + `expected_sha256`），彻底避免大段 Base64 传输截断或字节损坏；
+     - `content_base64` 仅作极小二进制文件（< 24 KB）的兜底方式；
+   - 写回后可通过返回的 `snapshot_id`、`payload_sha256`、`restored_tokens`、`blocked_secrets` 与 `docs_list_snapshots` 确认变更已安全留痕。
 4. **仅补标签或摘要**：优先调用 `docs_update_metadata`，避免无谓覆盖原文件。
 
 ## 三、脱敏占位符与同实体词组约定

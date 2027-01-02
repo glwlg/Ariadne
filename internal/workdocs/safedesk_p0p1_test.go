@@ -59,11 +59,11 @@ func TestSemanticTokensTolerantRestoreAndEncryptedSQLiteVault(t *testing.T) {
 	svc := NewServiceWithDir(dir, nil)
 
 	e1, err := svc.AddRedactionEntryWithOptions("星云控股集团有限公司", CatOrg, "集团总部", "company", true)
-	if err != nil || e1.Token != "⟪集团总部⟫" || e1.Source != "company" {
+	if err != nil || e1.Token != "⟪集团总部_001⟫" || e1.Source != "company" {
 		t.Fatalf("unexpected semantic company entry: %+v err=%v", e1, err)
 	}
 	e2, err := svc.AddRedactionEntryWithOptions("星云数科子公司", CatOrg, "子公司A", "company", true)
-	if err != nil || e2.Token != "⟪子公司A⟫" {
+	if err != nil || e2.Token != "⟪子公司A_001⟫" {
 		t.Fatalf("unexpected semantic sub-org entry: %+v err=%v", e2, err)
 	}
 	eSec, err := svc.AddRedactionEntryWithOptions("super-secret-key-9988", CatSecret, "", "personal", false)
@@ -72,7 +72,7 @@ func TestSemanticTokensTolerantRestoreAndEncryptedSQLiteVault(t *testing.T) {
 	}
 
 	red := svc.RedactText("由星云控股集团有限公司统筹，星云数科子公司负责交付，密钥 super-secret-key-9988。")
-	if !strings.Contains(red.RedactedText, "⟪集团总部⟫") || !strings.Contains(red.RedactedText, "⟪子公司A⟫") {
+	if !strings.Contains(red.RedactedText, "⟪集团总部_001⟫") || !strings.Contains(red.RedactedText, "⟪子公司A_001⟫") {
 		t.Fatalf("expected semantic delimited tokens in %q", red.RedactedText)
 	}
 	if strings.Contains(red.RedactedText, "星云控股") || strings.Contains(red.RedactedText, "super-secret-key-9988") {
@@ -81,7 +81,7 @@ func TestSemanticTokensTolerantRestoreAndEncryptedSQLiteVault(t *testing.T) {
 
 	// Tolerant rehydration handles AI delimiter drift (<<...>> and 【...】) while blocking SECRET
 	// and ignoring unknown brackets like 【通知】.
-	aiReply := "【通知】建议<<集团总部>>与【子公司A】联合评审，切勿泄露 " + eSec.Token
+	aiReply := "【通知】建议<<集团总部_001>>与【子公司A_001】联合评审，切勿泄露 " + eSec.Token
 	restored := svc.RehydrateText(aiReply)
 	if !strings.Contains(restored.RestoredText, "【通知】") {
 		t.Fatalf("unknown bracketed text must remain untouched: %q", restored.RestoredText)
@@ -119,7 +119,7 @@ func TestSemanticTokensTolerantRestoreAndEncryptedSQLiteVault(t *testing.T) {
 	if !vault.Encrypted || vault.CompanyEntries != 2 || vault.PersonalEntries != 1 {
 		t.Fatalf("unexpected vault status after reload: %+v", vault)
 	}
-	re2 := svc2.RehydrateText("⟪集团总部⟫ 协作 ⟪子公司A⟫")
+	re2 := svc2.RehydrateText("⟪集团总部_001⟫ 协作 ⟪子公司A_001⟫")
 	if re2.RestoredText != "星云控股集团有限公司 协作 星云数科子公司" {
 		t.Fatalf("reloaded encrypted vault restore mismatch: %q", re2.RestoredText)
 	}
@@ -160,7 +160,7 @@ func TestOfficeStealthScrubEmbeddingsAndPostAuditFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RedactFileToPath docx failed: %v", err)
 	}
-	if !rep.AuditPassed || rep.ScrubbedMetadata == 0 || !strings.Contains(rep.OutputName, "⟪集团A⟫") {
+	if !rep.AuditPassed || rep.ScrubbedMetadata == 0 || !strings.Contains(rep.OutputName, "⟪集团A_001⟫") {
 		t.Fatalf("unexpected docx report: %+v", rep)
 	}
 	if _, hasThumb := readZipMemberString(t, rep.OutputPath, "docProps/thumbnail.jpeg"); hasThumb {
@@ -307,8 +307,8 @@ func TestEnterprisePackSnifferSafeMirrorAndRestoreZone(t *testing.T) {
 
 	// 4. Drop AI-edited redacted file into 00_AI输出还原区/ -> auto-restored into _已还原/
 	restoreInbox := filepath.Join(mirrorDir, RestoreInboxDirName)
-	dropped := filepath.Join(restoreInbox, "⟪集团总部⟫评审结论.md")
-	_ = os.WriteFile(dropped, []byte("评审意见：由<<集团总部>>牵头，关联⟪个人词1⟫推进。"), 0o644)
+	dropped := filepath.Join(restoreInbox, "⟪集团总部_001⟫评审结论.md")
+	_ = os.WriteFile(dropped, []byte("评审意见：由<<集团总部_001>>牵头，关联⟪个人词1_001⟫推进。"), 0o644)
 	reps, err := svc.ProcessRestoreInboxOnce()
 	if err != nil || len(reps) != 1 {
 		t.Fatalf("ProcessRestoreInboxOnce failed: reps=%+v err=%v", reps, err)
@@ -331,5 +331,29 @@ func TestEnterprisePackSnifferSafeMirrorAndRestoreZone(t *testing.T) {
 	}
 	if strings.Contains(string(csvBytes), "天枢科技有限公司") || strings.Contains(string(csvBytes), "我的个人词") {
 		t.Fatalf("compliance CSV must NEVER store sensitive plaintext: %s", string(csvBytes))
+	}
+
+	// 6. Parent directory containing source workspace MUST be rejected
+	if err := validateMirrorRoot(filepath.Dir(wsDir), svc.Workspaces()); err == nil {
+		t.Fatalf("expected parent directory of source workspace to be rejected as mirror root")
+	}
+
+	// 7. MigrateSafeMirrorRoot moves all mirrored files, manifest & restore zone cleanly
+	migratedDir := filepath.Join(t.TempDir(), "migrated_mirror")
+	moved, err := svc.MigrateSafeMirrorRoot(migratedDir)
+	if err != nil {
+		t.Fatalf("MigrateSafeMirrorRoot failed: %v", err)
+	}
+	if moved < 3 {
+		t.Fatalf("expected >=3 files moved during migration, got %d", moved)
+	}
+	if got := svc.SafeDeskConfig().Mirror.MirrorRoot; got != migratedDir {
+		t.Fatalf("expected config MirrorRoot updated to %q, got %q", migratedDir, got)
+	}
+	if _, err := os.Stat(filepath.Join(migratedDir, MirrorSkipListFile)); err != nil {
+		t.Fatalf("expected skip list migrated to new root: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(migratedDir, RestoreInboxDirName)); err != nil {
+		t.Fatalf("expected restore zone migrated to new root: %v", err)
 	}
 }

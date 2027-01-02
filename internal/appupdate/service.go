@@ -122,13 +122,13 @@ func (s *Service) Status() Status {
 }
 
 func (s *Service) CheckForUpdates() Result {
-	if !s.Status().Enabled {
-		return s.fail("当前构建未配置可更新的版本号")
-	}
 	if !s.operationMu.TryLock() {
 		return s.fail("已有更新操作正在进行")
 	}
 	defer s.operationMu.Unlock()
+	if !s.Status().Enabled {
+		return s.fail("当前构建未配置可更新的版本号")
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), checkTimeout)
 	defer cancel()
@@ -162,6 +162,11 @@ func (s *Service) CheckForUpdates() Result {
 }
 
 func (s *Service) DownloadAndLaunchInstaller() Result {
+	if !s.operationMu.TryLock() {
+		return s.fail("已有更新操作正在进行")
+	}
+	defer s.operationMu.Unlock()
+
 	status := s.Status()
 	if !status.Enabled || !status.UpdateAvailable {
 		return s.fail("请先检查并选择可用更新")
@@ -172,10 +177,6 @@ func (s *Service) DownloadAndLaunchInstaller() Result {
 	if s.launch == nil {
 		return s.fail("当前平台无法启动更新安装器")
 	}
-	if !s.operationMu.TryLock() {
-		return s.fail("已有更新操作正在进行")
-	}
-	defer s.operationMu.Unlock()
 	if s.prepare != nil {
 		if err := s.prepare(); err != nil {
 			return s.fail("创建更新前回滚检查点失败: " + err.Error())

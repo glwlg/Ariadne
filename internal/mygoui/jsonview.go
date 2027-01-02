@@ -5,13 +5,13 @@ import (
 	"strings"
 	"unicode"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 // LooksLikeJSON reports whether trimmed text starts with a JSON object or array delimiter.
-func LooksLikeJSON(s string) bool {
-	trimmed := strings.TrimSpace(s)
+func LooksLikeJSON(str string) bool {
+	trimmed := strings.TrimSpace(str)
 	return strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")
 }
 
@@ -30,21 +30,34 @@ func FormatJSONLossless(raw string) (string, bool) {
 }
 
 // JSONSpans tokenizes JSON (including truncated/partial JSON snippets) into
-// syntax-colored spans using Lobe theme tokens.
-func JSONSpans(tk *theme.Tokens, src string) []ui.Span {
+// syntax-colored mygo 1.0 ui.Span slices using ThemeTokens.
+func JSONSpans(tk *ThemeTokens, src string) []ui.Span {
 	if src == "" {
 		return nil
 	}
+	if tk == nil {
+		tk = PresetTokens(PresetDefault, false)
+	}
 	spans := make([]ui.Span, 0, 32)
-	appendSpan := func(text string, col ui.Color, weight int) {
+	var lastCol s.Color
+	var lastWeight s.Weight
+	appendSpan := func(text string, col s.Color, weight s.Weight) {
 		if text == "" {
 			return
 		}
-		if n := len(spans); n > 0 && spans[n-1].Color == col && spans[n-1].Weight == weight {
+		if n := len(spans); n > 0 && lastCol == col && lastWeight == weight {
 			spans[n-1].Text += text
 			return
 		}
-		spans = append(spans, ui.Span{Text: text, Color: col, Weight: weight})
+		lastCol = col
+		lastWeight = weight
+		var attr s.Attr
+		if weight != 0 {
+			attr = s.Of(s.TextColor(col), s.FontWeight(weight))
+		} else {
+			attr = s.TextColor(col)
+		}
+		spans = append(spans, ui.Span{Text: text, Style: attr})
 	}
 
 	n := len(src)
@@ -78,13 +91,12 @@ func JSONSpans(tk *theme.Tokens, src string) []ui.Span {
 					break
 				}
 			}
-			// Look ahead past whitespace to distinguish object keys ("k":) from string values.
 			j := i
 			for j < n && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r' || src[j] == '\n') {
 				j++
 			}
 			if j < n && src[j] == ':' {
-				appendSpan(src[start:i], tk.Geekblue, 500)
+				appendSpan(src[start:i], tk.Geekblue, s.Medium)
 			} else {
 				appendSpan(src[start:i], tk.Success, 0)
 			}
@@ -119,13 +131,13 @@ func JSONSpans(tk *theme.Tokens, src string) []ui.Span {
 			appendSpan(src[start:i], tk.Orange, 0)
 
 		case b == 't' && strings.HasPrefix(src[i:], "true") && isJSONBoundary(src, i+4):
-			appendSpan("true", tk.Purple, 600)
+			appendSpan("true", tk.Purple, s.Semibold)
 			i += 4
 		case b == 'f' && strings.HasPrefix(src[i:], "false") && isJSONBoundary(src, i+5):
-			appendSpan("false", tk.Purple, 600)
+			appendSpan("false", tk.Purple, s.Semibold)
 			i += 5
 		case b == 'n' && strings.HasPrefix(src[i:], "null") && isJSONBoundary(src, i+4):
-			appendSpan("null", tk.Purple, 600)
+			appendSpan("null", tk.Purple, s.Semibold)
 			i += 4
 
 		default:
@@ -152,42 +164,32 @@ func isJSONBoundary(src string, idx int) bool {
 	return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_'
 }
 
-type cachedJSONSpans struct {
-	src   string
-	dark  bool
-	spans []ui.Span
-}
-
 // JSONBlock renders syntax-highlighted JSON inside a bordered monospace surface
-// with per-element span caching so static frames do zero re-lexing.
-func JSONBlock(c *ui.Context, src string, fontSize float32) ui.Element {
-	tk := Tokens(c)
+// with reactive memoized tokenization (zero re-lexing on unrelated frames).
+func JSONBlock(src func() string, fontSize float32) ui.Element {
 	if fontSize <= 0 {
 		fontSize = 12
 	}
-	root := ui.Column(c).
-		Padding(10, 12).
-		Radius(tk.BorderRadius).
-		Background(tk.BgLayout).
-		Border(1, tk.BorderSecondary).
-		AlignSelf(ui.Stretch).
-		Shrink(0)
+	c := ui.Current()
+	spans := ui.NewMemoFunc(func() []ui.Span {
+		tk := TokensFrom(c.Theme())
+		return JSONSpans(tk, src())
+	}, nil)
 
-	cache := ui.Local(root, "json-spans", func() cachedJSONSpans { return cachedJSONSpans{} })
-	if cache.src != src || cache.dark != tk.Dark {
-		*cache = cachedJSONSpans{
-			src:   src,
-			dark:  tk.Dark,
-			spans: JSONSpans(tk, src),
-		}
-	}
-
-	root.Children(func() {
-		ui.RichText(c, cache.spans...).
-			Font(MonoFont).
-			FontSize(fontSize).
-			LineHeight(1.6).
-			AlignSelf(ui.Stretch)
+	return ui.Column().Style(
+		s.Padding(10, 12),
+		s.Radius(6),
+		s.Background(s.Palette.Background),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		s.AlignSelf(s.Stretch),
+		s.NoShrink(true),
+	).Children(func() {
+		ui.Spans(spans).Style(
+			s.Font(MonoFont),
+			s.FontSize(fontSize),
+			s.LineHeight(1.6),
+			s.AlignSelf(s.Stretch),
+		)
 	})
-	return root
 }

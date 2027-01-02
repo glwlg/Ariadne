@@ -575,22 +575,10 @@ func normalizePluginEnabled(enabled map[string]bool) map[string]bool {
 }
 
 func migrateSettings(value AppSettings) AppSettings {
-	if value.Version < currentSettingsVersion && legacyThemeNeedsDefaultReset(value.General.Theme) {
-		value.General.Theme = "cloud-blue"
-	}
 	if value.Version < 16 {
 		value.Screenshot.RedactPhones = true
 	}
 	return value
-}
-
-func legacyThemeNeedsDefaultReset(theme string) bool {
-	switch strings.ToLower(strings.TrimSpace(theme)) {
-	case "dark", "system":
-		return true
-	default:
-		return false
-	}
 }
 
 func defaultConfigPath() string {
@@ -684,6 +672,12 @@ func infoSize(info os.FileInfo, err error) int64 {
 
 func normalizeTheme(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "light":
+		return "light"
+	case "dark":
+		return "dark"
+	case "system":
+		return "system"
 	case "professional-pink":
 		return "professional-pink"
 	case "light-graphite":

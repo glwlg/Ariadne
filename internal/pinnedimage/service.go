@@ -4,7 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
-	"html"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +67,7 @@ type Service struct {
 	items        map[string]PinnedImage
 	openWindow   func(PinnedImage) error
 	windowOpener func(PinnedImage) error
+	windowCloser func(id string)
 	moveWindow   func(id string, deltaX int, deltaY int) (int, int, error)
 	closed       bool
 }
@@ -74,6 +75,13 @@ type Service struct {
 func (s *Service) SetWindowOpener(opener func(PinnedImage) error) {
 	s.mu.Lock()
 	s.windowOpener = opener
+	s.mu.Unlock()
+}
+
+// SetWindowCloser registers a callback invoked by Stop() to close active floating pin windows.
+func (s *Service) SetWindowCloser(closer func(id string)) {
+	s.mu.Lock()
+	s.windowCloser = closer
 	s.mu.Unlock()
 }
 
@@ -100,7 +108,19 @@ func (s *Service) Attach() {
 func (s *Service) Stop() {
 	s.mu.Lock()
 	s.closed = true
+	closer := s.windowCloser
+	ids := make([]string, 0, len(s.items))
+	for id := range s.items {
+		ids = append(ids, id)
+	}
+	s.items = map[string]PinnedImage{}
 	s.mu.Unlock()
+
+	if closer != nil {
+		for _, id := range ids {
+			closer(id)
+		}
+	}
 }
 
 func (s *Service) Close() {
@@ -127,11 +147,16 @@ func (s *Service) openCaptureAt(id string, x int, y int, positioned bool, physX 
 	if entry.ID == "" {
 		return OpenResult{OK: false, Message: "未找到截图"}
 	}
-	dataURL := s.captures.ImageDataURL(entry.ID)
-	if dataURL == "" {
-		return OpenResult{OK: false, Message: "截图预览不可用"}
+	// Prefer reading directly from disk in the pin window instead of eagerly
+	// allocating a multi-MB base64 DataURL in RAM.
+	dataURL := ""
+	if !fileExists(entry.ImagePath) {
+		dataURL = s.captures.ImageDataURL(entry.ID)
+		if dataURL == "" {
+			return OpenResult{OK: false, Message: "截图预览不可用"}
+		}
 	}
-	pin := newPinnedImage("capture", entry.ID, captureTitle(entry), entry.ImagePath, dataURL, entry.Width, entry.Height, int64(entry.Bytes), false, "")
+	pin := newPinnedImage("capture", entry.ID, captureTitle(entry), entry.ImagePath, dataURL, entry.Width, entry.Height, int64(entry.Bytes), true, "copy_capture_image")
 	if positioned {
 		pin.WindowX = x
 		pin.WindowY = y
@@ -156,9 +181,12 @@ func (s *Service) OpenClipboardImage(id string) OpenResult {
 	if entry.Type != clipboardhistory.EntryImage {
 		return OpenResult{OK: false, Message: "该剪贴板记录不是图片"}
 	}
-	dataURL := s.clipboards.ImageDataURL(entry.ID)
-	if dataURL == "" {
-		return OpenResult{OK: false, Message: "剪贴板图片预览不可用"}
+	dataURL := ""
+	if !fileExists(entry.ImagePath) {
+		dataURL = s.clipboards.ImageDataURL(entry.ID)
+		if dataURL == "" {
+			return OpenResult{OK: false, Message: "剪贴板图片预览不可用"}
+		}
 	}
 	title := fmt.Sprintf("剪贴板图片 %dx%d", entry.Width, entry.Height)
 	pin := newPinnedImage("clipboard", entry.ID, title, entry.ImagePath, dataURL, entry.Width, entry.Height, int64(entry.Bytes), true, "copy_clipboard_image")
@@ -193,8 +221,8 @@ func (s *Service) openClipboardText(entry clipboardhistory.Entry) OpenResult {
 	if text == "" {
 		return OpenResult{OK: false, Message: "当前剪贴板没有可贴图的文本"}
 	}
-	dataURL, width, height := textPinDataURL(text)
-	pin := newPinnedImage("clipboard_text", entry.ID, "剪贴板文本贴图", "", dataURL, width, height, int64(len(text)), true, "copy_clipboard_text")
+	width, height := textPinDimensions(text)
+	pin := newPinnedImage("clipboard_text", entry.ID, "剪贴板文本贴图", "", "", width, height, int64(len(text)), true, "copy_clipboard_text")
 	pin.Text = text
 	pin.CanOCR = false
 	return s.openPinned(pin)
@@ -210,7 +238,7 @@ func (s *Service) OpenQRText(text string) OpenResult {
 		return OpenResult{OK: false, Message: err.Error()}
 	}
 	dataURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(data)
-	pin := newPinnedImage("qr", "", "二维码贴图", "", dataURL, 320, 320, int64(len(data)), false, "")
+	pin := newPinnedImage("qr", "", "二维码贴图", "", dataURL, 320, 320, int64(len(data)), true, "copy_qr_image")
 	return s.openPinned(pin)
 }
 
@@ -308,6 +336,16 @@ func (s *Service) openPinned(pin PinnedImage) OpenResult {
 		s.mu.Unlock()
 		return OpenResult{OK: false, Message: err.Error()}
 	}
+	// Release any multi-MB DataURL from the service registry once the window has opened
+	// when a disk ImagePath or text source is present (small QR DataURLs are kept if pathless).
+	if pin.ImagePath != "" || pin.Source == "clipboard_text" {
+		s.mu.Lock()
+		if stored, ok := s.items[pin.ID]; ok {
+			stored.DataURL = ""
+			s.items[pin.ID] = stored
+		}
+		s.mu.Unlock()
+	}
 	return OpenResult{
 		OK:      true,
 		Message: "已创建贴图",
@@ -346,7 +384,7 @@ func fitWindowSize(width int, height int) (int, int) {
 	return width, height
 }
 
-func textPinDataURL(text string) (string, int, int) {
+func textPinDimensions(text string) (int, int) {
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	if len(lines) == 0 {
 		lines = []string{text}
@@ -354,7 +392,6 @@ func textPinDataURL(text string) (string, int, int) {
 	const (
 		padding    = 24
 		lineHeight = 24
-		fontSize   = 14
 		minWidth   = 220
 		maxWidth   = 800
 		maxHeight  = 900
@@ -367,19 +404,16 @@ func textPinDataURL(text string) (string, int, int) {
 	}
 	width := clampInt(maxLineWidth+padding*2, minWidth, maxWidth)
 	height := clampInt(len(lines)*lineHeight+padding*2, 72, maxHeight)
-	var builder strings.Builder
-	builder.WriteString(fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">`, width, height, width, height))
-	builder.WriteString(`<rect width="100%" height="100%" rx="0" fill="rgba(36,38,48,0.92)"/>`)
-	builder.WriteString(fmt.Sprintf(`<g font-family="Microsoft YaHei UI, Segoe UI, Arial, sans-serif" font-size="%d" fill="#f0f0f0">`, fontSize))
-	for index, line := range lines {
-		y := padding + fontSize + index*lineHeight
-		if y > height-padding/2 {
-			break
-		}
-		builder.WriteString(fmt.Sprintf(`<text x="%d" y="%d">%s</text>`, padding, y, html.EscapeString(line)))
+	return width, height
+}
+
+func fileExists(path string) bool {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return false
 	}
-	builder.WriteString(`</g></svg>`)
-	return "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(builder.String())), width, height
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
 }
 
 func visualTextWidth(value string) int {
